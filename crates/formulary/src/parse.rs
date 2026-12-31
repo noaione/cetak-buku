@@ -208,6 +208,36 @@ fn apply_style_string(style: &str, styles: &mut StyleOverrides) {
                     styles.padding = Some([top, right, bottom, left]);
                 }
             }
+            "border" => {
+                let mut width = 0.0_f32;
+                let mut is_active = false;
+                let mut color = None;
+                for token in value.split_whitespace() {
+                    if let Ok(px) = parse_px(token) {
+                        width = px;
+                    } else if token.eq_ignore_ascii_case("solid")
+                        || token.eq_ignore_ascii_case("double")
+                        || token.eq_ignore_ascii_case("dashed")
+                        || token.eq_ignore_ascii_case("dotted")
+                        || token.eq_ignore_ascii_case("groove")
+                        || token.eq_ignore_ascii_case("ridge")
+                        || token.eq_ignore_ascii_case("inset")
+                        || token.eq_ignore_ascii_case("outset")
+                    {
+                        is_active = true;
+                    } else if let Some(found) = parse_color(token) {
+                        color = Some(found);
+                    }
+                }
+                any_border = true;
+                for index in 0..4 {
+                    widths[index] = width;
+                    active[index] = is_active && width > 0.0;
+                    if color.is_some() {
+                        colors[index] = color;
+                    }
+                }
+            }
             "margin" => {
                 let sides: Vec<f32> = value
                     .split_whitespace()

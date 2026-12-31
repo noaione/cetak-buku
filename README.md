@@ -22,8 +22,8 @@ turns the pages of an EPUB into pixels in pure Rust, without a browser. it draws
 - **manga:** pages with a fixed size, with text and SVG on top of the art, and rolls.
 - **novels:** text on as many pages as it needs, with tables, floats, columns, flex and grid.
 - **Japanese:** vertical text, furigana and emphasis marks. Arabic and Hebrew work too.
-- **MathML:** presentation MathML (fractions, roots, scripts, tables, stretchy operators, colors and legacy
-  `mfenced`/`ms`), laid out by the vendored `formulary` crate with the same font stack.
+- **MathML:** presentation MathML (fractions, roots, scripts, tables, stretchy operators, colors, CSS styling and
+  legacy `mfenced`/`ms`), laid out by the vendored `formulary` crate with the same font stack and glyph fallback.
 - **fonts:** those of the book, also WOFF, WOFF2 and scrambled ones, and those of the system for the rest.
 
 what it cannot draw is an error that says what and where. scripts never run.

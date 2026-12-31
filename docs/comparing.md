@@ -94,14 +94,20 @@ one of a Japanese novel 65, with furigana and the frame around its title.
 
 ## mathml
 
-MathML has two harnesses. `uv run scripts/mathml.py corpus` runs the vendored `formulary` WPT MathML corpus
+MathML has three harnesses. `uv run scripts/mathml.py corpus` runs the vendored `formulary` WPT MathML corpus
 (`sandbox/wpt/mathml`, fetched with `crates/formulary/tools/fetch-wpt.sh`): 780 files and 2,832 `<math>` fragments,
 2,777 rendered (2,478 without warnings, 299 recovered as `mrow`), 55 malformed fragments rejected by the XML parser,
 and no invariant failures. `uv run scripts/mathml.py compare` renders formulary's golden cases and the samples in
 `scripts/mathml.json` next to Chromium with the vendored STIX Two Math font into `target/mathml/` (and a `sheet.png`
 contact sheet). For our own renderer, `uv run scripts/compare.py pages --json scripts/mathml.json --out mathml-pages
 --chrome sandbox/chrome-headless-shell-mac-arm64/chrome-headless-shell` compares the same 30 sample pages, with names,
-words and pixels.
+words and pixels. `uv run scripts/mathml.py reftest [NAME...] [--wpt sandbox/wpt]` renders WPT's MathML reftest pages
+and their references with `cetak-buku` at 800x600 and compares them pixel-for-pixel, honouring `rel=match` and
+`rel=mismatch`; pages using scripts are skipped because scripts never run. On 2027-01-01, of 272 reftests, 126 were
+skipped as dynamic, 86 pass (69 match, 17 mismatch), and the remainder fail mostly on test-font faces selected per
+element, CSS pseudo-elements/out-of-flow inside math, and small antialias/table-layout differences. Results and failure
+sides are in `target/mathml/reftest/result.txt` and `fail/`. It needs the `fonts` tree checked out in the WPT clone
+(`git -C sandbox/wpt sparse-checkout set --no-cone '/mathml/' '/fonts/'`).
 
 On 2026-12-31, all 30 pages are drawn, 6 pass the harness's same threshold (at most 60 CSS pixels and no word
 off), and the rest differ mostly where Chromium deviates from MathML Core, or has bugs:

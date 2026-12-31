@@ -275,8 +275,10 @@ Not supported:
 
 Done for presentation MathML, with the vendored [`formulary`](../crates/formulary) crate. The `<math>` subtree is
 serialized from the page's tree, parsed with MathML Core error recovery, and laid out with OpenType MATH metrics from a
-font that has them: the book's CSS font with a MATH table first, then an installed math font (STIX Two Math, Latin
-Modern Math, Cambria Math, Noto Sans Math and others), then the bundled STIX Two Math (SIL OFL 1.1). A missing glyph or
+font that has them: the author's first CSS font is used for its glyphs even without a MATH table, with MATH constants
+coming from a CSS font that has MATH, then an installed math font (STIX Two Math, Latin Modern Math, Cambria Math, Noto
+Sans Math and others), then the bundled STIX Two Math (SIL OFL 1.1). Characters missing from the primary face fall
+back to the CSS font stack and the system's fonts for that character; only when none has the glyph is it an error.
 Arabic token text is an error; malformed XML is an error. Structurally invalid elements lay out as `mrow` with MathML
 Core's warnings, keeping their user-agent styling where it matters (an invalid `mfrac` keeps its 1px padding and compact,
 auto-added children; `merror` reserves its 1px red border). Ink extents are signed, so over/underbars and accents use
@@ -287,7 +289,10 @@ below it.
   are block boxes, centered on the page and filling the line width. `display: math` and `display: inline math` are
   inline. CSS on the math element uses the ordinary box model (size, margins, padding, borders, backgrounds, radius,
   transforms, effects, flex, grid, floats, `::first-line` and so on). Inside the formula, CSS `color`,
-  `background-color` and `font-size` are carried over as `mathcolor`, `mathbackground` and `mathsize`.
+  `background-color`, `font-size`, `visibility`, `direction`, `text-transform`, `math-style`, `math-shift`,
+  `math-depth`, `padding`, `border` (solid edges), `margin`, `width` and `height`, `background-clip` as the border box,
+  and `box-sizing` are carried into the math layout; `color`, `background-color` and `font-size` also override the
+  corresponding presentation attributes.
 - The display list (glyph ids, rules, backgrounds) is painted with our outlines and `vello_cpu`, so formulas stay
   sharp at any DPI and share the page's scale. Its token text goes into `Page::words`.
 - Supported: token elements (`mi`, `mn`, `mo`, `mtext`, `ms`), `mrow`, `mfrac` (including `linethickness` and
@@ -297,7 +302,8 @@ below it.
   `semantics`/`maction`, and legacy `mfenced`. Operator dictionary spacing and forms, stretchy fences and large
   operators, math variants, script-level `ssty` alternates, colors and backgrounds, and right-to-left mirrored rows.
 - Not supported: Arabic-script token content, line breaking inside a formula (a long formula is one box; in a flowing
-  book it is scaled down to fit), and CSS other than the colors and font size above on elements inside the formula.
+  book it is scaled down to fit), out-of-flow boxes inside math, dashed/dotted borders inside math, per-element
+  `font-family` switching between faces inside one formula, and the rest of CSS on elements inside the formula.
 
 ## later
 

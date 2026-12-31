@@ -301,9 +301,10 @@ below it.
   `mtable`/`mtr`/`mtd` (alignment and spans), `mspace`, `mstyle`, `mpadded`, `mphantom`, `merror`,
   `semantics`/`maction`, and legacy `mfenced`. Operator dictionary spacing and forms, stretchy fences and large
   operators, math variants, script-level `ssty` alternates, colors and backgrounds, and right-to-left mirrored rows.
-- Not supported: Arabic-script token content, line breaking inside a formula (a long formula is one box; in a flowing
-  book it is scaled down to fit), out-of-flow boxes inside math, dashed/dotted borders inside math, per-element
-  `font-family` switching between faces inside one formula, and the rest of CSS on elements inside the formula.
+- Per MathML Core, line breaking inside a formula is ignored (`white-space: nowrap`): a long formula is one box, and
+  in a flowing book it is scaled down to fit. Not supported: Arabic-script token content, out-of-flow boxes inside
+  math, dashed/dotted borders inside math, per-element `font-family` switching between faces inside one formula, and
+  the rest of CSS on elements inside the formula.
 
 ## later
 

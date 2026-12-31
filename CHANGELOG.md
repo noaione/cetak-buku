@@ -19,6 +19,8 @@ The first version.
 - **Other languages:** Arabic and Hebrew from right to left, and hyphens for 11 languages.
 - **Fonts:** TrueType, OpenType, WOFF and WOFF2 of the book, and those of the system for each language.
   `Painter::taken` says which ones were used.
+- **Fonts of your choice:** `Painter::use_font` and `Painter::use_font_file` put an installed font or a file before the
+  usual ones, for `serif` and the like or for a font that the book asks for and does not have.
 - **Black:** `Painter::fix_black` makes text black that a publisher left at the dark gray of black ink on paper, such as
   (35, 31, 32).
 - **Words:** `Page::words` has each word and where it is.

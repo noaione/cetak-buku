@@ -194,6 +194,21 @@ impl Painter {
         }
     }
 
+    /// Takes the installed font `name` before the usual ones, for text whose font is not in the book.
+    ///
+    /// `family` is `serif`, `sans-serif`, `monospace` or `fantasy`, or the name of a font that the book asks for
+    /// and does not have. Text without any font is `serif`. Each one that is added is tried after those before
+    /// it, for each character, and the usual ones after them. Do it before the first page.
+    pub fn use_font(&mut self, family: &str, name: &str) -> Result<(), PaintError> {
+        self.fonts.use_installed(family, name)
+    }
+
+    /// The same with the file of a font, which can be a WOFF. Files with the same font in bold or slanted go
+    /// together.
+    pub fn use_font_file(&mut self, family: &str, data: Vec<u8>) -> Result<(), PaintError> {
+        self.fonts.use_file(family, data)
+    }
+
     /// Draws the document `text`, which is at `path` in the book.
     pub fn paint(
         &self,

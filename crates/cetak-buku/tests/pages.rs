@@ -4414,3 +4414,72 @@ fn columns_go_on_over_pages() {
         .to_string();
     assert!(error.contains("a new page in columns"), "{error}");
 }
+
+#[test]
+fn the_caller_can_choose_fonts() {
+    let files = |_: &str, link: &str| {
+        let data = (link == "font.ttf").then(|| fs::read(font()).unwrap())?;
+        let path = link.to_owned();
+        Some(File { path, data })
+    };
+    let square = || fs::read(tests().join("square.ttf")).unwrap();
+    let draw = |painter: &Painter, body: &str| {
+        let text = format!(
+            "<html xmlns=\"http://www.w3.org/1999/xhtml\"><head><title>t</title>\
+             <meta name=\"viewport\" content=\"width=100, height=100\"/><style>\
+             @font-face {{ font-family: Book; src: url(font.ttf) }}\
+             body {{ margin: 0; font-size: 20px }}</style></head><body>{body}</body></html>"
+        );
+        painter.paint("p.xhtml", &text, &files, Options::default())
+    };
+    // The letters of `square.ttf` are half as wide as they are high, and those of Japan are squares.
+    let widths = |painter: &Painter, body: &str| {
+        let page = draw(painter, body).unwrap_or_else(|error| panic!("{body}: {error}"));
+        page.words.iter().map(|word| word.width).sum::<f64>()
+    };
+    let mut painter = Painter::new(Library);
+    painter.use_font_file("Serif", square()).unwrap();
+    for (style, is_square) in [
+        ("", true),
+        ("font-family: serif", true),
+        ("font-family: cursive", true),
+        ("font-family: serif-ja", true),
+        ("font-family: 'None of These', serif", true),
+        ("font-family: Book", false),
+        ("font-family: sans-serif", false),
+        ("font-family: monospace", false),
+    ] {
+        let body = format!("<p style=\"{style}\">iiii</p>");
+        let width = widths(&painter, &body);
+        assert_eq!((width - 40.0).abs() < 0.01, is_square, "{style}: {width}");
+    }
+    // It has no `é`, which the usual font has.
+    assert!(draw(&painter, "<p>é</p>").is_ok());
+    let taken = painter.taken();
+    let of = |name: &str| taken.iter().filter(|(one, _)| one == name).count();
+    assert_eq!((of("serif"), of("sans-serif")), (1, 1), "{taken:?}");
+    assert!(of("other characters") > 0, "{taken:?}");
+
+    // One that the book asks for and does not have is an error on a page with a size.
+    let missing = "<p style=\"font-family: 'Wild Words'\">iiii</p>";
+    assert!(matches!(draw(&painter, missing), Err(PaintError::Font(_))));
+    painter.use_font_file("wild words", square()).unwrap();
+    assert_eq!(widths(&painter, missing), 40.0);
+
+    // The second one only has what the first one does not.
+    let mut painter = Painter::new(Library);
+    painter
+        .use_font_file("serif", fs::read(font()).unwrap())
+        .unwrap();
+    painter.use_font_file("serif", square()).unwrap();
+    assert_ne!(widths(&painter, "<p>iiii</p>"), 40.0);
+    assert_eq!(widths(&painter, "<p>一二</p>"), 40.0);
+
+    for result in [
+        painter.use_font("serif", "None of These"),
+        painter.use_font_file("serif", b"?".to_vec()),
+        painter.use_font_file("serif", Vec::new()),
+    ] {
+        assert!(matches!(result, Err(PaintError::Font(_))));
+    }
+}

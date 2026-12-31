@@ -22,6 +22,7 @@ use unicode_bidi::{BidiInfo, Level};
 use crate::css::FontFace;
 use crate::doc::{Document, Kind};
 use crate::font::{Face, Fonts, Glyph, Line, Metrics, Stack, Stand, TextKind};
+use crate::math;
 use crate::pages::Rooms;
 use crate::paint::BgMap;
 use crate::pixels::{Drawn, Images, Loaded};
@@ -39,8 +40,8 @@ use table::{Tables, is_table};
 
 /// Elements that show something which is not drawn yet, or never.
 const UNDRAWN: &[&str] = &[
-    "button", "canvas", "embed", "iframe", "input", "math", "meter", "object", "progress",
-    "select", "textarea", "video",
+    "button", "canvas", "embed", "iframe", "input", "meter", "object", "progress", "select",
+    "textarea", "video",
 ];
 
 /// Less than what can be seen, for sums that are not quite the same.
@@ -113,6 +114,8 @@ pub enum Piece {
     Picture(Picture),
     /// An SVG that has more in it than images, in a place and cut off at another one.
     Svg(Rc<Svg>, Rect, Rect),
+    /// A laid out `<math>` formula, with the place of its content box.
+    Math(Rc<math::Math>, Rect),
     /// A box whose lines go another way than those around it, in its place.
     Turned(Rect, Fragment),
     /// What is in front of a part of a list.
@@ -524,6 +527,7 @@ pub struct Layout<'a> {
     /// Each background image by `(base, link)`, pointing into `images` plus ratio-only SVG flag.
     pub bg_images: BgMap,
     svgs: HashMap<String, Rc<Document>>,
+    maths: HashMap<(usize, u64), Rc<math::Math>>,
     units: HashMap<usize, Rc<Units>>,
     stacks: HashMap<usize, Rc<Stack>>,
     /// The narrowest and widest that the inside of an element gets.
@@ -580,6 +584,7 @@ impl<'a> Layout<'a> {
             images: Vec::new(),
             bg_images: BgMap::new(),
             svgs: HashMap::new(),
+            maths: HashMap::new(),
             units: HashMap::new(),
             stacks: HashMap::new(),
             widths: HashMap::new(),
@@ -754,7 +759,25 @@ impl<'a> Layout<'a> {
     }
 
     fn is_replaced(&self, node: usize) -> bool {
-        matches!(self.name(node), "img" | "svg") || self.content_image(node).is_some()
+        matches!(self.name(node), "img" | "svg" | "math") || self.content_image(node).is_some()
+    }
+
+    /// The laid out formula of a `<math>` element, cached for the font size that it has.
+    fn math(&mut self, node: usize) -> Result<Rc<math::Math>, PaintError> {
+        let style = self.style(node);
+        let size = style.em();
+        let key = (node, size.to_bits());
+        if let Some(found) = self.maths.get(&key) {
+            return Ok(Rc::clone(found));
+        }
+        let kind = self.text_kind(node);
+        let face = self
+            .book
+            .fonts
+            .math_face(&style, kind, self.book.faces, self.book.files)?;
+        let found = Rc::new(math::of(self.document, self.styles, node, face, size)?);
+        self.maths.insert(key, Rc::clone(&found));
+        Ok(found)
     }
 
     fn is_float(&self, node: usize) -> bool {
@@ -767,6 +790,7 @@ impl<'a> Layout<'a> {
             && matches!(
                 style.display,
                 Display::Block
+                    | Display::BlockMath
                     | Display::FlowRoot
                     | Display::ListItem
                     | Display::Table
@@ -6574,6 +6598,12 @@ impl<'a> Layout<'a> {
         let Some(element) = self.document.element(node) else {
             return Ok((None, None, None));
         };
+        if element.name == "math" {
+            let math = self.math(node)?;
+            let (width, height) = (math.width, math.height());
+            let ratio = (height > 0.0).then_some(width / height);
+            return Ok((Some(width), Some(height), ratio));
+        }
         if let Some((base, link)) = self.content_image(node) {
             let from = if base.is_empty() {
                 self.book.path
@@ -6673,6 +6703,16 @@ impl<'a> Layout<'a> {
                 wide = less.min(wide.max(less));
             }
         }
+        if self.name(node) == "math"
+            && self.is_block(node)
+            && own_width.is_none()
+            && width.is_finite()
+        {
+            let [_, right, _, left] = style
+                .margin()
+                .map(|one| one.map_or(0.0, |one| one.of(around)));
+            wide = (width - left - right - edges.wide()).max(0.0);
+        }
         if self.book.flows && room.is_finite() && wide > 0.0 && high > 0.0 {
             // Nobody could see what does not fit on a page.
             let mut high_around = edges.high();
@@ -6722,6 +6762,7 @@ impl<'a> Layout<'a> {
             false => place,
         };
         let mut pieces = Vec::new();
+        let mut baseline = None;
         if let Some((base, link)) = self.content_image(node) {
             let from = if base.is_empty() {
                 self.book.path
@@ -6745,7 +6786,46 @@ impl<'a> Layout<'a> {
                 }
             }
         } else if let Some(element) = self.document.element(node) {
-            if element.name == "img" {
+            if element.name == "math" {
+                let math = self.math(node)?;
+                let style = self.style(node);
+                let natural = (math.width, math.height());
+                let scale = match (natural.0 > 0.0, natural.1 > 0.0, width > 0.0, height > 0.0) {
+                    (true, true, true, true) => {
+                        (width / natural.0).min(height / natural.1).max(0.0)
+                    }
+                    _ => 1.0,
+                };
+                let shown = (natural.0 * scale, natural.1 * scale);
+                let offset = match style.text_align {
+                    TextAlign::Center => ((area.width - shown.0) / 2.0).max(0.0),
+                    TextAlign::End | TextAlign::Right => (area.width - shown.0).max(0.0),
+                    _ => 0.0,
+                };
+                let offset = match style.display {
+                    Display::BlockMath => ((area.width - shown.0) / 2.0).max(0.0),
+                    _ => offset,
+                };
+                let rect = match self.vertical {
+                    true => Rect {
+                        x: area.x,
+                        y: math.ascent * scale - shown.1,
+                        width: shown.0,
+                        height: shown.1,
+                    },
+                    false => Rect {
+                        x: area.x + offset,
+                        y: area.y,
+                        width: shown.0,
+                        height: shown.1,
+                    },
+                };
+                baseline = Some(Baseline {
+                    y: edges.top() + math.ascent * scale,
+                    middle: edges.top() + shown.1 / 2.0,
+                });
+                pieces.push(Piece::Math(math, rect));
+            } else if element.name == "img" {
                 let link = element.get("src").unwrap_or_default();
                 let style = self.style(node);
                 let fit = style.object_fit;
@@ -6794,6 +6874,7 @@ impl<'a> Layout<'a> {
         Ok(Content {
             pieces,
             height,
+            baseline: baseline.filter(|_| !self.vertical),
             ..Content::default()
         })
     }
@@ -7267,6 +7348,7 @@ fn shift_piece(mut piece: Piece, dx: f64, dy: f64) -> Piece {
             picture.rect = shift(picture.rect);
             picture.clip = picture.clip.map(shift);
         }
+        Piece::Math(_, rect) => *rect = shift(*rect),
         Piece::Text(text) => {
             text.x += dx;
             text.baseline += dy;

@@ -31,6 +31,7 @@ mod doc;
 pub mod families;
 mod font;
 mod layout;
+mod math;
 mod pages;
 mod paint;
 mod pixels;
@@ -78,6 +79,8 @@ pub enum PaintError {
     Image { path: String, error: String },
     #[error("the SVG cannot be drawn: {0}")]
     Svg(String),
+    #[error("the MathML cannot be drawn: {0}")]
+    Math(String),
     #[error("cannot put the page together: {0}")]
     Edit(String),
 }

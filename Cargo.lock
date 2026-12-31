@@ -113,6 +113,7 @@ dependencies = [
  "cssparser",
  "data-url",
  "fontdb",
+ "formulary",
  "harfrust",
  "hypher",
  "icu_locale_core",

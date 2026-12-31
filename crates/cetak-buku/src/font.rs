@@ -17,6 +17,20 @@ use vello_cpu::kurbo::BezPath;
 use crate::css::{FontFace, Source};
 use crate::style::{Caps, FontStyle, FontUnit, LineHeight, LineStyle, Style, Thickness};
 use crate::{Files, PaintError, open};
+use formulary::MathFont;
+
+/// Math fonts of the systems, for text in `<math>` when the book has no math font.
+const MATH_FONTS: &[&str] = &[
+    "STIX Two Math",
+    "Latin Modern Math",
+    "Cambria Math",
+    "Noto Sans Math",
+    "DejaVu Math TeX Gyre",
+    "STIXGeneral",
+];
+
+/// The math font that `formulary` ships for tests, used when no system math font is installed.
+const STIX_TWO_MATH: &[u8] = include_bytes!("../../formulary/fonts/STIXTwoMath-Regular.otf");
 
 /// What has the characters that text fonts do not, such as arrows and stars.
 const SYMBOLS: &[&str] = &[
@@ -229,10 +243,34 @@ impl Face {
 
     /// Where its file is in memory, which no other one has.
     fn bytes(&self) -> Option<*const u8> {
+        self.data().map(|data| data.as_ptr())
+    }
+
+    /// The bytes that this font was read from, when it has a flat file.
+    fn data(&self) -> Option<&[u8]> {
         match self.font.source() {
-            Bytes::Blob(data) => Some(data.as_ref().as_ptr()),
+            Bytes::Blob(data) => Some(data.as_ref()),
             Bytes::TableFunction(_) => None,
         }
+    }
+
+    /// Its number in the file.
+    fn face_index(&self) -> u32 {
+        self.index
+    }
+
+    /// This font as a math font, when it has an OpenType MATH table.
+    pub(crate) fn math_font(&self) -> Option<MathFont<'_>> {
+        let data = self.data()?;
+        MathFont::probe(data, self.face_index())
+            .then(|| MathFont::new(data, self.face_index()).ok())
+            .flatten()
+    }
+
+    /// Whether this font can lay out MathML.
+    fn has_math(&self) -> bool {
+        self.data()
+            .is_some_and(|data| MathFont::probe(data, self.face_index()))
     }
 
     /// How thick the line around each letter is that makes it bold.
@@ -483,8 +521,34 @@ impl Face {
             times: size / f64::from(self.font.metrics().units_per_em),
             slant: if self.fake.slanted { SLANT } else { 0.0 },
             stand,
+            mirror: None,
         };
         // A glyph that is damaged is left out, as others do.
+        let _ = outline.draw(&DrawOptions::new(), DrawMemory::default(), &mut pen);
+    }
+
+    /// Adds the outline of a math glyph to `path`, flipping it around its advance when `mirrored`.
+    pub fn outline_math(
+        &self,
+        glyph: u32,
+        size: f64,
+        (x, y): (f64, f64),
+        mirrored: bool,
+        advance: f64,
+        path: &mut BezPath,
+    ) {
+        let Some(outline) = self.font.outline_glyphs().get(GlyphId::new(glyph)) else {
+            return;
+        };
+        let mut pen = Pen {
+            path,
+            x,
+            y,
+            times: size / f64::from(self.font.metrics().units_per_em),
+            slant: 0.0,
+            stand: Stand::Along,
+            mirror: mirrored.then_some(advance),
+        };
         let _ = outline.draw(&DrawOptions::new(), DrawMemory::default(), &mut pen);
     }
 
@@ -504,12 +568,17 @@ struct Pen<'a> {
     times: f64,
     slant: f64,
     stand: Stand,
+    /// Mirrors a math glyph around its advance box when set.
+    mirror: Option<f64>,
 }
 
 impl Pen<'_> {
     fn at(&self, x: f32, y: f32) -> (f64, f64) {
-        let right = (f64::from(x) + f64::from(y) * self.slant) * self.times;
+        let mut right = (f64::from(x) + f64::from(y) * self.slant) * self.times;
         let down = -f64::from(y) * self.times;
+        if let Some(advance) = self.mirror {
+            right = advance - right;
+        }
         self.stand.from(self.x, self.y, right, down)
     }
 }
@@ -585,6 +654,8 @@ pub struct Fonts {
     book: Mutex<HashMap<String, Option<Arc<Face>>>>,
     /// The first font of the system that has a character, for those that no other one has.
     any: Mutex<HashMap<char, Option<ID>>>,
+    /// The math font that is bundled with the crate.
+    bundled_math: OnceLock<Option<Arc<Face>>>,
     /// What was asked for that is not the name of a font, and what it became.
     taken: Mutex<BTreeSet<(String, String)>>,
 }
@@ -746,6 +817,38 @@ impl Fonts {
             true => Err(PaintError::Font("no font is installed for text".into())),
             false => Ok(stack),
         }
+    }
+
+    /// The math font for a `<math>` element: one of the CSS fonts that has a MATH table, then a
+    /// system math font, then the bundled STIX Two Math.
+    pub fn math_face(
+        &self,
+        style: &Style,
+        text: TextKind,
+        faces: &[FontFace],
+        files: &Files,
+    ) -> Result<Arc<Face>, PaintError> {
+        if let Ok(stack) = self.stack(style, text, faces, files)
+            && let Some(face) = stack.into_iter().find(|face| face.has_math())
+        {
+            return Ok(face);
+        }
+        for name in MATH_FONTS {
+            if let Ok(Some(face)) = self.by_name(name, &Style::default())
+                && face.has_math()
+            {
+                return Ok(face);
+            }
+        }
+        if let Some(face) = self.bundled_math.get_or_init(|| {
+            let font = harfrust::Font::new(STIX_TWO_MATH.to_vec(), 0)?;
+            Face::new(font).map(Arc::new)
+        }) {
+            return Ok(Arc::clone(face));
+        }
+        Err(PaintError::Font(
+            "no math font is installed or bundled".into(),
+        ))
     }
 
     /// A font for a character that none of the ones for its text has.

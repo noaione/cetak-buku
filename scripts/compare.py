@@ -89,7 +89,10 @@ def write_page(path, css, body, lang="en"):
     for name, data in (("QQ", QUARTERS), ("TT", TILE), ("SV", VECTOR)):
         css, body = css.replace(name, f'url("{data}")'), body.replace(name, data)
     # Without the last one, Chrome on a Mac makes all letters bolder than the font says.
-    base = "body{margin:0;font:16px Georgia;-webkit-font-smoothing:antialiased}"
+    base = (
+        "body{margin:0;font:16px Georgia;-webkit-font-smoothing:antialiased}"
+        '@font-face{font-family:"STIX Two Math";src:url("STIXTwoMath-Regular.otf")}'
+    )
     path.write_text(
         f'<html xmlns="http://www.w3.org/1999/xhtml" lang="{lang}" xml:lang="{lang}"><head><title>t</title>'
         f'<meta name="viewport" content="width={WIDTH}, height={HEIGHT}"/>'
@@ -233,17 +236,19 @@ def side_by_side(names, folder, number):
 
 
 def pages(args):
-    cases = json.loads(Path(__file__).with_suffix(".json").read_text(encoding="utf-8"))
+    cases = json.loads(Path(args.json).read_text(encoding="utf-8"))
     cases = [one for one in cases if not args.names or one["name"].startswith(tuple(args.names))]
     if not cases:
         sys.exit("No page has such a name.")
-    chrome, folder = args.chrome, OUT / "pages"
+    chrome, folder = args.chrome, OUT / args.out
     shutil.rmtree(folder, ignore_errors=True)
     for name in ("page", "chrome", "ours"):
         (folder / name).mkdir(parents=True)
     paths = [folder / "page" / f"{one['name']}.xhtml" for one in cases]
     for path, one in zip(paths, cases):
         write_page(path, one["css"], one["body"], one.get("lang", "en"))
+    # MathML pages ask for the same STIX font that formulary ships.
+    shutil.copyfile(ROOT / "crates/formulary/fonts/STIXTwoMath-Regular.otf", folder / "page" / "STIXTwoMath-Regular.otf")
     build()
     theirs = in_chrome(chrome, paths, folder / "chrome")
 
@@ -505,20 +510,27 @@ def books(args):
     print(f"Pages that look different: {folder}/<book>-old and -new")
 
 
-parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-commands = parser.add_subparsers(required=True)
-one = commands.add_parser("pages")
-one.add_argument("names", nargs="*", metavar="NAME", help="only pages whose name starts like this")
-one.add_argument("--chrome", required=True, help="the path of a Chrome Headless Shell")
-one.set_defaults(run=pages)
-commands.add_parser("breaks").set_defaults(run=breaks)
-one = commands.add_parser("extreme")
-one.add_argument("--seconds", type=float, default=10, help="after this long, a page hangs")
-one.set_defaults(run=extreme)
-one = commands.add_parser("books")
-one.add_argument("old", help="a copy of target/release/examples/draw from before the change")
-one.add_argument("books", nargs="+", metavar="BOOK")
-one.add_argument("--every", type=int, default=1, metavar="N", help="only each Nth document")
-one.set_defaults(run=books)
-args = parser.parse_args()
-args.run(args)
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = parser.add_subparsers(required=True)
+    one = commands.add_parser("pages")
+    one.add_argument("names", nargs="*", metavar="NAME", help="only pages whose name starts like this")
+    one.add_argument("--chrome", required=True, help="the path of a Chrome Headless Shell")
+    one.add_argument("--json", default=str(Path(__file__).with_suffix(".json")), help="the cases to draw")
+    one.add_argument("--out", default="pages", help="the folder in target/compare to use")
+    one.set_defaults(run=pages)
+    commands.add_parser("breaks").set_defaults(run=breaks)
+    one = commands.add_parser("extreme")
+    one.add_argument("--seconds", type=float, default=10, help="after this long, a page hangs")
+    one.set_defaults(run=extreme)
+    one = commands.add_parser("books")
+    one.add_argument("old", help="a copy of target/release/examples/draw from before the change")
+    one.add_argument("books", nargs="+", metavar="BOOK")
+    one.add_argument("--every", type=int, default=1, metavar="N", help="only each Nth document")
+    one.set_defaults(run=books)
+    args = parser.parse_args()
+    args.run(args)
+
+
+if __name__ == "__main__":
+    main()

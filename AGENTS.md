@@ -8,8 +8,7 @@ size, rolls, and novels whose text flows.
 - `crates/cetak-buku`: the drawing. it has no image library and opens no files: it asks the caller for both.
 - `crates/cetak-buku-epub`: reading the zip, the package, the order of the pages and scrambled fonts.
 
-it started in `nmanga`, which uses it. what ties a book to a command stays there, such as saving and copying
-pages that are only an image.
+saving, and copying pages that are only an image, is up to the caller.
 
 `docs/implementation.md` is how it draws, what it knows of EPUB 3.4 and what is left. `docs/comparing.md` is how to find
 out whether a page is right.
@@ -68,7 +67,7 @@ cargo test --workspace
 - MathML and scripts are never going to be there.
 - a `Painter` has the fonts of a book. use one for all of its pages, and not for two books.
 - books are not trusted: no input may panic, hang or need more memory than the largest page.
-- `vello_cpu`, `harfrust` and `usvg` go with the versions of `hayro` in `nmanga`, which would build two otherwise.
+- `harfrust` has to be the version that `usvg` has, or both are built.
 - `image` clamps floats to 0 to 1 when it resizes.
 - Chrome on a Mac makes letters bolder than their font says. `scripts/compare.py` turns that off.
 - the user edits files while you work. re-read before editing and never revert their changes.

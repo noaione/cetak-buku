@@ -51,7 +51,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         image.save(to).map_err(|error| error.to_string())
     };
     for (path, layout) in spine.iter().zip(layouts) {
-        // shortcut: a page that is an image and not a document is an error, `nmanga` copies those.
+        // shortcut: a page that is an image and not a document is an error, copy those once a book has one.
         let path = path
             .as_ref()
             .map_err(|name| format!("the book has no {name}"))?;

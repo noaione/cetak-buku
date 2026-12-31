@@ -6,7 +6,7 @@ project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-The first version, which was `nmanga-ebook-paint` in [nmanga](https://github.com/noaione/nmanga-rs) before.
+The first version.
 
 ### Added
 

@@ -80,13 +80,13 @@ git clone --depth 1 https://github.com/w3c/epub-tests.git sandbox/epub-tests
 ```
 
 87 of them are about something that can be seen, and the rest is about links, sound, scripts, and what a library
-shows. The example `render` wants a zip, and `nmanga epub render` takes the folders in `tests` as they are.
+shows. The example `render` wants a zip, so zip the folders in `tests` first.
 
 The text of a test says when it passes, and there are no pictures to compare with. So someone has to look at each one
 once.
 
 For how text flows, there is something to compare with. Chrome prints a document to a PDF with `Page.printToPDF` and a
-size and margins in `@page`, and `nmanga pdf render` draws that. A chapter of an English novel became 32 pages, and
+size and margins in `@page`, and any PDF renderer draws that. A chapter of an English novel became 32 pages, and
 one of a Japanese novel 65, with furigana and the frame around its title.
 
 ## what it found

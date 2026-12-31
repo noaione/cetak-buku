@@ -419,6 +419,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "formulary"
+version = "0.3.0"
+dependencies = [
+ "harfrust",
+ "read-fonts",
+ "roxmltree",
+ "skrifa",
+]
+
+[[package]]
 name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

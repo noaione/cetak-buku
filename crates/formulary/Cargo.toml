@@ -1,0 +1,36 @@
+[package]
+# Vendored from ophymx/formulary 0.3.0; this copy has local changes, see UPSTREAM.md.
+name = "formulary"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.87"
+license = "MIT OR Apache-2.0"
+description = "Native MathML Core layout: OpenType MATH metrics in, resolution-independent display list out"
+keywords = ["mathml", "math", "layout", "typesetting"]
+categories = ["mathematics", "text-processing"]
+readme = "README.md"
+documentation = "https://docs.rs/formulary"
+repository = "https://github.com/ophymx/formulary"
+
+[dependencies]
+roxmltree.workspace = true
+read-fonts.workspace = true
+skrifa = { workspace = true, features = ["std"] }
+harfrust = { workspace = true, optional = true }
+
+[features]
+default = ["svg", "shaping"]
+svg = []
+shaping = ["dep:harfrust"]
+
+[[test]]
+name = "api"
+path = "tests/api.rs"
+
+[[test]]
+name = "golden"
+path = "tests/golden.rs"
+
+[[test]]
+name = "wpt_corpus"
+path = "tests/wpt_corpus.rs"

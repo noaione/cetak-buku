@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cetak-buku"]
+members = ["crates/cetak-buku", "crates/cetak-buku-epub"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,10 +12,18 @@ rust-version = "1.101.0"
 keywords = ["epub", "ebook", "render", "manga"]
 
 [workspace.dependencies]
+cetak-buku = { path = "crates/cetak-buku" }
+
 ## Reading
 # MIT. Reads XHTML without expanding entities. `escape-html` knows `&nbsp;` and the other entities that HTML
 # pages use without declaring them
 quick-xml = { version = "0.43.0", features = ["escape-html"] }
+# MIT or Apache-2.0. The names of files in a zip that are not UTF-8
+encoding_rs = "0.8.35"
+# MIT or Apache-2.0. Fonts are scrambled with it
+sha1 = "0.11.0"
+# MIT. An EPUB is a zip, whose files are only stored or deflated
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 ## Drawing
 # MPL-2.0. Splits CSS into tokens and rules, and knows the names of colors
@@ -63,6 +71,8 @@ thiserror = "2.0.28"
 ## Tests and examples
 # MIT or Apache-2.0
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+# MIT or Apache-2.0
+tempfile = "3.27.0"
 
 [profile.dev]
 debug = "line-tables-only"

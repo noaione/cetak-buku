@@ -4,6 +4,25 @@
 //!
 //! It does not open files or images itself. [`Files`] finds a file of the book, and [`Images`] is for the
 //! image library of whoever uses this. `examples/library/mod.rs` has all that this takes.
+//!
+//! # Example
+//!
+//! ```no_run
+//! use cetak_buku::{File, Images, Options, Page, PaintError, Painter};
+//!
+//! fn first_page(library: impl Images + 'static) -> Result<Page, PaintError> {
+//!     // Keep it for all pages of a book, as it has the fonts.
+//!     let painter = Painter::new(library);
+//!     let text = r#"<html xmlns="http://www.w3.org/1999/xhtml">
+//!         <head><title>1</title><meta name="viewport" content="width=600, height=900"/></head>
+//!         <body><p>Hello!</p></body></html>"#;
+//!     // Gets the path of the document and the link in it. `Book::follow` of `cetak-buku-epub` does this.
+//!     let files = |_document: &str, _link: &str| -> Option<File> { None };
+//!     painter.paint("page.xhtml", text, &files, Options::default())
+//! }
+//! ```
+
+#![forbid(unsafe_code)]
 
 mod boxes;
 mod calc;

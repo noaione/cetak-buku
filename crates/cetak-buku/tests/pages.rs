@@ -69,6 +69,9 @@ fn draw_as(view: &str, css: &str, body: &str) -> Result<Page, PaintError> {
             "font.ttf" => fs::read(font()).ok()?,
             "square.ttf" | "small.woff" | "small.woff2" => fs::read(tests().join(link)).ok()?,
             "a.svg" => format!("<?xml version=\"1.0\"?>\n{SVG}").into_bytes(),
+            "math.otf" => {
+                fs::read(tests().join("../formulary/fonts/STIXTwoMath-Regular.otf")).ok()?
+            }
             "red.css" => b"@import 'more.css'; .linked { background: red }".to_vec(),
             "more.css" => b".linked { width: 10px; height: 10px }".to_vec(),
             _ => return None,
@@ -4482,4 +4485,138 @@ fn the_caller_can_choose_fonts() {
     ] {
         assert!(matches!(result, Err(PaintError::Font(_))));
     }
+}
+
+#[test]
+fn mathml_formulae_are_drawn() {
+    let page = draw(
+        "p { margin: 0 } math { font-size: 20px }",
+        "<p><math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mfrac><mn>1</mn><mn>2</mn></mfrac></math></p>",
+    )
+    .unwrap();
+    let words: Vec<&str> = page.words.iter().map(|word| word.text.as_str()).collect();
+    assert!(words.contains(&"1") && words.contains(&"2"), "{words:?}");
+    let (pixels, _) = rgb8(&page.image().unwrap());
+    assert!(pixels.chunks(3).any(|rgb| rgb[0] < 200));
+
+    // A block formula is centred on the page, and one from the book's font is used.
+    let page = draw(
+        "@font-face { font-family: BookMath; src: url(math.otf) } \
+         math { font-family: BookMath; font-size: 20px } body { margin: 0 }",
+        "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"block\"><mi>x</mi><mo>+</mo><mn>2</mn></math>",
+    )
+    .unwrap();
+    let words: Vec<&str> = page.words.iter().map(|word| word.text.as_str()).collect();
+    assert_eq!(words, ["x", "+", "2"]);
+    let left = page
+        .words
+        .iter()
+        .map(|word| word.x)
+        .fold(f64::MAX, f64::min);
+    let right = page
+        .words
+        .iter()
+        .map(|word| word.x + word.width)
+        .fold(f64::MIN, f64::max);
+    assert!(
+        ((left + right) / 2.0 - 50.0).abs() < 2.0,
+        "{:?}",
+        page.words
+    );
+
+    // An inline formula sits in the line of the text around it.
+    let page = draw_as(
+        "width=300, height=100",
+        "body { margin: 0; font: 20px/24px 'Times New Roman' }",
+        "<p>before <math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi>x</mi></math> after</p>",
+    )
+    .unwrap();
+    let word = |text: &str| page.words.iter().find(|word| word.text == text).unwrap();
+    let (before, x, after) = (word("before"), word("x"), word("after"));
+    assert!(x.x > before.x && x.x < after.x, "{:?}", page.words);
+    assert!(
+        x.y > before.y && x.y < before.y + before.height,
+        "{:?}",
+        page.words
+    );
+}
+
+#[test]
+fn mathml_takes_the_css_of_its_elements() {
+    let page = draw(
+        "body { margin: 0 } math { font-size: 30px; color: #cc0000 } mi { color: #0000cc }",
+        "<p><math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi>x</mi></math></p>",
+    )
+    .unwrap();
+    let image = page.image().unwrap();
+    let (pixels, (width, _)) = rgb8(&image);
+    let has = |want: bool| {
+        (0..pixels.len() / 3).any(|at| {
+            let (r, _g, b) = (pixels[at * 3], pixels[at * 3 + 1], pixels[at * 3 + 2]);
+            if want {
+                b > 150 && r < 100
+            } else {
+                r > 150 && b < 100
+            }
+        })
+    };
+    // The CSS colour of mi overrides the one on math.
+    assert!(has(true), "no blue glyph in {}x{}", width, image.height());
+    assert!(
+        !has(false),
+        "red glyph from math color should be overridden"
+    );
+
+    // A MathML mathcolor attribute is used when CSS does not set the color.
+    let page = draw(
+        "body { margin: 0 } math { font-size: 30px }",
+        "<p><math xmlns=\"http://www.w3.org/1998/Math/MathML\" mathcolor=\"#00aa44\"><mi>x</mi></math></p>",
+    )
+    .unwrap();
+    let image = page.image().unwrap();
+    let (pixels, _) = rgb8(&image);
+    assert!(
+        pixels.chunks(3).any(|rgb| rgb[1] > 120 && rgb[0] < 80),
+        "mathcolor ignored"
+    );
+}
+
+#[test]
+fn mathml_that_cannot_be_drawn_is_an_error() {
+    let message = |body: &str| draw("", body).err().map(|error| error.to_string());
+    assert!(
+        message("<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi>\u{0633}</mi></math>")
+            .unwrap_or_default()
+            .contains("Arabic")
+    );
+    assert!(
+        message(
+            "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mtext>\u{4E00}</mtext></math>"
+        )
+        .unwrap_or_default()
+        .contains("U+4E00")
+    );
+}
+
+#[test]
+fn mathml_goes_on_across_pages_as_one_box() {
+    let before: String = (0..20).map(|at| format!("<p>w{at}</p>")).collect();
+    let pages = flow(
+        "math { font-size: 12px }",
+        &format!(
+            "{before}<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"block\"><mfrac><mi>x</mi><mi>y</mi></mfrac></math><p>b</p>"
+        ),
+    )
+    .unwrap();
+    assert!(pages.len() > 1);
+    assert!(pages.iter().any(|page| {
+        let has = |text: &str| page.words.iter().any(|word| word.text == text);
+        has("x") && has("y")
+    }));
+    let all: Vec<String> = pages
+        .iter()
+        .flat_map(|page| page.words.iter().map(|word| word.text.clone()))
+        .collect();
+    assert!(all.contains(&"b".to_owned()));
+    assert_eq!(all.iter().filter(|word| *word == "x").count(), 1);
 }

@@ -877,6 +877,7 @@ pub fn moved(mut piece: Piece, by: f64) -> Piece {
                 *y += by;
             }
         }
+        Piece::Math(_, _) => {}
         Piece::Line(above, below, middle) => {
             *above += by;
             *below += by;

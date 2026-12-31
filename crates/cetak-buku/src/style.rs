@@ -252,6 +252,7 @@ words! {
     Display {
         "none" None,
         "block" Block,
+        "block math" BlockMath,
         "flow-root" FlowRoot,
         "inline" Inline,
         "inline-block" InlineBlock,
@@ -1915,7 +1916,7 @@ pub fn turn(document: &Document, all: &mut Styles) -> Result<bool, PaintError> {
         let Some(style) = &mut all[at] else {
             continue;
         };
-        let is_image = matches!(name(at), "img" | "svg") || inside_svg(document, at);
+        let is_image = matches!(name(at), "img" | "svg" | "math") || inside_svg(document, at);
         if body.is_some_and(|body| at < body) || is_image {
             Rc::make_mut(style).writing_mode = around;
         } else if style.writing_mode != around {
@@ -1927,6 +1928,7 @@ pub fn turn(document: &Document, all: &mut Styles) -> Result<bool, PaintError> {
                 style.display,
                 Display::InlineBlock
                     | Display::Block
+                    | Display::BlockMath
                     | Display::FlowRoot
                     | Display::ListItem
                     | Display::Table
@@ -2223,7 +2225,10 @@ pub fn styles(
             && style.content.is_none()
             && !unsupported.contains_key("content");
         // Such an element has nothing in it that could be there without it.
-        let is_whole = matches!(element.name.as_str(), "img" | "svg" | "br" | "hr" | "wbr");
+        let is_whole = matches!(
+            element.name.as_str(),
+            "img" | "svg" | "math" | "br" | "hr" | "wbr"
+        );
         let is_gone = style.display == Display::Contents && is_whole;
         if style.display == Display::None || is_empty || is_gone {
             all.push(None);
@@ -2338,7 +2343,7 @@ pub fn styles(
             style.float = Float::None;
         }
         let is_free = is_free || style.float != Float::None;
-        let is_image = matches!(element.name.as_str(), "img" | "svg");
+        let is_image = matches!(element.name.as_str(), "img" | "svg" | "math");
         style.display = match style.display {
             other if !has_box => other,
             Display::Table | Display::InlineTable if is_free && !is_image => Display::Table,
@@ -2735,6 +2740,7 @@ pub fn first_letters(document: &Document, rules: &[Rule], styles: &Styles) -> Ve
         let has_lines = matches!(
             style.display,
             Display::Block
+                | Display::BlockMath
                 | Display::FlowRoot
                 | Display::ListItem
                 | Display::InlineBlock

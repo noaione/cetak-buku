@@ -13,6 +13,7 @@ keywords = ["epub", "ebook", "render", "manga"]
 
 [workspace.dependencies]
 cetak-buku = { path = "crates/cetak-buku" }
+formulary = { path = "crates/formulary" }
 
 ## Reading
 # MIT. Reads XHTML without expanding entities. `escape-html` knows `&nbsp;` and the other entities that HTML

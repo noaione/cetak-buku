@@ -13,6 +13,7 @@ description = "Draws the documents of an EPUB as pixels, without a browser"
 cssparser.workspace = true
 data-url.workspace = true
 fontdb.workspace = true
+formulary.workspace = true
 harfrust.workspace = true
 hypher.workspace = true
 icu_locale_core.workspace = true

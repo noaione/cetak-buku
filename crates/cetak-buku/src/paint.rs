@@ -18,6 +18,7 @@ use vello_cpu::peniko::{
 use vello_cpu::{Image as Brush, ImageSource, PixelMetadata, Pixmap, RenderContext, Resources};
 
 use crate::layout::{Fragment, Picture, Piece, Rect, Text};
+use crate::math::{self, Item as MathItem};
 use crate::pixels::{self, Drawn as Made, Images, Loaded, Pixels};
 use crate::style::{
     BasicShape, BgBox, BgImage, BgSize, BlendMode, BorderStyle, ClipPath, Color, FilterOp,
@@ -74,6 +75,8 @@ enum What<'a> {
     },
     Picture(&'a Picture),
     Svg(&'a Svg, Area, Area),
+    /// A laid out MathML formula, its content box and the color inherited by its items.
+    Math(&'a math::Math, Rect, [u8; 4]),
     Text(&'a Text),
     /// A shape that is only a thin line around.
     Ring(BezPath, [u8; 4]),
@@ -129,11 +132,14 @@ pub fn words(page: &Fragment) -> Vec<Word> {
 }
 
 /// The number of each text on a page in the order of the document.
-fn text_order(fragment: &Fragment, order: &mut HashMap<*const Text, usize>) {
+fn text_order(fragment: &Fragment, order: &mut HashMap<usize, usize>) {
     for piece in &fragment.pieces {
         match piece {
             Piece::Text(text) => {
-                order.insert(std::ptr::from_ref(text), order.len());
+                order.insert(std::ptr::from_ref(text) as usize, order.len());
+            }
+            Piece::Math(math, _) => {
+                order.insert(Rc::as_ptr(math) as usize, order.len());
             }
             Piece::Block(child) | Piece::Atom(child) | Piece::Turned(_, child) => {
                 text_order(child, order);
@@ -143,7 +149,7 @@ fn text_order(fragment: &Fragment, order: &mut HashMap<*const Text, usize>) {
     }
 }
 
-fn find_words(ops: &[Op], order: &HashMap<*const Text, usize>, all: &mut Vec<(usize, Word)>) {
+fn find_words(ops: &[Op], order: &HashMap<usize, usize>, all: &mut Vec<(usize, Word)>) {
     for op in ops {
         match &op.what {
             What::Together(_, ops) | What::Blend(_, ops) | What::Filtered(_, _, ops) => {
@@ -152,7 +158,7 @@ fn find_words(ops: &[Op], order: &HashMap<*const Text, usize>, all: &mut Vec<(us
             What::Text(text) => {
                 let top = text.baseline - text.metrics.ascent;
                 let height = text.metrics.ascent + text.metrics.descent;
-                let at = order.get(&std::ptr::from_ref(*text)).copied();
+                let at = order.get(&(std::ptr::from_ref(*text) as usize)).copied();
                 let at = at.unwrap_or(usize::MAX);
                 for word in text.words.iter().filter(|word| !word.text.is_empty()) {
                     let area = Area::new(word.x, top, word.x + word.width, top + height);
@@ -165,6 +171,37 @@ fn find_words(ops: &[Op], order: &HashMap<*const Text, usize>, all: &mut Vec<(us
                         height: area.height(),
                     };
                     all.push((at, word));
+                }
+            }
+            What::Math(math, rect, _) => {
+                let at = order
+                    .get(&(std::ptr::from_ref(*math) as usize))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                let scale = match (math.width > 0.0, rect.width > 0.0) {
+                    (true, true) => rect.width / math.width,
+                    _ => 1.0,
+                };
+                for word in &math.words {
+                    let metrics = math.face.metrics(word.size * scale);
+                    let top = rect.y + math.ascent * scale + word.baseline * scale - metrics.ascent;
+                    let area = Area::new(
+                        rect.x + word.x * scale,
+                        top,
+                        rect.x + (word.x + word.width) * scale,
+                        top + metrics.ascent + metrics.descent,
+                    );
+                    let area = op.place.transform_rect_bbox(area);
+                    all.push((
+                        at,
+                        Word {
+                            text: word.text.clone(),
+                            x: area.x0,
+                            y: area.y0,
+                            width: area.width(),
+                            height: area.height(),
+                        },
+                    ));
                 }
             }
             _ => {}
@@ -901,7 +938,7 @@ impl Collect<'_> {
         let has_image = fragment
             .pieces
             .iter()
-            .any(|piece| matches!(piece, Piece::Picture(_) | Piece::Svg(..)));
+            .any(|piece| matches!(piece, Piece::Picture(_) | Piece::Svg(..) | Piece::Math(..)));
         let round_clip = fragment.style.is_round() && (fragment.style.clips() || has_image);
         if fragment.style.clips() || round_clip {
             let [bt, br, bb, bl] = fragment.style.border();
@@ -1023,6 +1060,10 @@ impl Collect<'_> {
                         .front
                         .push(op(What::Svg(drawing, area(*rect), area(*clip))));
                 }
+                Piece::Math(math, rect) if is_shown => {
+                    let color = fragment.style.rgba(fragment.style.color);
+                    group.front.push(op(What::Math(math, *rect, color)));
+                }
                 Piece::Dot(style, kind, rect) if is_shown => {
                     let color = style.rgba(style.color);
                     let whole = area(*rect);
@@ -1062,6 +1103,7 @@ impl Collect<'_> {
                 }
                 Piece::Picture(_)
                 | Piece::Svg(..)
+                | Piece::Math(..)
                 | Piece::Dot(..)
                 | Piece::Triangle(..)
                 | Piece::Line(..) => {}
@@ -2226,6 +2268,7 @@ fn render_ops(
                 drawing.draw(context, book.1, view * op.place * place)?;
                 context.pop_clip();
             }
+            What::Math(math, rect, color) => render_math(context, math, *rect, *color),
             What::Text(text) => render_text(context, text),
             What::Together(opacity, ops) => {
                 context.push_opacity_layer(*opacity as f32);
@@ -2542,6 +2585,69 @@ fn render_lines(context: &mut RenderContext, text: &Text, path: &BezPath, throug
                     context.stroke_path(&wave(left, right, top + line.second, line.thickness));
                     context.pop_clip();
                 }
+            }
+        }
+    }
+}
+
+fn render_math(context: &mut RenderContext, math: &math::Math, rect: Rect, inherited: [u8; 4]) {
+    let scale = match (math.width > 0.0, rect.width > 0.0) {
+        (true, true) => rect.width / math.width,
+        _ => 1.0,
+    };
+    let top = rect.y + math.ascent * scale;
+    for item in &math.items {
+        match *item {
+            MathItem::Background {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => {
+                context.set_paint(paint(color));
+                context.fill_rect(&Area::new(
+                    rect.x + x * scale,
+                    top + y * scale,
+                    rect.x + (x + width) * scale,
+                    top + (y + height) * scale,
+                ));
+            }
+            MathItem::Rule {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } => {
+                context.set_paint(paint(color.unwrap_or(inherited)));
+                context.fill_rect(&Area::new(
+                    rect.x + x * scale,
+                    top + y * scale,
+                    rect.x + (x + width) * scale,
+                    top + (y + height) * scale,
+                ));
+            }
+            MathItem::Glyph {
+                glyph,
+                x,
+                y,
+                size,
+                advance,
+                color,
+                mirrored,
+            } => {
+                let mut path = BezPath::new();
+                math.face.outline_math(
+                    glyph,
+                    size * scale,
+                    (rect.x + x * scale, top + y * scale),
+                    mirrored,
+                    advance * scale,
+                    &mut path,
+                );
+                context.set_paint(paint(color.unwrap_or(inherited)));
+                context.fill_path(&path);
             }
         }
     }

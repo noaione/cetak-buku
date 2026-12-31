@@ -2259,6 +2259,14 @@ fn display(input: &mut Parser) -> Parsed<Display> {
         at.map(|at| words.remove(at)).is_some()
     };
     let (block, inline, item) = (take("block"), take("inline"), take("list-item"));
+    // MathML Core's `block math` and `inline math` display values; plain `math` is inline.
+    let math = take("math");
+    if math && !block && !inline && !item && words.is_empty() {
+        return Ok(Display::Inline);
+    }
+    if math && block && !inline && !item && words.is_empty() {
+        return Ok(Display::BlockMath);
+    }
     let inside = match words.as_slice() {
         [] => "flow",
         [one] => one.as_str(),

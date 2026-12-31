@@ -111,6 +111,17 @@ off), and the rest differ mostly where Chromium deviates from MathML Core, or ha
 - Chromium leaves an extra 0.4em blank width after `msqrt`: at 20px `<msqrt>x</msqrt>` is 35.42px wide while the
   radical glyph advance plus `x` is 27.06px; the overbar ink still ends at the radicand. This shifts centered block
   formulas and the text after inline ones in Chromium. We use the width the glyph actually occupies.
+- Chromium places the `msqrt` overbar one rule thickness lower than the MathML Core line-ascent target: its overbar
+  starts at the radicand ink top plus the radical gap instead of adding the rule thickness above the gap. Our overbar
+  sits at the top of the target box (one thickness higher).
+- Chromium does not enforce `SubSuperscriptGapMin` on `mmultiscripts` pairs (it does on `msubsup`). Our
+  `mmultiscripts` shares the adjusted script shifts across all pairs, so its scripts are farther apart, matching
+  MathML Core.
+- Chromium does not stretch horizontal operators in `mover`/`munder` even when they are marked stretchy (an arrow over
+  an `mrow` stays at its natural width). We stretch it to the base width, as MathML Core's inline-axis algorithm says.
+- Chromium's text ranges for large operators and stretched fences do not follow the painted glyphs (for example the
+  range box of a 20px display `∫` is about 12px above its ink). Our `Page::words` uses the glyph baseline, so the
+  comparison reports those word boxes while the drawn pages match.
 - Chromium does not render legacy `mfenced` or the quote attributes of `ms`; WPT says `mfenced` is removed from
   MathML Core, but older books and the W3C EPUB test `cnt-mathml-support` use it, so we render its fences and
   separators (and `ms` quotes). The W3C test is drawn by our renderer with its parentheses (`draw --flow 600x800`).
@@ -119,8 +130,9 @@ off), and the rest differ mostly where Chromium deviates from MathML Core, or ha
 - Chromium draws stretched fence glyphs with a wider box than their advance (a 20px `(` is 12.66px wide instead of
   its 9.46px glyph advance), and centers block math with border/padding in the border box instead of the content box.
   We use the glyph advance and the CSS content box.
-- WPT's `msqrt` and script-level checks and the `mfrac` UA stylesheet (1px inline padding) are followed by both, after
-  fixing the padding in the vendored formulary.
+- WPT's `msqrt` and script-level checks and the `mfrac` UA stylesheet (1px inline padding and compact, auto-added
+  children including invalid `mfrac` fallback) are followed by both after fixing them in the vendored formulary.
+  `merror` reserves its 1px border in the box and shifts its content, as Chromium's border box does.
 
 ## what it found
 
@@ -128,7 +140,8 @@ Updated on 2026-12-31, after looking for what was ignored or drawn wrong without
 pages, **307** match Chrome Headless Shell (205 of the first 269, 49 of the next 58, and 53 of the 62 for columns and
 `<hr>`), **0** hang, **0** crash, and **1** is refused (`wm-table`). Of the 40 `extreme` pages, 36 are drawn, and
 `tile-tiny`, `border-image-thin`, `columns-in-columns` and `columns-low-empty` are refused. No page and no word of the
-26 books changed (each 6th document of them), and 193 of the 209 books of the W3C are drawn as before.
+26 readable books changed (every third document of them; one duplicated copy stays undrawn with the same refusal
+before and after), and 193 of the 209 books of the W3C are drawn as before.
 
 ### fixed
 

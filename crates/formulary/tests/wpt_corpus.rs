@@ -169,10 +169,11 @@ fn check_invariants(markup: &str, font: &MathFont) -> Result<(), String> {
     if !markup.contains("px") && !markup.contains("pt") {
         let at32 = layout(&tree, font, &LayoutOptions { font_size: 32.0 });
         let lin = |a: f32, b: f32| (b - 2.0 * a).abs() <= 0.02 * a.abs().max(1.0);
-        if !(lin(at16.width, at32.width)
-            && lin(at16.ascent, at32.ascent)
-            && lin(at16.descent, at32.descent))
-        {
+        // The UA stylesheet's 1px horizontal padding of each mfrac does not scale with font size.
+        let mfrac_padding = 2.0 * markup.matches("<mfrac").count() as f32;
+        let width_lin = (at32.width - 2.0 * at16.width).abs()
+            <= 0.02 * at16.width.abs().max(1.0) + mfrac_padding;
+        if !(width_lin && lin(at16.ascent, at32.ascent) && lin(at16.descent, at32.descent)) {
             return Err("size scaling is not linear".into());
         }
     }

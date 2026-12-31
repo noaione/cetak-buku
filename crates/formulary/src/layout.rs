@@ -36,6 +36,17 @@ pub struct Layout {
     pub ascent: f32,
     pub descent: f32,
     pub items: Vec<Item>,
+    pub words: Vec<Word>,
+}
+
+/// A token's source text and box, for word extraction by a renderer. `y` is the baseline.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Word {
+    pub text: String,
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub size: f32,
 }
 
 /// One drawable in the display list.
@@ -134,6 +145,7 @@ pub fn layout(root: &MathRoot, font: &MathFont, options: &LayoutOptions) -> Layo
         ascent: b.ascent,
         descent: b.descent,
         items: b.items,
+        words: b.words,
     }
 }
 
@@ -359,22 +371,38 @@ struct MathBox {
     /// font's per-glyph MathKern and top-accent-attachment data applies.
     lone_glyph: Option<GlyphId>,
     items: Vec<Item>,
+    words: Vec<Word>,
 }
 
 impl MathBox {
     fn empty() -> Self {
         Self::default()
     }
+
+    /// Adds another box at `(dx, dy)`, moving its glyphs, rules and words.
+    fn add_box(&mut self, other: MathBox, dx: f32, dy: f32) {
+        for mut item in other.items {
+            item.translate(dx, dy);
+            self.items.push(item);
+        }
+        for mut word in other.words {
+            word.x += dx;
+            word.y += dy;
+            self.words.push(word);
+        }
+    }
 }
 
 fn layout_node(ctx: &Ctx, node: &Node) -> MathBox {
     match node {
         // The parser already applied mathvariant / auto-italic mappings.
-        Node::Identifier(text) => layout_text_run(ctx, text),
+        Node::Identifier { text, source } => layout_token(ctx, text, source),
         // An <mo> reached outside row context (e.g. as a script base) gets no
         // form-dependent spacing; the surrounding row handles spacing.
-        Node::Operator { text, .. } => layout_text_run(ctx, text),
-        Node::Number(text) | Node::Text(text) => layout_text_run(ctx, text),
+        Node::Operator { text, source, .. } => layout_token(ctx, text, source),
+        Node::Number { text, source }
+        | Node::Text { text, source }
+        | Node::String { text, source } => layout_token(ctx, text, source),
         // A single-child mrow is transparent: its child's operator spacing
         // and embellishments belong to the enclosing row, so no inner row is
         // formed (which would apply operator spacing a second time).
@@ -428,6 +456,7 @@ fn layout_node(ctx: &Ctx, node: &Node) -> MathBox {
             italic_correction: 0.0,
             lone_glyph: None,
             items: Vec::new(),
+            words: Vec::new(),
         },
         Node::Styled { styles, children } => layout_styled(ctx, styles, children),
         Node::Phantom(children) => {
@@ -460,9 +489,14 @@ fn layout_node(ctx: &Ctx, node: &Node) -> MathBox {
                 italic_correction: natural.italic_correction,
                 lone_glyph: natural.lone_glyph,
                 items: natural.items,
+                words: natural.words,
             };
             for item in &mut out.items {
                 item.translate(dx, dy);
+            }
+            for word in &mut out.words {
+                word.x += dx;
+                word.y += dy;
             }
             out
         }
@@ -675,10 +709,7 @@ fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]
                 ColumnAlign::Right => slack,
             };
         let baseline = baselines[p.row];
-        for mut item in p.content.items {
-            item.translate(dx, baseline);
-            out.items.push(item);
-        }
+        out.add_box(p.content, dx, baseline);
     }
     out
 }
@@ -730,10 +761,7 @@ fn layout_radical(ctx: &Ctx, content: MathBox, degree: Option<MathBox>) -> MathB
         out.ascent = out.ascent.max(deg.ascent - deg_baseline);
         out.descent = out.descent.max(deg_baseline + deg.descent);
         let width = deg.width;
-        for mut item in deg.items {
-            item.translate(x, deg_baseline);
-            out.items.push(item);
-        }
+        out.add_box(deg, x, deg_baseline);
         width
     };
     if ctx.rtl {
@@ -744,8 +772,14 @@ fn layout_radical(ctx: &Ctx, content: MathBox, degree: Option<MathBox>) -> MathB
             h: thickness,
             color: ctx.color,
         });
-        for item in content.items {
+        for mut item in content.items {
+            item.translate(0.0, 0.0);
             out.items.push(item);
+        }
+        for mut word in content.words {
+            word.x += 0.0;
+            word.y += 0.0;
+            out.words.push(word);
         }
         let mut x = content.width;
         if let Some(s) = &stretched {
@@ -777,11 +811,9 @@ fn layout_radical(ctx: &Ctx, content: MathBox, degree: Option<MathBox>) -> MathB
             h: thickness,
             color: ctx.color,
         });
-        for mut item in content.items {
-            item.translate(x, 0.0);
-            out.items.push(item);
-        }
-        out.width = x + content.width;
+        let content_width = content.width;
+        out.add_box(content, x, 0.0);
+        out.width = x + content_width;
     }
     out
 }
@@ -836,7 +868,12 @@ fn layout_underover(
         .max(under_box.as_ref().map_or(0.0, |b| b.width));
     let stretch_h = |ctx: &Ctx, node: &Node, natural: MathBox| -> MathBox {
         if natural.width < width - 1e-3 {
-            if let Node::Operator { text, attrs } = node {
+            if let Node::Operator {
+                text,
+                source,
+                attrs,
+            } = node
+            {
                 if let Some(c) = single_char(text) {
                     let flags = dictionary_entry(text, Form::Infix).2;
                     if attrs.stretchy.unwrap_or(flags & opdict::STRETCHY != 0)
@@ -844,7 +881,15 @@ fn layout_underover(
                     {
                         if let Some(g) = ctx.font.glyph_index(c) {
                             let stretched = ctx.font.stretch_horizontal(g, width / ctx.scale);
-                            return layout_stretched_horizontal(ctx, &stretched);
+                            let mut out = layout_stretched_horizontal(ctx, &stretched);
+                            out.words.push(Word {
+                                text: source.trim().to_string(),
+                                x: 0.0,
+                                y: 0.0,
+                                width: out.width,
+                                size: ctx.size,
+                            });
+                            return out;
                         }
                     }
                 }
@@ -874,9 +919,14 @@ fn layout_underover(
             .map_or(b.width / 2.0, |v| v * ctx.scale)
     };
     let base_attach = base_dx + attach(&base_box);
+    let base_words = base_box.words;
     for mut item in base_box.items {
         item.translate(base_dx, 0.0);
         out.items.push(item);
+    }
+    for mut word in base_words {
+        word.x += base_dx;
+        out.words.push(word);
     }
 
     if let Some(ob) = over_box {
@@ -908,9 +958,15 @@ fn layout_underover(
         } else {
             (width - ob.width) / 2.0
         };
+        let ob_words = ob.words;
         for mut item in ob.items {
             item.translate(dx, -shift_up);
             out.items.push(item);
+        }
+        for mut word in ob_words {
+            word.x += dx;
+            word.y -= shift_up;
+            out.words.push(word);
         }
     }
 
@@ -933,9 +989,15 @@ fn layout_underover(
         };
         out.descent = out.descent.max(shift_down + ub.descent + extra_descender);
         let dx = (width - ub.width) / 2.0;
+        let ub_words = ub.words;
         for mut item in ub.items {
             item.translate(dx, shift_down);
             out.items.push(item);
+        }
+        for mut word in ub_words {
+            word.x += dx;
+            word.y += shift_down;
+            out.words.push(word);
         }
     }
     out
@@ -966,21 +1028,20 @@ fn layout_stack(ctx: &Ctx, num_box: MathBox, den_box: MathBox) -> MathBox {
         den_shift += bump;
     }
 
-    let width = num_box.width.max(den_box.width);
+    let inner = num_box.width.max(den_box.width);
+    let pad = 1.0;
     let mut out = MathBox {
-        width,
+        width: inner + 2.0 * pad,
         ascent: num_shift + num_box.ascent,
         descent: den_shift + den_box.descent,
         italic_correction: 0.0,
         lone_glyph: None,
         items: Vec::with_capacity(num_box.items.len() + den_box.items.len()),
+        words: Vec::new(),
     };
     for (bx, dy) in [(num_box, -num_shift), (den_box, den_shift)] {
-        let dx = (width - bx.width) / 2.0;
-        for mut item in bx.items {
-            item.translate(dx, dy);
-            out.items.push(item);
-        }
+        let dx = pad + (inner - bx.width) / 2.0;
+        out.add_box(bx, dx, dy);
     }
     out
 }
@@ -1128,10 +1189,7 @@ fn layout_multiscripts(
     let place = |out: &mut MathBox, b: MathBox, dx: f32, dy: f32| {
         out.ascent = out.ascent.max(b.ascent - dy);
         out.descent = out.descent.max(b.descent + dy);
-        for mut item in b.items {
-            item.translate(dx, dy);
-            out.items.push(item);
-        }
+        out.add_box(b, dx, dy);
     };
 
     // Prescript columns: right-aligned within each column.
@@ -1245,6 +1303,10 @@ fn layout_scripts_on(
     for item in &mut base_items {
         item.translate(base_x, 0.0);
     }
+    let mut base_words = base_box.words;
+    for word in &mut base_words {
+        word.x += base_x;
+    }
     let mut out = MathBox {
         width: total_width,
         ascent: base_box.ascent,
@@ -1252,21 +1314,34 @@ fn layout_scripts_on(
         italic_correction: 0.0,
         lone_glyph: None,
         items: base_items,
+        words: base_words,
     };
     if let Some(s) = sup_box {
         out.ascent = out.ascent.max(sup_shift + s.ascent);
         out.descent = out.descent.max(s.descent - sup_shift);
-        for mut item in s.items {
+        let (items, words) = (s.items, s.words);
+        for mut item in items {
             item.translate(sup_x, -sup_shift);
             out.items.push(item);
+        }
+        for mut word in words {
+            word.x += sup_x;
+            word.y -= sup_shift;
+            out.words.push(word);
         }
     }
     if let Some(s) = sub_box {
         out.ascent = out.ascent.max(s.ascent - sub_shift);
         out.descent = out.descent.max(sub_shift + s.descent);
-        for mut item in s.items {
+        let (items, words) = (s.items, s.words);
+        for mut item in items {
             item.translate(sub_x, sub_shift);
             out.items.push(item);
+        }
+        for mut word in words {
+            word.x += sub_x;
+            word.y += sub_shift;
+            out.words.push(word);
         }
     }
     out
@@ -1310,7 +1385,10 @@ fn layout_frac(ctx: &Ctx, num: &Node, den: &Node, line_thickness: Option<Length>
     let num_shift = shift_up.max(axis + thickness / 2.0 + gap_above + num_box.descent);
     let den_shift = shift_down.max(gap_below + thickness / 2.0 - axis + den_box.ascent);
 
-    let width = num_box.width.max(den_box.width);
+    let inner = num_box.width.max(den_box.width);
+    // MathML Core's UA stylesheet gives mfrac 1px of inline padding on each side.
+    let pad = 1.0;
+    let width = inner + 2.0 * pad;
     let mut out = MathBox {
         width,
         ascent: num_shift + num_box.ascent,
@@ -1318,18 +1396,16 @@ fn layout_frac(ctx: &Ctx, num: &Node, den: &Node, line_thickness: Option<Length>
         italic_correction: 0.0,
         lone_glyph: None,
         items: Vec::with_capacity(num_box.items.len() + den_box.items.len() + 1),
+        words: Vec::new(),
     };
     for (bx, dy) in [(num_box, -num_shift), (den_box, den_shift)] {
-        let dx = (width - bx.width) / 2.0;
-        for mut item in bx.items {
-            item.translate(dx, dy);
-            out.items.push(item);
-        }
+        let dx = pad + (inner - bx.width) / 2.0;
+        out.add_box(bx, dx, dy);
     }
     out.items.push(Item::Rule {
-        x: 0.0,
+        x: pad,
         y: -(axis + thickness / 2.0),
-        w: width,
+        w: inner,
         h: thickness,
         color: ctx.color,
     });
@@ -1384,7 +1460,12 @@ fn layout_row(ctx: &Ctx, children: &[Node]) -> MathBox {
                         symmetric,
                     },
                 )
-            } else if let Node::Operator { text, attrs } = child {
+            } else if let Node::Operator {
+                text,
+                source,
+                attrs,
+            } = child
+            {
                 // Direct <mo>: large-operator treatment happens here; for
                 // embellished wrappers layout_operator_base handles it.
                 match single_char(text) {
@@ -1394,7 +1475,7 @@ fn layout_row(ctx: &Ctx, children: &[Node]) -> MathBox {
                     {
                         (lspace, rspace, Slot::Fixed(layout_large_operator(ctx, c)))
                     }
-                    _ => (lspace, rspace, Slot::Fixed(layout_text_run(ctx, text))),
+                    _ => (lspace, rspace, Slot::Fixed(layout_token(ctx, text, source))),
                 }
             } else {
                 (lspace, rspace, Slot::Fixed(layout_node(ctx, child)))
@@ -1436,7 +1517,11 @@ fn layout_row(ctx: &Ctx, children: &[Node]) -> MathBox {
         for item in &mut b.items {
             item.translate(pos, 0.0);
         }
+        for word in &mut b.words {
+            word.x += pos;
+        }
         out.items.append(&mut b.items);
+        out.words.append(&mut b.words);
         out.ascent = out.ascent.max(b.ascent);
         out.descent = out.descent.max(b.descent);
         out.italic_correction = b.italic_correction;
@@ -1637,7 +1722,7 @@ fn layout_stretched_horizontal(ctx: &Ctx, stretched: &Stretched) -> MathBox {
 /// minus the space-like-sibling row case).
 fn core_operator(node: &Node) -> Option<(&str, &crate::ast::OperatorAttrs)> {
     match node {
-        Node::Operator { text, attrs } => Some((text, attrs)),
+        Node::Operator { text, attrs, .. } => Some((text, attrs)),
         Node::Scripts { base, .. } | Node::UnderOver { base, .. } => core_operator(base),
         Node::Styled { children, .. } | Node::Row(children) if children.len() == 1 => {
             core_operator(&children[0])
@@ -1651,7 +1736,7 @@ fn core_operator(node: &Node) -> Option<(&str, &crate::ast::OperatorAttrs)> {
 /// Style scopes around the operator are looked through and re-applied.
 fn layout_operator_base(ctx: &Ctx, node: &Node) -> MathBox {
     match node {
-        Node::Operator { text, attrs } if ctx.display_style => {
+        Node::Operator { text, attrs, .. } if ctx.display_style => {
             if let Some(c) = single_char(text) {
                 let flags = dictionary_entry(text, Form::Infix).2;
                 if attrs.largeop.unwrap_or(flags & opdict::LARGEOP != 0) {
@@ -1735,6 +1820,14 @@ fn layout_stretchy_operator(
     out.width = advance;
     out.ascent = ascent;
     out.descent = height - ascent;
+    let line_ascent = ctx.font.line_metrics().0 * ctx.scale;
+    out.words.push(Word {
+        text: c.to_string(),
+        x: 0.0,
+        y: -(out.ascent - line_ascent),
+        width: advance,
+        size: ctx.size,
+    });
     out
 }
 
@@ -1759,6 +1852,14 @@ fn layout_large_operator(ctx: &Ctx, c: char) -> MathBox {
         out.italic_correction = ctx.font.italic_correction(g) * ctx.scale;
         out.lone_glyph = Some(g);
     }
+    let line_ascent = ctx.font.line_metrics().0 * ctx.scale;
+    out.words.push(Word {
+        text: c.to_string(),
+        x: 0.0,
+        y: -(out.ascent - line_ascent),
+        width: out.width,
+        size: ctx.size,
+    });
     out
 }
 
@@ -1766,7 +1867,8 @@ fn layout_large_operator(ctx: &Ctx, c: char) -> MathBox {
 /// (MathML Core's space-like definition).
 fn is_space_like(node: &Node) -> bool {
     match node {
-        Node::Space { .. } | Node::Text(_) => true,
+        Node::Space { .. } | Node::Text { .. } => true,
+        Node::String { .. } => false,
         Node::Row(children) | Node::Phantom(children) => children.iter().all(is_space_like),
         Node::Styled { children, .. } | Node::Padded { children, .. } => {
             children.iter().all(is_space_like)
@@ -1814,6 +1916,22 @@ fn dictionary_entry(text: &str, form: Form) -> (u8, u8, u8) {
         }
     }
     (5, 5, 0)
+}
+
+/// A token and its source text, with a word box kept for the renderer.
+fn layout_token(ctx: &Ctx, text: &str, source: &str) -> MathBox {
+    let mut out = layout_text_run(ctx, text);
+    let text = source.trim();
+    if !text.is_empty() {
+        out.words.push(Word {
+            text: text.to_string(),
+            x: 0.0,
+            y: 0.0,
+            width: out.width,
+            size: ctx.size,
+        });
+    }
+    out
 }
 
 /// A run of token text: shaped with harfrust when the `shaping` feature is

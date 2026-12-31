@@ -193,9 +193,10 @@ fn node_has_arabic_text(node: &Node) -> bool {
     let any = |nodes: &[Node]| nodes.iter().any(node_has_arabic_text);
     let boxed = |n: &Option<Box<Node>>| n.as_deref().is_some_and(node_has_arabic_text);
     match node {
-        Node::Identifier(text) | Node::Number(text) | Node::Text(text) => {
-            text.chars().any(is_arabic)
-        }
+        Node::Identifier { text, .. }
+        | Node::Number { text, .. }
+        | Node::Text { text, .. }
+        | Node::String { text, .. } => text.chars().any(is_arabic),
         Node::Operator { text, .. } => text.chars().any(is_arabic),
         Node::Row(children)
         | Node::Sqrt(children)
@@ -240,16 +241,22 @@ pub enum Warning {
 pub enum Node {
     /// `<mi>` — identifier. Single characters default to math-italic per
     /// MathML Core; the parser applies that mapping (and any `mathvariant`),
-    /// so the string holds final code points.
-    Identifier(String),
+    /// so `text` holds final code points and `source` the original characters.
+    Identifier { text: String, source: String },
     /// `<mn>` — numeric literal.
-    Number(String),
+    Number { text: String, source: String },
     /// `<mo>` — operator. Spacing and properties come from the MathML Core
     /// operator dictionary keyed by (character, form), overridable by the
     /// attributes captured here.
-    Operator { text: String, attrs: OperatorAttrs },
-    /// `<mtext>` — literal text.
-    Text(String),
+    Operator {
+        text: String,
+        source: String,
+        attrs: OperatorAttrs,
+    },
+    /// `<mtext>` — literal text, a space-like element.
+    Text { text: String, source: String },
+    /// `<ms>` — a string literal, which is not space-like.
+    String { text: String, source: String },
     /// `<mrow>` — horizontal grouping.
     Row(Vec<Node>),
     /// `<mfrac>` — numerator over denominator. Exactly two children.

@@ -1789,7 +1789,7 @@ fn mfrac_geometry_sane() {
     let tree = parse("<math><mfrac><mn>1</mn><mn>2</mn></mfrac></math>").unwrap();
     let laid = layout(&tree, &font, &LayoutOptions { font_size: 16.0 });
 
-    // Exactly one rule (the fraction bar), spanning the full width.
+    // Exactly one rule (the fraction bar), spanning the width inside the 1px padding.
     let rules: Vec<_> = laid
         .items
         .iter()
@@ -1800,8 +1800,8 @@ fn mfrac_geometry_sane() {
         .collect();
     assert_eq!(rules.len(), 1);
     let (rx, ry, rw, rh) = rules[0];
-    assert_eq!(rx, 0.0);
-    assert!((rw - laid.width).abs() < 1e-3);
+    assert_eq!(rx, 1.0);
+    assert!((rw - (laid.width - 2.0)).abs() < 1e-3);
     assert!(rh > 0.0);
     // Bar sits above the baseline (on the math axis).
     assert!(ry < 0.0 && ry > -laid.ascent);

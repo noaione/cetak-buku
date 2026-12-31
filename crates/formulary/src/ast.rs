@@ -199,6 +199,7 @@ fn node_has_arabic_text(node: &Node) -> bool {
         | Node::String { text, .. } => text.chars().any(is_arabic),
         Node::Operator { text, .. } => text.chars().any(is_arabic),
         Node::Row(children)
+        | Node::FracFallback(children)
         | Node::Sqrt(children)
         | Node::Phantom(children)
         | Node::Styled { children, .. }
@@ -267,6 +268,10 @@ pub enum Node {
         den: Box<Node>,
         line_thickness: Option<Length>,
     },
+    /// An invalid `<mfrac>` (not exactly two children): laid out as an
+    /// `mrow`, but keeping the mfrac user-agent styles — 1px inline padding
+    /// and compact/auto-added children (the second cramped).
+    FracFallback(Vec<Node>),
     /// `<msub>`, `<msup>`, or `<msubsup>`, normalized to one shape: a base
     /// with an optional subscript and/or superscript (at least one present).
     Scripts {

@@ -147,7 +147,9 @@ fn unknown_element_recovers_with_warning() {
 fn mfrac_wrong_arity_falls_back_to_row() {
     let root = parse("<math><mfrac><mn>1</mn></mfrac></math>").unwrap();
     assert_eq!(root.warnings.len(), 1);
-    // Spec fallback: the child renders as if in an mrow, no fraction bar.
+    // Spec fallback: the child renders as if in an mrow, no fraction bar,
+    // but still under mfrac's user-agent styles: 1px inline padding and a
+    // script-level child.
     let data = stix();
     let font = MathFont::new(&data, 0).unwrap();
     let laid = layout(&root, &font, &LayoutOptions { font_size: 16.0 });
@@ -155,6 +157,36 @@ fn mfrac_wrong_arity_falls_back_to_row() {
         .items
         .iter()
         .all(|i| matches!(i, formulary::Item::Glyph { .. })));
+    let g = glyphs(&laid);
+    assert_eq!(g.len(), 1);
+    assert!((g[0].0 - 1.0).abs() < 1e-3, "left padding");
+    assert!((g[0].2 - 16.0 * 0.7).abs() < 1e-3, "mfrac child is compact");
+}
+
+#[test]
+fn invalid_mfrac_keeps_fraction_padding_and_child_context() {
+    let data = stix();
+    let font = MathFont::new(&data, 0).unwrap();
+    let laid = layout(
+        &parse("<math><mfrac><mn>1</mn><mn>2</mn><mn>3</mn></mfrac></math>").unwrap(),
+        &font,
+        &LayoutOptions { font_size: 20.0 },
+    );
+    let g = glyphs(&laid);
+    assert_eq!(g.len(), 3);
+    assert!((g[0].0 - 1.0).abs() < 1e-3, "left padding");
+    assert!(
+        g.iter().all(|one| (one.2 - 14.0).abs() < 1e-3),
+        "all children are one math-depth deeper"
+    );
+    // Row width plus 1px on either side.
+    let row = layout(
+        &parse("<math><mstyle scriptlevel=\"1\" displaystyle=\"false\"><mrow><mn>1</mn><mn>2</mn><mn>3</mn></mrow></mstyle></math>")
+            .unwrap(),
+        &font,
+        &LayoutOptions { font_size: 20.0 },
+    );
+    assert!((laid.width - row.width - 2.0).abs() < 1e-3);
 }
 
 #[test]
@@ -1347,6 +1379,30 @@ fn mathcolor_inherits_and_paints() {
         &opts,
     );
     assert!(plain.items.iter().all(|i| item_color(i).is_none()));
+}
+
+#[test]
+fn merror_border_reserves_space() {
+    let data = stix();
+    let font = MathFont::new(&data, 0).unwrap();
+    let opts = LayoutOptions { font_size: 16.0 };
+    let plain = layout(&parse("<math><mi>x</mi></math>").unwrap(), &font, &opts);
+    let error = layout(
+        &parse("<math><merror><mi>x</mi></merror></math>").unwrap(),
+        &font,
+        &opts,
+    );
+    assert!((error.width - plain.width - 2.0).abs() < 1e-3);
+    assert!((error.ascent - plain.ascent - 1.0).abs() < 1e-3);
+    assert!((error.descent - plain.descent - 1.0).abs() < 1e-3);
+    let g = glyphs(&error);
+    assert!((g[0].0 - 1.0).abs() < 1e-3, "border shifts content right");
+    let rules = error
+        .items
+        .iter()
+        .filter(|item| matches!(item, formulary::Item::Rule { .. }))
+        .count();
+    assert_eq!(rules, 4, "four border edges");
 }
 
 #[test]

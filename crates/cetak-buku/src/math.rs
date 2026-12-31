@@ -272,6 +272,7 @@ fn missing_letter(nodes: &[formulary::ast::Node], face: &Face) -> Option<char> {
             | Node::String { text, .. } => of_text(text, face),
             Node::Operator { text, .. } => of_text(text, face),
             Node::Row(children)
+            | Node::FracFallback(children)
             | Node::Sqrt(children)
             | Node::Phantom(children)
             | Node::Styled { children, .. }

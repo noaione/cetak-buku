@@ -183,7 +183,7 @@ fn find_words(ops: &[Op], order: &HashMap<usize, usize>, all: &mut Vec<(usize, W
                     _ => 1.0,
                 };
                 for word in &math.words {
-                    let metrics = math.face.metrics(word.size * scale);
+                    let metrics = math.faces[0].metrics(word.size * scale);
                     let top = rect.y + math.ascent * scale + word.baseline * scale - metrics.ascent;
                     let area = Area::new(
                         rect.x + word.x * scale,
@@ -2630,6 +2630,7 @@ fn render_math(context: &mut RenderContext, math: &math::Math, rect: Rect, inher
             }
             MathItem::Glyph {
                 glyph,
+                face,
                 x,
                 y,
                 size,
@@ -2638,7 +2639,7 @@ fn render_math(context: &mut RenderContext, math: &math::Math, rect: Rect, inher
                 mirrored,
             } => {
                 let mut path = BezPath::new();
-                math.face.outline_math(
+                math.faces[usize::from(face)].outline_math(
                     glyph,
                     size * scale,
                     (rect.x + x * scale, top + y * scale),

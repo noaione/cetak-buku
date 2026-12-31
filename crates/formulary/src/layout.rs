@@ -2015,16 +2015,17 @@ fn layout_token(ctx: &Ctx, text: &str, source: &str) -> MathBox {
 fn layout_text_run(ctx: &Ctx, text: &str) -> MathBox {
     #[cfg(feature = "shaping")]
     {
-        shape_text_run(ctx, text)
+        // HarfBuzz shapes against the primary font only; if any character
+        // needs a fallback face, place glyphs per character instead so the
+        // fallback advance and ink box are used.
+        if text.chars().all(|c| ctx.font.has_primary(c)) {
+            return shape_text_run(ctx, text);
+        }
     }
-    #[cfg(not(feature = "shaping"))]
-    {
-        layout_text_run_unshaped(ctx, text)
-    }
+    layout_text_run_unshaped(ctx, text)
 }
 
-/// Per-character placement for the non-shaping build.
-#[cfg(not(feature = "shaping"))]
+/// Per-character placement for the non-shaping build and mixed-font runs.
 fn layout_text_run_unshaped(ctx: &Ctx, text: &str) -> MathBox {
     let mut out = MathBox::empty();
     let mut has_ink = false;
@@ -2093,7 +2094,7 @@ fn shape_text_run(ctx: &Ctx, text: &str) -> MathBox {
             out.width += pos.x_advance as f32 * ctx.scale;
             continue; // unmapped: advance but draw nothing, like the fallback
         }
-        let shaped_gid = GlyphId(info.glyph_id as u16);
+        let shaped_gid = GlyphId(info.glyph_id as u16, 0);
         let gid = ctx.script_glyph(shaped_gid);
         // A substituted alternate has its own advance; the shaped advance
         // belongs to the glyph it replaced.

@@ -771,11 +771,26 @@ impl<'a> Layout<'a> {
             return Ok(Rc::clone(found));
         }
         let kind = self.text_kind(node);
-        let face = self
-            .book
-            .fonts
-            .math_face(&style, kind, self.book.faces, self.book.files)?;
-        let found = Rc::new(math::of(self.document, self.styles, node, face, size)?);
+        let fonts = self.book.fonts;
+        let faces = self.book.faces;
+        let files = self.book.files;
+        let face = fonts.math_face(&style, kind, faces, files)?;
+        let stack = fonts.stack(&style, kind, faces, files).unwrap_or_default();
+        let fallback = |letter: char| {
+            stack
+                .iter()
+                .find(|one| one.has(letter))
+                .cloned()
+                .or_else(|| fonts.other(letter, &style, kind))
+        };
+        let found = Rc::new(math::of(
+            self.document,
+            self.styles,
+            node,
+            face,
+            size,
+            &fallback,
+        )?);
         self.maths.insert(key, Rc::clone(&found));
         Ok(found)
     }

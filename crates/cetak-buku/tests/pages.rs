@@ -4591,11 +4591,26 @@ fn mathml_that_cannot_be_drawn_is_an_error() {
     );
     assert!(
         message(
-            "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mtext>\u{4E00}</mtext></math>"
+            "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mtext>\u{10FFFD}</mtext></math>"
         )
         .unwrap_or_default()
-        .contains("U+4E00")
+        .contains("U+10FFFD")
     );
+}
+
+#[test]
+fn mathml_falls_back_to_another_font_for_missing_glyphs() {
+    let page = draw(
+        "@font-face { font-family: BookMath; src: url(math.otf) } \
+         @font-face { font-family: Fallback; src: url(font.ttf) } \
+         math { font-family: BookMath, Fallback; font-size: 20px }",
+        "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi>x</mi><mo>+</mo><mi>\u{0181}</mi></math>",
+    )
+    .unwrap();
+    let words: Vec<&str> = page.words.iter().map(|word| word.text.as_str()).collect();
+    assert_eq!(words, ["x", "+", "\u{0181}"]);
+    let (pixels, _) = rgb8(&page.image().unwrap());
+    assert!(pixels.chunks(3).any(|rgb| rgb[0] < 200));
 }
 
 #[test]

@@ -10,7 +10,8 @@ use crate::style::Styles;
 
 /// A laid out formula, in CSS pixels, with its baseline at `y = 0` before painting.
 pub struct Math {
-    pub face: Arc<Face>,
+    /// The primary MATH face, then any fallback faces used by tokens.
+    pub faces: Vec<Arc<Face>>,
     pub width: f64,
     pub ascent: f64,
     pub descent: f64,
@@ -38,6 +39,7 @@ impl Math {
 pub enum Item {
     Glyph {
         glyph: u32,
+        face: u8,
         x: f64,
         y: f64,
         size: f64,
@@ -62,12 +64,14 @@ pub enum Item {
 }
 
 /// Lays out the `<math>` element at `node`, using the math font `face` at `size` pixels.
+/// Characters missing from `face` are looked up with `fallback`.
 pub fn of(
     document: &Document,
     styles: &Styles,
     node: usize,
     face: Arc<Face>,
     size: f64,
+    fallback: &dyn Fn(char) -> Option<Arc<Face>>,
 ) -> Result<Math, PaintError> {
     let markup = markup(document, styles, node);
     let tree = formulary::parse(&markup)
@@ -78,19 +82,46 @@ pub fn of(
             element: document.tag(node),
         });
     }
-    if let Some(letter) = missing_letter(&tree.children, &face) {
-        return Err(PaintError::Font(format!(
-            "no math glyph has `{letter}` (U+{:04X}) in {}",
-            u32::from(letter),
-            document.tag(node)
-        )));
+    let missing = missing_letters(&tree.children, &face);
+    let mut faces = vec![Arc::clone(&face)];
+    for letter in missing {
+        if faces.iter().any(|one| one.has(letter)) {
+            continue;
+        }
+        let found = fallback(letter)
+            .filter(|one| one.has(letter))
+            .ok_or_else(|| {
+                PaintError::Font(format!(
+                    "no math glyph has `{letter}` (U+{:04X}) in {}",
+                    u32::from(letter),
+                    document.tag(node)
+                ))
+            })?;
+        faces.push(found);
     }
-    let font = face.math_font().ok_or_else(|| {
+    let primary_data = face.data().ok_or_else(|| {
         PaintError::Font(format!(
-            "the font of {} has no MATH table",
+            "the font of {} has no font file bytes",
             document.tag(node)
         ))
     })?;
+    let mut extra = Vec::with_capacity(faces.len().saturating_sub(1));
+    for one in &faces[1..] {
+        let data = one.data().ok_or_else(|| {
+            PaintError::Font(format!(
+                "a fallback font of {} has no font file bytes",
+                document.tag(node)
+            ))
+        })?;
+        extra.push((data, one.face_index()));
+    }
+    let font = formulary::MathFont::with_fallbacks(primary_data, face.face_index(), &extra)
+        .map_err(|error| {
+            PaintError::Font(format!(
+                "the font of {} has no MATH table: {error}",
+                document.tag(node)
+            ))
+        })?;
     let laid = formulary::layout(
         &tree,
         &font,
@@ -112,6 +143,7 @@ pub fn of(
                 mirrored,
             } => items.push(Item::Glyph {
                 glyph: u32::from(id.0),
+                face: id.face(),
                 x: f64::from(x),
                 y: f64::from(y),
                 size: f64::from(size),
@@ -149,7 +181,7 @@ pub fn of(
         }
     }
     Ok(Math {
-        face,
+        faces,
         width: f64::from(laid.width).max(0.0),
         ascent: f64::from(laid.ascent).max(0.0),
         descent: f64::from(laid.descent).max(0.0),
@@ -257,51 +289,96 @@ fn write_node(document: &Document, styles: &Styles, node: usize, is_root: bool, 
     }
 }
 
-/// A character of a token whose glyph the math font does not have.
-fn missing_letter(nodes: &[formulary::ast::Node], face: &Face) -> Option<char> {
-    fn of_text(text: &str, face: &Face) -> Option<char> {
-        text.chars()
-            .find(|letter| !letter.is_whitespace() && !letter.is_control() && !face.has(*letter))
+/// Every token character that the primary face does not have (deduplicated).
+fn missing_letters(nodes: &[formulary::ast::Node], face: &Face) -> Vec<char> {
+    fn of_text(text: &str, face: &Face, out: &mut Vec<char>) {
+        for letter in text.chars() {
+            if !letter.is_whitespace()
+                && !letter.is_control()
+                && !face.has(letter)
+                && !out.contains(&letter)
+            {
+                out.push(letter);
+            }
+        }
     }
-    fn of_node(node: &formulary::ast::Node, face: &Face) -> Option<char> {
+    fn of_node(node: &formulary::ast::Node, face: &Face, out: &mut Vec<char>) {
         use formulary::ast::Node;
         match node {
             Node::Identifier { text, .. }
             | Node::Number { text, .. }
             | Node::Text { text, .. }
-            | Node::String { text, .. } => of_text(text, face),
-            Node::Operator { text, .. } => of_text(text, face),
+            | Node::String { text, .. }
+            | Node::Operator { text, .. } => of_text(text, face, out),
             Node::Row(children)
             | Node::FracFallback(children)
             | Node::Sqrt(children)
             | Node::Phantom(children)
             | Node::Styled { children, .. }
-            | Node::Padded { children, .. } => missing_letter(children, face),
-            Node::Frac { num, den, .. } => of_node(num, face).or_else(|| of_node(den, face)),
-            Node::Scripts { base, sub, sup } => of_node(base, face)
-                .or_else(|| sub.as_deref().and_then(|one| of_node(one, face)))
-                .or_else(|| sup.as_deref().and_then(|one| of_node(one, face))),
-            Node::MultiScripts { base, post, pre } => of_node(base, face).or_else(|| {
-                post.iter().chain(pre).find_map(|(sub, sup)| {
-                    sub.as_ref()
-                        .and_then(|one| of_node(one, face))
-                        .or_else(|| sup.as_ref().and_then(|one| of_node(one, face)))
-                })
-            }),
-            Node::Root { base, index } => of_node(base, face).or_else(|| of_node(index, face)),
+            | Node::Padded { children, .. } => missing_letters(children, face)
+                .into_iter()
+                .for_each(|letter| {
+                    if !out.contains(&letter) {
+                        out.push(letter);
+                    }
+                }),
+            Node::Frac { num, den, .. } => {
+                of_node(num, face, out);
+                of_node(den, face, out);
+            }
+            Node::Scripts { base, sub, sup } => {
+                of_node(base, face, out);
+                if let Some(sub) = sub {
+                    of_node(sub, face, out);
+                }
+                if let Some(sup) = sup {
+                    of_node(sup, face, out);
+                }
+            }
+            Node::MultiScripts { base, post, pre } => {
+                of_node(base, face, out);
+                for (sub, sup) in post.iter().chain(pre) {
+                    if let Some(sub) = sub {
+                        of_node(sub, face, out);
+                    }
+                    if let Some(sup) = sup {
+                        of_node(sup, face, out);
+                    }
+                }
+            }
+            Node::Root { base, index } => {
+                of_node(base, face, out);
+                of_node(index, face, out);
+            }
             Node::UnderOver {
                 base, under, over, ..
-            } => of_node(base, face)
-                .or_else(|| under.as_deref().and_then(|one| of_node(one, face)))
-                .or_else(|| over.as_deref().and_then(|one| of_node(one, face))),
-            Node::Table { rows, .. } => rows
-                .iter()
-                .flatten()
-                .find_map(|cell| of_node(&cell.content, face)),
-            Node::Space { .. } => None,
+            } => {
+                of_node(base, face, out);
+                if let Some(under) = under {
+                    of_node(under, face, out);
+                }
+                if let Some(over) = over {
+                    of_node(over, face, out);
+                }
+            }
+            Node::Table { rows, .. } => {
+                for row in rows {
+                    for cell in row {
+                        of_node(&cell.content, face, out);
+                    }
+                }
+            }
+            Node::Space { .. } => {}
         }
     }
-    nodes.iter().find_map(|node| of_node(node, face))
+    let mut out = Vec::new();
+    fn walk(nodes: &[formulary::ast::Node], face: &Face, out: &mut Vec<char>) {
+        for node in nodes {
+            of_node(node, face, out);
+        }
+    }
+    walk(nodes, face, &mut out);
+    out
 }
 
 fn escape(text: &str, out: &mut String) {

@@ -57,7 +57,7 @@ pub fn to_svg(layout: &Layout, font: &MathFont) -> String {
                 };
                 // Outline is in font units, y-up; scale to `size` and flip y.
                 // Mirrored glyphs flip about their advance box.
-                let s = size / font.units_per_em();
+                let s = size / font.units_per_em_of(id);
                 let (tx, sx) = if mirrored {
                     (x + advance, format!("-{}", fmt(s)))
                 } else {

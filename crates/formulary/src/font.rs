@@ -15,22 +15,27 @@ use crate::math::{self, Math, MathKernCorner};
 /// A glyph index in the math font — the same 16-bit id the font's own
 /// tables use; `0` is `.notdef`.
 ///
-/// This is formulary's own type (not a re-export of its font parser's), so
-/// internal parser upgrades are not breaking changes for consumers holding
-/// glyph ids. Pass `.0` to whatever rasterization API draws your glyphs.
+/// The second field names the font face: `0` is the primary MATH font, and
+/// higher values are fallback fonts supplied to [`MathFont::with_fallbacks`].
+/// Pass `.0` to whatever rasterization API draws your glyphs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
-pub struct GlyphId(pub u16);
+pub struct GlyphId(pub u16, pub u8);
 
 impl GlyphId {
     /// The equivalent id in the font parser's terms, for internal table access.
     pub(crate) fn raw(self) -> GlyphId16 {
         GlyphId16::new(self.0)
     }
+
+    /// Which supplied face holds this glyph (`0` is the MATH font).
+    pub fn face(self) -> u8 {
+        self.1
+    }
 }
 
 impl From<GlyphId16> for GlyphId {
     fn from(g: GlyphId16) -> Self {
-        GlyphId(g.to_u16())
+        GlyphId(g.to_u16(), 0)
     }
 }
 
@@ -75,6 +80,18 @@ pub(crate) enum Stretched {
 const MATH: Tag = Tag::new(b"MATH");
 const SSTY: Tag = Tag::new(b"ssty");
 
+struct FallbackFont {
+    data: Vec<u8>,
+    index: u32,
+    units_per_em: f32,
+}
+
+impl FallbackFont {
+    fn font(&self) -> Option<FontRef<'_>> {
+        FontRef::from_index(&self.data, self.index).ok()
+    }
+}
+
 /// A font validated to contain an OpenType MATH table.
 ///
 /// Borrows the caller's font bytes; the crate does no I/O.
@@ -87,6 +104,7 @@ const SSTY: Tag = Tag::new(b"ssty");
 pub struct MathFont<'a> {
     #[cfg(feature = "shaping")]
     shaping_font: std::panic::AssertUnwindSafe<skrifa::Font>,
+    fallbacks: Vec<FallbackFont>,
     units_per_em: f32,
     /// Font-wide ascent and descent in design units (descent positive).
     ascent: f32,
@@ -145,6 +163,19 @@ impl<'a> MathFont<'a> {
     /// Parse `data` (face `index` for collections, 0 otherwise) and verify a
     /// MATH table with constants is present.
     pub fn new(data: &'a [u8], index: u32) -> Result<Self, FontError> {
+        Self::with_fallbacks(data, index, &[])
+    }
+
+    /// Like [`Self::new`], with fallback faces tried for characters the
+    /// primary font does not map. Each fallback entry is `(font bytes,
+    /// collection index)`. MATH constants and stretchy constructions come
+    /// from the primary face; fallback glyphs contribute their own advances
+    /// and ink boxes, rescaled to the primary font's design units.
+    pub fn with_fallbacks(
+        data: &'a [u8],
+        index: u32,
+        fallbacks: &[(&[u8], u32)],
+    ) -> Result<Self, FontError> {
         let font = FontRef::from_index(data, index).map_err(|e| FontError::Face(e.to_string()))?;
         let math = font
             .table_data(MATH)
@@ -154,6 +185,20 @@ impl<'a> MathFont<'a> {
         let units_per_em = f32::from(head.units_per_em());
         let metrics = font.metrics(Size::unscaled(), LocationRef::default());
         let ssty = ssty_subtables(&font);
+        let mut fallback_fonts = Vec::with_capacity(fallbacks.len());
+        for &(data, index) in fallbacks {
+            if fallback_fonts.len() >= 254 {
+                break;
+            }
+            let font =
+                FontRef::from_index(data, index).map_err(|e| FontError::Face(e.to_string()))?;
+            let upem = f32::from(font.head().map(|h| h.units_per_em()).unwrap_or(0));
+            fallback_fonts.push(FallbackFont {
+                data: data.to_vec(),
+                index,
+                units_per_em: if upem > 0.0 { upem } else { units_per_em },
+            });
+        }
         Ok(MathFont {
             units_per_em,
             ascent: metrics.ascent,
@@ -165,6 +210,7 @@ impl<'a> MathFont<'a> {
             math,
             ink_boxes: std::sync::OnceLock::new(),
             ssty,
+            fallbacks: fallback_fonts,
             #[cfg(feature = "shaping")]
             plans: std::panic::AssertUnwindSafe([const { std::sync::OnceLock::new() }; 3]),
             #[cfg(feature = "shaping")]
@@ -219,12 +265,49 @@ impl<'a> MathFont<'a> {
     }
 
     pub(crate) fn glyph_index(&self, c: char) -> Option<GlyphId> {
-        let id = self.charmap.map(c)?;
-        u16::try_from(id.to_u32()).ok().map(GlyphId)
+        if let Some(id) = self.charmap.map(c) {
+            return u16::try_from(id.to_u32()).ok().map(|id| GlyphId(id, 0));
+        }
+        for (index, fallback) in self.fallbacks.iter().enumerate() {
+            let Some(font) = fallback.font() else {
+                continue;
+            };
+            let Some(id) = font.charmap().map(c) else {
+                continue;
+            };
+            if let Ok(id) = u16::try_from(id.to_u32()) {
+                return Some(GlyphId(id, (index + 1) as u8));
+            }
+        }
+        None
+    }
+
+    /// The character is mapped by the primary MATH font itself.
+    pub(crate) fn has_primary(&self, c: char) -> bool {
+        self.charmap.map(c).is_some()
+    }
+
+    fn fallback(&self, glyph: GlyphId) -> Option<&FallbackFont> {
+        usize::from(glyph.1)
+            .checked_sub(1)
+            .and_then(|index| self.fallbacks.get(index))
+    }
+
+    fn fallback_scale(&self, glyph: GlyphId) -> f32 {
+        self.fallback(glyph)
+            .map_or(1.0, |fallback| self.units_per_em / fallback.units_per_em)
     }
 
     /// Horizontal advance in font design units.
     pub(crate) fn advance(&self, glyph: GlyphId) -> f32 {
+        if let Some(fallback) = self.fallback(glyph) {
+            let Some(font) = fallback.font() else {
+                return 0.0;
+            };
+            let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+            return metrics.advance_width(glyph.raw().into()).unwrap_or(0.0)
+                * self.fallback_scale(glyph);
+        }
         self.metrics
             .advance_width(glyph.raw().into())
             .unwrap_or(0.0)
@@ -232,6 +315,20 @@ impl<'a> MathFont<'a> {
 
     /// Ink bounding box in font design units (y-up), if the glyph has outlines.
     pub(crate) fn ink_box(&self, glyph: GlyphId) -> Option<BoundingBox> {
+        if let Some(fallback) = self.fallback(glyph) {
+            let font = fallback.font()?;
+            let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
+            let scale = self.fallback_scale(glyph);
+            return metrics
+                .bounds(glyph.raw().into())
+                .filter(|b| b.x_min < b.x_max || b.y_min < b.y_max)
+                .map(|b| BoundingBox {
+                    x_min: b.x_min * scale,
+                    y_min: b.y_min * scale,
+                    x_max: b.x_max * scale,
+                    y_max: b.y_max * scale,
+                });
+        }
         let table = self.ink_boxes.get_or_init(|| {
             std::iter::repeat_with(std::sync::OnceLock::new)
                 .take(self.metrics.glyph_count() as usize)
@@ -256,6 +353,20 @@ impl<'a> MathFont<'a> {
     /// Emit `glyph`'s outline in design units (y-up) to `pen`. `false` when
     /// the glyph has no outline.
     pub(crate) fn outline(&self, glyph: GlyphId, pen: &mut impl OutlinePen) -> bool {
+        if let Some(fallback) = self.fallback(glyph) {
+            let Some(font) = fallback.font() else {
+                return false;
+            };
+            let Some(outline) = font.outline_glyphs().get(glyph.raw().into()) else {
+                return false;
+            };
+            return outline
+                .draw(
+                    DrawSettings::unhinted(Size::unscaled(), LocationRef::default()),
+                    pen,
+                )
+                .is_ok();
+        }
         let Some(outline) = self.outlines.get(glyph.raw().into()) else {
             return false;
         };
@@ -265,6 +376,12 @@ impl<'a> MathFont<'a> {
                 pen,
             )
             .is_ok()
+    }
+
+    /// Design units per em for the face that holds `glyph`.
+    pub(crate) fn units_per_em_of(&self, glyph: GlyphId) -> f32 {
+        self.fallback(glyph)
+            .map_or(self.units_per_em, |fallback| fallback.units_per_em)
     }
 
     /// A glyph stretched vertically to at least `target` design units.
@@ -281,6 +398,9 @@ impl<'a> MathFont<'a> {
     /// extender parts; falls back to the largest variant (or the base glyph)
     /// when neither can reach the target.
     fn stretch(&self, glyph: GlyphId, target: f32, horizontal: bool) -> Stretched {
+        if glyph.1 != 0 {
+            return Stretched::Glyph(glyph);
+        }
         let Some(variants) = self.math.variants() else {
             return Stretched::Glyph(glyph);
         };
@@ -358,6 +478,9 @@ impl<'a> MathFont<'a> {
     /// accents) need script alternates too.
     pub(crate) fn script_alternate(&self, glyph: GlyphId, level: u16) -> Option<GlyphId> {
         debug_assert!(level >= 1);
+        if glyph.1 != 0 {
+            return None;
+        }
         for alt in &self.ssty {
             // A malformed subtable is skipped, not allowed to hide the rest.
             let AlternateSubst::Format1(alt) = alt else {
@@ -386,6 +509,9 @@ impl<'a> MathFont<'a> {
     /// the glyph's ink slants past its advance, used to attach superscripts
     /// (add) and subscripts (subtract) around slanted glyphs.
     pub(crate) fn italic_correction(&self, glyph: GlyphId) -> f32 {
+        if glyph.1 != 0 {
+            return 0.0;
+        }
         self.math
             .glyph_info()
             .and_then(|gi| gi.italics_correction()?.get(glyph.raw()))
@@ -395,6 +521,9 @@ impl<'a> MathFont<'a> {
     /// The font's preferred horizontal accent position for `glyph`, in
     /// design units from the glyph origin, when the MATH table provides one.
     pub(crate) fn top_accent_attachment(&self, glyph: GlyphId) -> Option<f32> {
+        if glyph.1 != 0 {
+            return None;
+        }
         self.math
             .glyph_info()
             .and_then(|gi| gi.top_accent_attachment()?.get(glyph.raw()))
@@ -407,6 +536,9 @@ impl<'a> MathFont<'a> {
     /// The kern table is a staircase: `kern[i]` applies up to `height[i]`,
     /// with `kern[count]` above the last step.
     pub(crate) fn math_kern(&self, glyph: GlyphId, corner: KernCorner, height: f32) -> f32 {
+        if glyph.1 != 0 {
+            return 0.0;
+        }
         let Some(kern) = self
             .math
             .glyph_info()

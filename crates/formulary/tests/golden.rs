@@ -36,7 +36,9 @@ fn check_golden(name: &str, mathml: &str) {
         return;
     }
     let expected = std::fs::read_to_string(&path)
-        .unwrap_or_else(|_| panic!("missing golden {path}; run with UPDATE_GOLDEN=1"));
+        .unwrap_or_else(|_| panic!("missing golden {path}; run with UPDATE_GOLDEN=1"))
+        // Git on Windows may check the golden out with CRLF endings.
+        .replace("\r\n", "\n");
     assert_eq!(svg, expected, "golden mismatch for {name} ({path})");
 }
 

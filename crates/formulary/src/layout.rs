@@ -12,8 +12,8 @@
 //! size changes rather than scaling a previous result.
 
 use crate::ast::{
-    Color, ColumnAlign, Direction, DisplayMode, Form, Length, MathRoot, Node, ScriptLevel,
-    StyleOverrides, TableCell,
+    BorderSide, Color, ColumnAlign, Direction, DisplayMode, Form, Length, MathRoot, Node,
+    ScriptLevel, StyleOverrides, TableCell,
 };
 use crate::font::{GlyphId, KernCorner, MathFont, Stretched};
 use crate::opdict;
@@ -47,6 +47,8 @@ pub struct Word {
     pub y: f32,
     pub width: f32,
     pub size: f32,
+    /// Face for this token's metrics (`0` is the primary glyph font).
+    pub face: u8,
 }
 
 /// One drawable in the display list.
@@ -169,6 +171,8 @@ struct Ctx<'a, 'f> {
     color: Option<Color>,
     /// Right-to-left layout (`dir="rtl"`).
     rtl: bool,
+    /// CSS visibility propagated; false omits paint while keeping layout.
+    visible: bool,
     /// Font size at the current script level, stamped on emitted glyphs.
     size: f32,
     /// Font design units → output units at the current script level.
@@ -177,7 +181,7 @@ struct Ctx<'a, 'f> {
 
 impl<'a, 'f> Ctx<'a, 'f> {
     fn new(font: &'a MathFont<'f>, base_size: f32, display_style: bool) -> Self {
-        Self::derive(font, base_size, 0, display_style, false, None, false)
+        Self::derive(font, base_size, 0, display_style, false, None, false, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -189,6 +193,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
         cramped: bool,
         color: Option<Color>,
         rtl: bool,
+        visible: bool,
     ) -> Self {
         let size = base_size * script_factor(font, script_level);
         Ctx {
@@ -199,6 +204,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
             cramped,
             color,
             rtl,
+            visible,
             size,
             scale: size / font.units_per_em(),
         }
@@ -220,6 +226,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
             self.cramped || cramped,
             self.color,
             self.rtl,
+            self.visible,
         )
     }
 
@@ -233,6 +240,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
             true,
             self.color,
             self.rtl,
+            self.visible,
         )
     }
 
@@ -247,6 +255,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
             self.cramped,
             self.color,
             self.rtl,
+            self.visible,
         )
     }
 
@@ -261,6 +270,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
             self.cramped || cramped,
             self.color,
             self.rtl,
+            self.visible,
         )
     }
 
@@ -275,6 +285,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
             self.cramped || cramped,
             self.color,
             self.rtl,
+            self.visible,
         )
     }
 
@@ -302,19 +313,20 @@ impl<'a, 'f> Ctx<'a, 'f> {
             base_size,
             script_level,
             styles.display_style.unwrap_or(self.display_style),
-            self.cramped,
+            styles.cramped.unwrap_or(self.cramped),
             styles.color.or(self.color),
             match styles.dir {
                 Some(d) => d == Direction::Rtl,
                 None => self.rtl,
             },
+            styles.visibility.unwrap_or(self.visible),
         )
     }
 
     /// A MATH constant, converted from design units to output units at this
     /// context's scale.
     fn constant(&self, v: crate::math::MathValue) -> f32 {
-        v.value as f32 * self.scale
+        v.value as f32 * self.font.math_scale() * self.scale
     }
 
     /// A glyph display-list item at `(x, y)` in the current style: size,
@@ -516,44 +528,110 @@ fn layout_styled(ctx: &Ctx, styles: &StyleOverrides, children: &[Node]) -> MathB
         [only] => layout_node(&inner, only),
         _ => layout_row(&inner, children),
     };
-    decorate(styles, b)
+    decorate(styles, b, &inner)
 }
 
-/// Prepend the background fill and append the border rules for a style
-/// scope's box. A border is real CSS border space: 1px around the content,
-/// growing the box and shifting the content, as for `<merror>`.
-fn decorate(styles: &StyleOverrides, mut b: MathBox) -> MathBox {
-    if styles.background.is_none() && styles.border.is_none() {
+/// Apply the CSS box model (width/height, margin, border, padding,
+/// background) to a styled box. A margin expands the box used by the
+/// parent; a border and padding reserve space between the content and the
+/// box edge. Visibility hides this element's own background/border, while
+/// descendants can still paint if they override visibility.
+fn decorate(styles: &StyleOverrides, mut b: MathBox, ctx: &Ctx) -> MathBox {
+    if styles.background.is_none()
+        && styles.box_border.is_none()
+        && styles.padding.is_none()
+        && styles.margin.is_none()
+        && styles.width.is_none()
+        && styles.height.is_none()
+    {
         return b;
     }
-    if styles.border.is_some() {
-        for item in &mut b.items {
-            item.translate(1.0, 0.0);
+    // Requested content-box width and block size.
+    if let Some(width) = styles.width {
+        let extra = width - b.width;
+        if ctx.rtl && extra > 0.0 {
+            for item in &mut b.items {
+                item.translate(extra, 0.0);
+            }
+            for word in &mut b.words {
+                word.x += extra;
+            }
         }
-        for word in &mut b.words {
-            word.x += 1.0;
-        }
-        b.width += 2.0;
-        b.ascent += 1.0;
-        b.descent += 1.0;
+        b.width = width;
     }
-    let (x, y, w, h) = (0.0, -b.ascent, b.width, b.ascent + b.descent);
+    if let Some(height) = styles.height {
+        let ascent = b.ascent.min(height).max(0.0);
+        b.ascent = ascent;
+        b.descent = height - ascent;
+    }
+    let pad = styles.padding.unwrap_or([0.0; 4]);
+    let margin = styles.margin.unwrap_or([0.0; 4]);
+    let border = styles.box_border.unwrap_or([BorderSide::default(); 4]);
+    let left_edge = margin[3] + border[3].width + pad[3];
+    let right_edge = margin[1] + border[1].width + pad[1];
+    let top_edge = margin[0] + border[0].width + pad[0];
+    let bottom_edge = margin[2] + border[2].width + pad[2];
+    for item in &mut b.items {
+        item.translate(left_edge, 0.0);
+    }
+    for word in &mut b.words {
+        word.x += left_edge;
+    }
+    b.width += left_edge + right_edge;
+    b.ascent += top_edge;
+    b.descent += bottom_edge;
+
+    if !ctx.visible {
+        return b;
+    }
+    // Background covers the border box (CSS background-clip: border-box).
+    let border_x = margin[3];
+    let border_y = -b.ascent + margin[0];
+    let border_w = b.width - margin[1] - margin[3];
+    let border_h = b.ascent + b.descent - margin[0] - margin[2];
     if let Some(color) = styles.background {
-        b.items.insert(0, Item::Background { x, y, w, h, color });
+        b.items.insert(
+            0,
+            Item::Background {
+                x: border_x,
+                y: border_y,
+                w: border_w.max(0.0),
+                h: border_h.max(0.0),
+                color,
+            },
+        );
     }
-    if let Some(color) = styles.border {
-        let t = 1.0; // 1px, per the merror user-agent styling
-        let edge = |x, y, w, h| Item::Rule {
-            x,
-            y,
-            w,
-            h,
-            color: Some(color),
-        };
-        b.items.push(edge(x, y, w, t));
-        b.items.push(edge(x, y + h - t, w, t));
-        b.items.push(edge(x, y, t, h));
-        b.items.push(edge(x + w - t, y, t, h));
+    let edge =
+        |x: f32, y: f32, w: f32, h: f32, color: Option<Color>| Item::Rule { x, y, w, h, color };
+    let top = border[0].width.max(0.0);
+    let right = border[1].width.max(0.0);
+    let bottom = border[2].width.max(0.0);
+    let left = border[3].width.max(0.0);
+    if top > 0.0 {
+        b.items
+            .push(edge(border_x, border_y, border_w, top, border[0].color));
+    }
+    if bottom > 0.0 {
+        b.items.push(edge(
+            border_x,
+            border_y + border_h - bottom,
+            border_w,
+            bottom,
+            border[2].color,
+        ));
+    }
+    if left > 0.0 {
+        b.items
+            .push(edge(border_x, border_y, left, border_h, border[3].color));
+    }
+    if right > 0.0 {
+        b.items.push(edge(
+            border_x + border_w - right,
+            border_y,
+            right,
+            border_h,
+            border[1].color,
+        ));
     }
     b
 }
@@ -578,10 +656,13 @@ fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]
         row_span: usize,
         col_span: usize,
         content: MathBox,
+        padding: [f32; 4],
     }
     let n_rows = rows.len();
     let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); n_rows];
     let mut placed: Vec<Placed> = Vec::new();
+    let hpad = 0.4 * ctx.size;
+    let vpad = 0.5 * ctx.font.x_height() * ctx.scale;
     for (r, row) in rows.iter().enumerate() {
         let mut c = 0usize;
         for cell in row {
@@ -598,34 +679,35 @@ fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]
                     *slot = true;
                 }
             }
+            let padding = cell.padding.unwrap_or([vpad, hpad, vpad, hpad]);
             placed.push(Placed {
                 row: r,
                 col: c,
                 row_span,
                 col_span,
                 content: layout_node(&cell_ctx, &cell.content),
+                padding,
             });
             c += col_span;
         }
     }
     let n_cols = occupied.iter().map(Vec::len).max().unwrap_or(0);
 
-    let hpad = 0.4 * ctx.size;
-    let vpad = 0.5 * ctx.font.x_height() * ctx.scale;
-
     // Column widths from span-1 cells first, then widen spanned columns
-    // evenly when a spanning cell needs more room (a span absorbs the
-    // inter-column padding it crosses).
+    // evenly when a spanning cell needs more room. Cell padding is part of
+    // the column width; a span absorbs its own padding.
     let mut col_widths = vec![0.0_f32; n_cols];
     for p in placed.iter().filter(|p| p.col_span == 1) {
-        col_widths[p.col] = col_widths[p.col].max(p.content.width);
+        let width = p.content.width + p.padding[1] + p.padding[3];
+        col_widths[p.col] = col_widths[p.col].max(width);
     }
     let mut spanning: Vec<&Placed> = placed.iter().filter(|p| p.col_span > 1).collect();
     spanning.sort_by_key(|p| p.col_span);
     for p in spanning {
         let cols = &mut col_widths[p.col..p.col + p.col_span];
-        let available = cols.iter().sum::<f32>() + 2.0 * hpad * (p.col_span - 1) as f32;
-        let deficit = p.content.width - available;
+        let available = cols.iter().sum::<f32>();
+        let wanted = p.content.width + p.padding[1] + p.padding[3];
+        let deficit = wanted - available;
         if deficit > 0.0 {
             let share = deficit / p.col_span as f32;
             for w in cols {
@@ -635,24 +717,25 @@ fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]
     }
 
     // Row extents likewise: span-1 cells set each row's ascent/descent
-    // (a rowspan cell's ascent still belongs to its first row, where its
-    // baseline sits); deeper cells then grow the descents of the rows they
-    // span.
+    // (including cell padding); a rowspan cell's ascent still belongs to its
+    // first row, where its baseline sits; deeper cells then grow the descents
+    // of the rows they span.
     let mut row_ascent = vec![0.0_f32; n_rows];
     let mut row_descent = vec![0.0_f32; n_rows];
     for p in &placed {
-        row_ascent[p.row] = row_ascent[p.row].max(p.content.ascent);
+        row_ascent[p.row] = row_ascent[p.row].max(p.content.ascent + p.padding[0]);
         if p.row_span == 1 {
-            row_descent[p.row] = row_descent[p.row].max(p.content.descent);
+            row_descent[p.row] = row_descent[p.row].max(p.content.descent + p.padding[2]);
         }
     }
     let mut row_spanning: Vec<&Placed> = placed.iter().filter(|p| p.row_span > 1).collect();
     row_spanning.sort_by_key(|p| p.row_span);
     for p in row_spanning {
         let below: f32 = (p.row + 1..p.row + p.row_span)
-            .map(|rr| row_ascent[rr] + row_descent[rr] + 2.0 * vpad)
+            .map(|rr| row_ascent[rr] + row_descent[rr])
             .sum();
-        let deficit = p.content.descent - (row_descent[p.row] + below);
+        let wanted = p.content.descent + p.padding[2];
+        let deficit = wanted - (row_descent[p.row] + below);
         if deficit > 0.0 {
             let share = deficit / p.row_span as f32;
             for d in row_descent.iter_mut().skip(p.row).take(p.row_span) {
@@ -661,13 +744,12 @@ fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]
         }
     }
 
-    let total_width = col_widths.iter().sum::<f32>() + 2.0 * hpad * n_cols as f32;
+    let total_width = col_widths.iter().sum::<f32>();
     let total_height = row_ascent
         .iter()
         .zip(&row_descent)
         .map(|(a, d)| a + d)
-        .sum::<f32>()
-        + 2.0 * vpad * n_rows as f32;
+        .sum::<f32>();
 
     // Center the table vertically on the math axis; a table shorter than
     // twice the axis height sits on the baseline instead of dipping below.
@@ -689,9 +771,9 @@ fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]
     };
     // Visual column position: logical column j counts from the right in RTL.
     let col_start = |j: usize| -> f32 {
-        let logical: f32 = col_widths[..j].iter().map(|w| w + 2.0 * hpad).sum();
+        let logical: f32 = col_widths[..j].iter().sum();
         if ctx.rtl {
-            total_width - logical - (col_widths[j] + 2.0 * hpad)
+            total_width - logical - col_widths[j]
         } else {
             logical
         }
@@ -700,9 +782,9 @@ fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]
     let mut baselines = Vec::with_capacity(n_rows);
     let mut y = -out.ascent;
     for r in 0..n_rows {
-        let baseline = y + vpad + row_ascent[r];
+        let baseline = y + row_ascent[r];
         baselines.push(baseline);
-        y = baseline + row_descent[r] + vpad;
+        y = baseline + row_descent[r];
     }
 
     for p in placed {
@@ -712,11 +794,11 @@ fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]
         } else {
             col_start(p.col)
         };
-        let region_width =
-            col_widths[p.col..=last_col].iter().sum::<f32>() + 2.0 * hpad * (p.col_span - 1) as f32;
-        let slack = region_width - p.content.width;
+        let region_width = col_widths[p.col..=last_col].iter().sum::<f32>();
+        let inner_width = region_width - p.padding[1] - p.padding[3];
+        let slack = inner_width - p.content.width;
         let dx = region_start
-            + hpad
+            + p.padding[3]
             + match align_of(p.col) {
                 ColumnAlign::Left => 0.0,
                 ColumnAlign::Center => slack / 2.0,
@@ -780,13 +862,15 @@ fn layout_radical(ctx: &Ctx, content: MathBox, degree: Option<MathBox>) -> MathB
         width
     };
     if ctx.rtl {
-        out.items.push(Item::Rule {
-            x: 0.0,
-            y: bar_top,
-            w: content.width,
-            h: thickness,
-            color: ctx.color,
-        });
+        if ctx.visible {
+            out.items.push(Item::Rule {
+                x: 0.0,
+                y: bar_top,
+                w: content.width,
+                h: thickness,
+                color: ctx.color,
+            });
+        }
         for mut item in content.items {
             item.translate(0.0, 0.0);
             out.items.push(item);
@@ -819,13 +903,15 @@ fn layout_radical(ctx: &Ctx, content: MathBox, degree: Option<MathBox>) -> MathB
             let (_, advance) = emit_stretched(ctx, s, x, bar_top, false, &mut out.items);
             x += advance;
         }
-        out.items.push(Item::Rule {
-            x,
-            y: bar_top,
-            w: content.width,
-            h: thickness,
-            color: ctx.color,
-        });
+        if ctx.visible {
+            out.items.push(Item::Rule {
+                x,
+                y: bar_top,
+                w: content.width,
+                h: thickness,
+                color: ctx.color,
+            });
+        }
         let content_width = content.width;
         out.add_box(content, x, 0.0);
         out.width = x + content_width;
@@ -897,12 +983,21 @@ fn layout_underover(
                         if let Some(g) = ctx.font.glyph_index(c) {
                             let stretched = ctx.font.stretch_horizontal(g, width / ctx.scale);
                             let mut out = layout_stretched_horizontal(ctx, &stretched);
+                            let face = out
+                                .items
+                                .iter()
+                                .find_map(|item| match *item {
+                                    Item::Glyph { id, .. } => Some(id.face()),
+                                    _ => None,
+                                })
+                                .unwrap_or(0);
                             out.words.push(Word {
                                 text: source.trim().to_string(),
                                 x: 0.0,
                                 y: 0.0,
                                 width: out.width,
                                 size: ctx.size,
+                                face,
                             });
                             return out;
                         }
@@ -1417,13 +1512,15 @@ fn layout_frac(ctx: &Ctx, num: &Node, den: &Node, line_thickness: Option<Length>
         let dx = pad + (inner - bx.width) / 2.0;
         out.add_box(bx, dx, dy);
     }
-    out.items.push(Item::Rule {
-        x: pad,
-        y: -(axis + thickness / 2.0),
-        w: inner,
-        h: thickness,
-        color: ctx.color,
-    });
+    if ctx.visible {
+        out.items.push(Item::Rule {
+            x: pad,
+            y: -(axis + thickness / 2.0),
+            w: inner,
+            h: thickness,
+            color: ctx.color,
+        });
+    }
     out
 }
 
@@ -1613,6 +1710,7 @@ fn layout_embellished_stretchy(
                     max_ascent,
                     max_descent,
                 ),
+                &inner,
             );
         }
         _ => {}
@@ -1816,7 +1914,7 @@ fn layout_operator_base(ctx: &Ctx, node: &Node) -> MathBox {
         }
         Node::Styled { styles, children } if children.len() == 1 => {
             let inner = ctx.styled_child(styles);
-            decorate(styles, layout_operator_base(&inner, &children[0]))
+            decorate(styles, layout_operator_base(&inner, &children[0]), &inner)
         }
         _ => layout_node(ctx, node),
     }
@@ -1890,12 +1988,21 @@ fn layout_stretchy_operator(
     out.ascent = ascent;
     out.descent = height - ascent;
     let line_ascent = ctx.font.line_metrics().0 * ctx.scale;
+    let face = out
+        .items
+        .iter()
+        .find_map(|item| match *item {
+            Item::Glyph { id, .. } => Some(id.face()),
+            _ => None,
+        })
+        .unwrap_or(0);
     out.words.push(Word {
         text: c.to_string(),
         x: 0.0,
         y: -(out.ascent - line_ascent),
         width: advance,
         size: ctx.size,
+        face,
     });
     out
 }
@@ -1927,12 +2034,17 @@ fn layout_large_operator(ctx: &Ctx, c: char) -> MathBox {
         }
         Stretched::Assembly { .. } => 0.0,
     };
+    let word_face = match stretched {
+        Stretched::Glyph(g) => g.face(),
+        Stretched::Assembly { .. } => 0,
+    };
     out.words.push(Word {
         text: c.to_string(),
         x: 0.0,
         y: word_baseline,
         width: out.width,
         size: ctx.size,
+        face: word_face,
     });
     out
 }
@@ -1996,13 +2108,22 @@ fn dictionary_entry(text: &str, form: Form) -> (u8, u8, u8) {
 fn layout_token(ctx: &Ctx, text: &str, source: &str) -> MathBox {
     let mut out = layout_text_run(ctx, text);
     let text = source.trim();
-    if !text.is_empty() {
+    let face = out
+        .items
+        .iter()
+        .find_map(|item| match *item {
+            Item::Glyph { id, .. } => Some(id.face()),
+            _ => None,
+        })
+        .unwrap_or(0);
+    if !text.is_empty() && ctx.visible {
         out.words.push(Word {
             text: text.to_string(),
             x: 0.0,
             y: 0.0,
             width: out.width,
             size: ctx.size,
+            face,
         });
     }
     out
@@ -2037,7 +2158,9 @@ fn layout_text_run_unshaped(ctx: &Ctx, text: &str) -> MathBox {
         };
         let gid = ctx.script_glyph(gid);
         let advance = ctx.font.advance(gid) * ctx.scale;
-        out.items.push(ctx.glyph_item(gid, out.width, 0.0, false));
+        if ctx.visible {
+            out.items.push(ctx.glyph_item(gid, out.width, 0.0, false));
+        }
         out.width += advance;
         out.italic_correction = ctx.font.italic_correction(gid) * ctx.scale;
         if let Some(ink) = ctx.font.ink_box(gid) {
@@ -2103,7 +2226,9 @@ fn shape_text_run(ctx: &Ctx, text: &str) -> MathBox {
         } else {
             ctx.font.advance(gid) * ctx.scale
         };
-        out.items.push(ctx.glyph_item(gid, x, y, false));
+        if ctx.visible {
+            out.items.push(ctx.glyph_item(gid, x, y, false));
+        }
         out.italic_correction = ctx.font.italic_correction(gid) * ctx.scale;
         if let Some(ink) = ctx.font.ink_box(gid) {
             // Ink extents are signed: a glyph entirely above the baseline

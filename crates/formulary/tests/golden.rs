@@ -1408,6 +1408,62 @@ fn merror_border_reserves_space() {
 }
 
 #[test]
+fn style_attribute_boxes_pad_border_margin_and_size() {
+    let data = stix();
+    let font = MathFont::new(&data, 0).unwrap();
+    let laid = layout(
+        &parse(
+            r#"<math><mrow style="padding: 10px; border: 2px solid red; margin: 5px; width: 100px; height: 50px; background: #eee"><mspace width="20px" height="10px"/></mrow></math>"#,
+        )
+        .unwrap(),
+        &font,
+        &LayoutOptions { font_size: 16.0 },
+    );
+    // content 100x50 + 10px padding + 2px border on each side + 5px margin.
+    assert!((laid.width - 134.0).abs() < 1e-3, "{}", laid.width);
+    assert!((laid.ascent - 27.0).abs() < 1e-3, "{}", laid.ascent);
+    assert!((laid.descent - 57.0).abs() < 1e-3, "{}", laid.descent);
+    let background = laid
+        .items
+        .iter()
+        .find_map(|item| match *item {
+            formulary::Item::Background { x, y, w, h, .. } => Some((x, y, w, h)),
+            _ => None,
+        })
+        .expect("background covers the border box");
+    assert!((background.0 - 5.0).abs() < 1e-3);
+    assert!((background.2 - 124.0).abs() < 1e-3);
+    assert!((background.3 - 74.0).abs() < 1e-3);
+    let rules = laid
+        .items
+        .iter()
+        .filter(|item| matches!(item, formulary::Item::Rule { .. }))
+        .count();
+    assert_eq!(rules, 4);
+}
+
+#[test]
+fn visibility_hidden_keeps_layout_but_not_paint() {
+    let data = stix();
+    let font = MathFont::new(&data, 0).unwrap();
+    let hidden = layout(
+        &parse(r#"<math><mi style="visibility: hidden">x</mi><mn>2</mn></math>"#).unwrap(),
+        &font,
+        &LayoutOptions { font_size: 16.0 },
+    );
+    let visible = layout(
+        &parse("<math><mi>x</mi><mn>2</mn></math>").unwrap(),
+        &font,
+        &LayoutOptions { font_size: 16.0 },
+    );
+    assert!((hidden.width - visible.width).abs() < 1e-3);
+    let hidden_glyphs = glyphs(&hidden).len();
+    let visible_glyphs = glyphs(&visible).len();
+    assert_eq!(hidden_glyphs, visible_glyphs - 1);
+    assert!(!hidden.words.iter().any(|word| word.text == "x"));
+}
+
+#[test]
 fn mathbackground_paints_behind() {
     let data = stix();
     let font = MathFont::new(&data, 0).unwrap();

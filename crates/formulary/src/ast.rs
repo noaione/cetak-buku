@@ -55,6 +55,13 @@ impl Color {
     }
 }
 
+/// One CSS border side, resolved into layout units.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct BorderSide {
+    pub width: f32,
+    pub color: Option<Color>,
+}
+
 /// Style attributes valid on every MathML element, captured by a
 /// [`Node::Styled`] wrapper around the element they appeared on.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -68,9 +75,18 @@ pub struct StyleOverrides {
     pub color: Option<Color>,
     /// `mathbackground`: painted behind the subtree's box.
     pub background: Option<Color>,
-    /// Not a MathML attribute: a 1px border in this color around the box,
-    /// used for `merror`'s user-agent styling.
-    pub border: Option<Color>,
+    /// CSS `math-shift: normal|compact`: override cramped superscripts.
+    pub cramped: Option<bool>,
+    /// CSS padding, margin and border (top, right, bottom, left), in layout
+    /// units. Borders also need a color.
+    pub padding: Option<[f32; 4]>,
+    pub margin: Option<[f32; 4]>,
+    pub box_border: Option<[BorderSide; 4]>,
+    /// CSS content-box width and block size.
+    pub width: Option<f32>,
+    pub height: Option<f32>,
+    /// CSS visibility; `false` hides this subtree, children may override.
+    pub visibility: Option<bool>,
     /// `dir`: layout direction for the subtree.
     pub dir: Option<Direction>,
 }
@@ -85,6 +101,8 @@ impl StyleOverrides {
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableCell {
     pub content: Node,
+    /// CSS padding on the `<mtd>` itself; `None` means the Core UA padding.
+    pub padding: Option<[f32; 4]>,
     /// `rowspan`, clamped to at least 1 (and to the table's extent at
     /// layout time).
     pub row_span: u32,
@@ -96,6 +114,7 @@ impl TableCell {
     pub fn new(content: Node) -> Self {
         TableCell {
             content,
+            padding: None,
             row_span: 1,
             col_span: 1,
         }

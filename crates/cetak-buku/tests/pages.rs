@@ -4599,6 +4599,20 @@ fn mathml_that_cannot_be_drawn_is_an_error() {
 }
 
 #[test]
+fn mathml_takes_css_box_properties() {
+    let page = draw(
+        "body { margin: 0 } math { font-size: 20px } mfrac { padding: 8px; border: 2px solid red; background: #eeeeee } mi { visibility: hidden }",
+        "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mfrac><mi>x</mi><mn>1</mn></mfrac></math>",
+    )
+    .unwrap();
+    let words: Vec<&str> = page.words.iter().map(|word| word.text.as_str()).collect();
+    assert_eq!(words, ["1"], "{words:?}");
+    let (pixels, (width, height)) = rgb8(&page.image().unwrap());
+    assert!(width > 0 && height > 0);
+    assert!(pixels.chunks(3).any(|rgb| rgb[0] > 200 && rgb[1] < 50));
+}
+
+#[test]
 fn mathml_falls_back_to_another_font_for_missing_glyphs() {
     let page = draw(
         "@font-face { font-family: BookMath; src: url(math.otf) } \

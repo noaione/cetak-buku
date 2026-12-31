@@ -22,12 +22,13 @@ use crate::style::{
     BoxSizing, Break, Caps, CaptionSide, Case, Clear, ClipPath, Collapse, Color, ContainerType,
     Counters, Display, Emphasis, FilterOp, Float, FontFeatures, FontKerning, FontStyle, FontUnit,
     FontVariations, Gradient, GradientKind, HangingPunctuation, Hyphens, ImageSide, ImageSlice,
-    LIGHTER, Layers, Length, LineBreak, LineHeight, LineStyle, ListPlace, ListStyle, Matrix,
-    ObjectFit, Overflow, OverflowWrap, Place, Position, Property, Quotes, RadialSize, Radius,
-    Repeat, RubyAlign, RubyMerge, RubyOverhang, RubyPosition, Say, Set, Shadow, Shape, SkipInk,
-    TabSize, TableLayout, TextAlign, TextAutospace, TextCombine, TextDirection, TextOrientation,
-    TextSpacingTrim, TextTransform, TextWrapMode, TextWrapStyle, Thickness, Toward, Transform,
-    UnicodeBidi, Unit, VerticalAlign, Visibility, WhiteSpace, WordBreak, WritingMode, matrix, px,
+    LIGHTER, Layers, Length, LineBreak, LineHeight, LineStyle, ListPlace, ListStyle, MathDepth,
+    MathShift, MathStyle, Matrix, ObjectFit, Overflow, OverflowWrap, Place, Position, Property,
+    Quotes, RadialSize, Radius, Repeat, RubyAlign, RubyMerge, RubyOverhang, RubyPosition, Say, Set,
+    Shadow, Shape, SkipInk, TabSize, TableLayout, TextAlign, TextAutospace, TextCombine,
+    TextDirection, TextOrientation, TextSpacingTrim, TextTransform, TextWrapMode, TextWrapStyle,
+    Thickness, Toward, Transform, UnicodeBidi, Unit, VerticalAlign, Visibility, WhiteSpace,
+    WordBreak, WritingMode, matrix, px,
 };
 
 pub type Parsed<T> = Result<T, ParseError<()>>;
@@ -2094,6 +2095,32 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
             Set::Opacity(value.clamp(0.0, 1.0))
         }
         "visibility" => Set::Visibility(word(input, Visibility::parse)?),
+        "math-style" => Set::MathStyle(Some(word(input, |word| match word {
+            "normal" => Some(MathStyle::Normal),
+            "compact" => Some(MathStyle::Compact),
+            _ => None,
+        })?)),
+        "math-shift" => Set::MathShift(Some(word(input, |word| match word {
+            "normal" => Some(MathShift::Normal),
+            "compact" => Some(MathShift::Compact),
+            _ => None,
+        })?)),
+        "math-depth" => {
+            if input
+                .try_parse(|input| input.expect_ident_matching("auto-add"))
+                .is_ok()
+            {
+                Set::MathDepth(Some(MathDepth::AutoAdd))
+            } else if let Ok(function) = input.try_parse(|input| input.expect_function().cloned()) {
+                if !function.eq_ignore_ascii_case("add") {
+                    return Err(input.new_error_for_next_token());
+                }
+                let value = input.parse_nested_block(|input| Ok(input.expect_integer()?))?;
+                Set::MathDepth(Some(MathDepth::Add(value)))
+            } else {
+                Set::MathDepth(Some(MathDepth::Value(input.expect_integer()?)))
+            }
+        }
         "transform" => Set::Transform(transform(input)?),
         "translate" => Set::Translate(individual_translate(input)?),
         "rotate" => Set::Rotate(individual_rotate(input)?),

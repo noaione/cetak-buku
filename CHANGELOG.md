@@ -16,6 +16,10 @@ The first version.
   `shape-outside`, columns, flex, grid and large first letters work, and so do `orphans`, `widows` and breaks.
 - **Japanese:** vertical text in both directions, furigana, emphasis marks, upright numbers, and the spacing of brackets
   and stops.
+- **MathML:** presentation MathML with fractions, radicals, scripts, limits, tables, stretchy operators, colors and
+  backgrounds, and legacy `mfenced` and `ms`. It uses a vendored `formulary` and the same fonts as the page; CSS
+  `color`, `background-color` and `font-size` inside math are carried over. Missing glyphs and Arabic token text are
+  refused with an error.
 - **Other languages:** Arabic and Hebrew from right to left, and hyphens for 11 languages.
 - **Fonts:** TrueType, OpenType, WOFF and WOFF2 of the book, and those of the system for each language.
   `Painter::taken` says which ones were used.

@@ -27,6 +27,8 @@ uv run scripts/compare.py pages --chrome path/to/chrome-headless-shell
 uv run scripts/compare.py pages bg- sh- --chrome path/to/chrome-headless-shell
 # boxes that go on over the end of a page
 uv run scripts/compare.py breaks
+# MathML sample pages
+uv run scripts/compare.py pages --json scripts/mathml.json --out mathml-pages --chrome path/to/chrome-headless-shell
 # values that may hang or crash
 uv run scripts/compare.py extreme
 # the text of real books, next to an older build
@@ -54,6 +56,7 @@ These are not bugs:
 - Words that break at another place with `hyphens: auto`, as Chrome has other dictionaries.
 - `:lang()` with a list or `*`, `hanging-punctuation: allow-end` and `text-spacing-trim: trim-all`. Chrome does not have
   them, and we follow the specification.
+- MathML differences listed [below](#mathml), where Chromium is wrong or old.
 
 **`breaks`** has nothing to compare with, so look at `breaks/sheet.png`. It has the first three pages of each.
 
@@ -88,6 +91,36 @@ once.
 For how text flows, there is something to compare with. Chrome prints a document to a PDF with `Page.printToPDF` and a
 size and margins in `@page`, and any PDF renderer draws that. A chapter of an English novel became 32 pages, and
 one of a Japanese novel 65, with furigana and the frame around its title.
+
+## mathml
+
+MathML has two harnesses. `uv run scripts/mathml.py corpus` runs the vendored `formulary` WPT MathML corpus
+(`sandbox/wpt/mathml`, fetched with `crates/formulary/tools/fetch-wpt.sh`): 780 files and 2,832 `<math>` fragments,
+2,777 rendered (2,478 without warnings, 299 recovered as `mrow`), 55 malformed fragments rejected by the XML parser,
+and no invariant failures. `uv run scripts/mathml.py compare` renders formulary's golden cases and the samples in
+`scripts/mathml.json` next to Chromium with the vendored STIX Two Math font into `target/mathml/` (and a `sheet.png`
+contact sheet). For our own renderer, `uv run scripts/compare.py pages --json scripts/mathml.json --out mathml-pages
+--chrome sandbox/chrome-headless-shell-mac-arm64/chrome-headless-shell` compares the same 30 sample pages, with names,
+words and pixels.
+
+On 2026-12-31, all 30 pages are drawn, 6 pass the harness's same threshold (at most 60 CSS pixels and no word
+off), and the rest differ mostly where Chromium deviates from MathML Core, or has bugs:
+
+- Chromium does not apply the `ssty` OpenType script alternates (MathML Core issue #135). We do, so script glyphs and
+  their widths differ slightly (for example digit 2 at 14px is 7.34px wide, Chromium uses its 6.94px normal glyph).
+- Chromium leaves an extra 0.4em blank width after `msqrt`: at 20px `<msqrt>x</msqrt>` is 35.42px wide while the
+  radical glyph advance plus `x` is 27.06px; the overbar ink still ends at the radicand. This shifts centered block
+  formulas and the text after inline ones in Chromium. We use the width the glyph actually occupies.
+- Chromium does not render legacy `mfenced` or the quote attributes of `ms`; WPT says `mfenced` is removed from
+  MathML Core, but older books and the W3C EPUB test `cnt-mathml-support` use it, so we render its fences and
+  separators (and `ms` quotes). The W3C test is drawn by our renderer with its parentheses (`draw --flow 600x800`).
+- Chromium's `mathvariant` support is incomplete (for example `mathvariant="bold"` on B keeps the italic glyph). We
+  follow the MathML Core variant mappings.
+- Chromium draws stretched fence glyphs with a wider box than their advance (a 20px `(` is 12.66px wide instead of
+  its 9.46px glyph advance), and centers block math with border/padding in the border box instead of the content box.
+  We use the glyph advance and the CSS content box.
+- WPT's `msqrt` and script-level checks and the `mfrac` UA stylesheet (1px inline padding) are followed by both, after
+  fixing the padding in the vendored formulary.
 
 ## what it found
 

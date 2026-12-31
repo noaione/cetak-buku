@@ -50,7 +50,7 @@ the target is all that can be seen on a page, and not to be conforming.
 | flowing layouts | must | yes |
 | `-epub-` names of properties, outdated | should | yes |
 | vertical text, furigana and marks next to text | should | yes |
-| MathML | must | never |
+| MathML | must | yes, with [what it has](#mathml) |
 | all of CSS that browsers have | should | only what books use |
 | scripts, sound and video | should | never |
 
@@ -107,6 +107,7 @@ It works in five steps, and each can be tested without the next one:
 | `data:` links | `data-url` |
 | where a line may break | `icu_segmenter` |
 | which characters stand upright in vertical text | `icu_properties` |
+| MathML | vendored `formulary`, MIT or Apache-2.0 |
 
 `harfrust` stays at the version that `usvg` has, so that there are not two.
 `blitz` does all of this, but is a beta and has `stylo`, the whole CSS engine of Firefox. `taffy` is only called for
@@ -270,6 +271,29 @@ Not supported:
 - A paragraph with lines that go another way than those of the page. Something in a line can have them, as the template
   puts images in the middle of the page with that.
 
+## mathml
+
+Done for presentation MathML, with the vendored [`formulary`](../crates/formulary) crate. The `<math>` subtree is
+serialized from the page's tree, parsed with MathML Core error recovery, and laid out with OpenType MATH metrics from a
+font that has them: the book's CSS font with a MATH table first, then an installed math font (STIX Two Math, Latin
+Modern Math, Cambria Math, Noto Sans Math and others), then the bundled STIX Two Math (SIL OFL 1.1). A missing glyph or
+Arabic token text is an error; malformed XML is an error.
+
+- Inline `<math>` is an atom in a line and sits on its baseline. `<math display="block">` and CSS `display: block math`
+  are block boxes, centered on the page and filling the line width. `display: math` and `display: inline math` are
+  inline. CSS on the math element uses the ordinary box model (size, margins, padding, borders, backgrounds, radius,
+  transforms, effects, flex, grid, floats, `::first-line` and so on). Inside the formula, CSS `color`,
+  `background-color` and `font-size` are carried over as `mathcolor`, `mathbackground` and `mathsize`.
+- The display list (glyph ids, rules, backgrounds) is painted with our outlines and `vello_cpu`, so formulas stay
+  sharp at any DPI and share the page's scale. Its token text goes into `Page::words`.
+- Supported: token elements (`mi`, `mn`, `mo`, `mtext`, `ms`), `mrow`, `mfrac` (including `linethickness`),
+  `msqrt`/`mroot`, `msub`/`msup`/`msubsup`, `munder`/`mover`/`munderover` (accents, movable limits), `mmultiscripts`,
+  `mtable`/`mtr`/`mtd` (alignment and spans), `mspace`, `mstyle`, `mpadded`, `mphantom`, `merror`,
+  `semantics`/`maction`, and legacy `mfenced`. Operator dictionary spacing and forms, stretchy fences and large
+  operators, math variants, script-level `ssty` alternates, colors and backgrounds, and right-to-left mirrored rows.
+- Not supported: Arabic-script token content, line breaking inside a formula (a long formula is one box; in a flowing
+  book it is scaled down to fit), and CSS other than the colors and font size above on elements inside the formula.
+
 ## later
 
 What a book may have and we do not draw, sorted by how likely manga and novels are to need it. EPUB 3.4 says that a
@@ -345,8 +369,7 @@ found](comparing.md#what-it-found) has what is still wrong with it:
 
 ### 6. never
 
-MathML, scripts with `<canvas>`, video, sound and animations. No manga or novel here has MathML, so a page with it only
-says that it is not supported. some books have scripts, and are drawn without them.
+Scripts with `<canvas>`, video, sound and animations. some books have scripts, and are drawn without them.
 
 ## flex and grid
 

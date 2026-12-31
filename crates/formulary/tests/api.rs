@@ -109,3 +109,45 @@ fn arabic_text_detection() {
     // text, not RTL layout.
     assert!(!has("<math dir=\"rtl\"><msqrt><mi>x</mi></msqrt></math>"));
 }
+
+#[test]
+fn tokens_keep_source_text_for_words() {
+    let data = stix();
+    let font = MathFont::new(&data, 0).unwrap();
+    let tree = parse("<math><mi>x</mi><mo>+</mo><mn>2</mn></math>").unwrap();
+    let laid = layout(&tree, &font, &LayoutOptions { font_size: 16.0 });
+    let words: Vec<&str> = laid.words.iter().map(|word| word.text.as_str()).collect();
+    assert_eq!(words, ["x", "+", "2"]);
+    assert!(laid.words.iter().all(|word| word.width > 0.0));
+}
+
+#[test]
+fn ms_is_not_a_space_like_operand() {
+    let data = stix();
+    let font = MathFont::new(&data, 0).unwrap();
+    let opts = LayoutOptions { font_size: 18.0 }; // 1/18 em == 1 unit
+    let spaced = layout(
+        &parse("<math><ms lquote=\"\" rquote=\"\">a</ms><mo>+</mo><mn>1</mn></math>").unwrap(),
+        &font,
+        &opts,
+    );
+    let bare = layout(
+        &parse("<math><ms lquote=\"\" rquote=\"\">a</ms><mtext>+</mtext><mn>1</mn></math>")
+            .unwrap(),
+        &font,
+        &opts,
+    );
+    assert!((spaced.width - bare.width - 8.0).abs() < 1e-3);
+    // mtext is space-like, so the minus before an identifier stays prefix.
+    let after_mtext = layout(
+        &parse("<math><mtext>pad</mtext><mo>&#x2212;</mo><mi>b</mi></math>").unwrap(),
+        &font,
+        &opts,
+    );
+    let as_text = layout(
+        &parse("<math><mtext>pad</mtext><mtext>&#x2212;</mtext><mi>b</mi></math>").unwrap(),
+        &font,
+        &opts,
+    );
+    assert!((after_mtext.width - as_text.width).abs() < 1e-3);
+}

@@ -129,21 +129,31 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
     let name = node.tag_name().name();
     match name {
         "mi" => {
-            let text = text_content(node);
+            let source = text_content(node);
             let styled = match variant_attr(node) {
-                Some(v) => apply(&text, v),
+                Some(v) => apply(&source, v),
                 // Single-char <mi> defaults to math italic.
-                None if text.chars().count() == 1 => text.chars().map(to_math_italic).collect(),
-                None => text,
+                None if source.chars().count() == 1 => source.chars().map(to_math_italic).collect(),
+                None => source.clone(),
             };
-            Node::Identifier(styled)
+            Node::Identifier {
+                text: styled,
+                source,
+            }
         }
-        "mn" => Node::Number(styled_text(node)),
+        "mn" => Node::Number {
+            text: styled_text(node),
+            source: text_content(node),
+        },
         // `<ms>` renders as text wrapped in its quote characters.
         "ms" => {
             let lquote = node.attribute("lquote").unwrap_or("\"");
             let rquote = node.attribute("rquote").unwrap_or("\"");
-            Node::Text(format!("{lquote}{}{rquote}", styled_text(node)))
+            let source = text_content(node);
+            Node::String {
+                text: format!("{lquote}{}{rquote}", styled_text(node)),
+                source,
+            }
         }
         // `<semantics>` and legacy `<maction>` render their first child;
         // annotations and alternate actions are ignored.
@@ -166,6 +176,7 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
         "mfenced" => {
             let mo = |text: &str| Node::Operator {
                 text: text.to_string(),
+                source: text.to_string(),
                 attrs: OperatorAttrs::default(),
             };
             let open = node.attribute("open").unwrap_or("(").trim();
@@ -195,6 +206,7 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
         }
         "mo" => Node::Operator {
             text: text_content(node),
+            source: text_content(node),
             attrs: OperatorAttrs {
                 form: match node.attribute("form") {
                     Some("infix") => Some(Form::Infix),
@@ -212,7 +224,10 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
                 maxsize: length_attr(node, "maxsize"),
             },
         },
-        "mtext" => Node::Text(styled_text(node)),
+        "mtext" => Node::Text {
+            text: styled_text(node),
+            source: text_content(node),
+        },
         "mrow" => Node::Row(parse_children(node, warnings)),
         "mfrac" => {
             let mut children = parse_children(node, warnings);
@@ -375,7 +390,10 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
             if node.children().any(|c| c.is_element()) {
                 Node::Row(parse_children(node, warnings))
             } else {
-                Node::Text(text_content(node))
+                Node::Text {
+                    text: text_content(node),
+                    source: text_content(node),
+                }
             }
         }
     }

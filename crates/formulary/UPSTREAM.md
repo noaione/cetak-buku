@@ -9,3 +9,6 @@ What changed here:
   shaping and the rest of `cetak-buku` share one font stack (`harfrust` and `usvg` already use those versions).
 - Adapted to the `harfrust` 0.16 shaping API and the newer `read-fonts` coverage and GSUB types.
 - The WPT corpus test finds `sandbox/wpt/mathml` (or `WPT_MATHML`), fetched by `tools/fetch-wpt.sh`.
+- Added the UA stylesheet's 1px inline padding to `mfrac`, fixed `<ms>` vs `<mtext>` space-like handling, and
+  kept token source text as word boxes for `Page::words` (empty-width accents included).
+- The WPT corpus's linear-scaling invariant accounts for that absolute 1px `mfrac` padding.

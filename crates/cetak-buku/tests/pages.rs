@@ -7,8 +7,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use nmanga_ebook_paint::{File, Options, Page, PaintError, Painter, Paper, Scale};
-use nmanga_image::codec::{self, Image};
+use cetak_buku::{File, Options, Page, PaintError, Painter, Paper, Scale};
+use image::{DynamicImage as Image, GenericImageView, ImageFormat};
 
 use library::Library;
 
@@ -34,10 +34,22 @@ const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 4 2\"
     <rect width=\"2\" height=\"2\" fill=\"red\"/><rect x=\"2\" width=\"2\" height=\"2\" fill=\"blue\"/>\
     <g clip-path=\"url(#half)\"><path class=\"line\" d=\"M2 0v2\" stroke=\"#0f0\"/></g></svg>";
 
+/// A gray PNG.
+fn png(pixels: Vec<u8>, (width, height): (u32, u32)) -> Vec<u8> {
+    let image = image::GrayImage::from_raw(width, height, pixels).unwrap();
+    let mut file = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut file, ImageFormat::Png).unwrap();
+    file.into_inner()
+}
+
+fn rgb8(image: &Image) -> (Vec<u8>, (u32, u32)) {
+    (image.to_rgb8().into_raw(), image.dimensions())
+}
+
 /// A gray image of 40x60 pixels that gets lighter to the right.
 fn picture() -> Vec<u8> {
     let pixels = (0..60).flat_map(|_| (0..40).map(|x| x * 6)).collect();
-    codec::encode_png(&codec::from_pixels(pixels, (40, 60)).unwrap()).unwrap()
+    png(pixels, (40, 60))
 }
 
 /// Draws a page of 100x100, with a pixel for each CSS pixel if it has no image.
@@ -76,11 +88,11 @@ fn tests() -> PathBuf {
 }
 
 fn font() -> PathBuf {
-    tests().join("../../nmanga-gui/fonts/Inter.ttf")
+    tests().join("Inter.ttf")
 }
 
 fn color(image: &Image, x: usize, y: usize) -> [u8; 3] {
-    let (pixels, (width, _)) = codec::rgb8(image).unwrap();
+    let (pixels, (width, _)) = rgb8(image);
     let at = (y * width as usize + x) * 3;
     [pixels[at], pixels[at + 1], pixels[at + 2]]
 }
@@ -107,7 +119,7 @@ fn text_is_where_a_browser_has_it() {
     let page = Painter::new(Library)
         .paint("text.xhtml", &text, &files, Options::default())
         .unwrap();
-    assert_eq!(page.image().unwrap().size(), (1875, 2500), "300 DPI");
+    assert_eq!(page.image().unwrap().dimensions(), (1875, 2500), "300 DPI");
 
     let mut left = page.words;
     let expected = fs::read_to_string(folder.join("text.tsv")).unwrap();
@@ -129,7 +141,7 @@ fn text_is_where_a_browser_has_it() {
 fn an_image_that_is_all_of_the_page_keeps_its_pixels() {
     let image = "<div style=\"position: absolute; overflow: hidden; width: 20px; height: 30px\">\
                  <img src=\"a.png\" style=\"position: absolute; height: 100%; z-index: -1\"/>";
-    let original = codec::open_bytes(picture()).unwrap();
+    let original = image::load_from_memory(&picture()).unwrap();
     let whole = |more: &str| {
         let body = format!("{image}{more}</div>");
         draw_as("width=20,height=30", "body { background: white }", &body).unwrap()
@@ -137,17 +149,14 @@ fn an_image_that_is_all_of_the_page_keeps_its_pixels() {
 
     let page = whole("");
     assert!(page.over.is_none());
-    assert_eq!(
-        page.image().unwrap().tobytes().unwrap(),
-        original.tobytes().unwrap()
-    );
+    assert_eq!(page.image().unwrap().as_bytes(), original.as_bytes());
 
     // What is on top only changes its own pixels, and the page only has colors if that has some.
     for (shade, expected) in [("#ffffff", WHITE), ("#ff0000", RED)] {
         let style = format!("position: absolute; background: {shade}; width: 5px; height: 5px");
         let page = whole(&format!("<div style=\"{style}\"/>")).image().unwrap();
-        assert_eq!(page.size(), (40, 60));
-        assert_eq!(codec::is_stored_gray(&page), expected == WHITE);
+        assert_eq!(page.dimensions(), (40, 60));
+        assert_eq!((page.color() == image::ColorType::L8), expected == WHITE);
         assert_eq!(color(&page, 9, 9), expected);
         assert_eq!(color(&page, 10, 9), [60; 3]);
         assert_eq!(color(&page, 39, 59), [234; 3]);
@@ -666,13 +675,13 @@ fn a_document_that_is_an_svg_is_drawn() {
     let page = Painter::new(Library).paint("page.svg", text, &files, Options::default());
     let page = page.unwrap();
     assert_eq!(page.view, (20.0, 30.0));
-    assert_eq!(page.image().unwrap().size(), (40, 60));
+    assert_eq!(page.image().unwrap().dimensions(), (40, 60));
     let options = Options {
         scale: Scale::Width(30),
         ..Options::default()
     };
     let small = Painter::new(Library).paint("page.svg", text, &files, options);
-    assert_eq!(small.unwrap().image().unwrap().size(), (30, 45));
+    assert_eq!(small.unwrap().image().unwrap().dimensions(), (30, 45));
     assert!(page.over.is_none() && asked.load(Ordering::Relaxed) > 0);
 }
 
@@ -773,8 +782,7 @@ fn an_image_with_its_own_size_keeps_its_pixels() {
     let pixels: Vec<u8> = (0..20 * 20)
         .map(|at| if (at % 20 + at / 20) % 2 == 0 { 0 } else { 255 })
         .collect();
-    let image = codec::from_pixels(pixels, (20, 20)).unwrap();
-    let image = codec::encode_png(&image).unwrap();
+    let image = png(pixels, (20, 20));
     let files = |_: &str, link: &str| {
         let path = link.to_owned();
         Some(File {
@@ -829,7 +837,7 @@ fn a_page_with_a_small_image_keeps_the_scale_it_was_asked_for() {
         let page = Painter::new(Library)
             .paint("page.xhtml", &text, &files, Options::default())
             .unwrap();
-        page.image().unwrap().size()
+        page.image().unwrap().dimensions()
     };
     // 300 DPI stays 300 DPI, although the image has only one pixel for each CSS pixel.
     assert_eq!(draw("width: 40px; height: 60px"), (313, 313));
@@ -877,7 +885,7 @@ fn odd_pages_do_not_take_all_of_the_stack_or_memory() {
     assert!(draw("", &tables).is_ok());
     let huge = "<img src=\"a.png\" style=\"width: 9000000px; height: 9000000px\"/>";
     let page = draw("", huge).unwrap().image().unwrap();
-    assert_eq!(page.size(), (100, 100));
+    assert_eq!(page.dimensions(), (100, 100));
 }
 
 /// Draws text that flows on pages that have 200x100 inside of their margins, with lines of 10 pixels.
@@ -944,7 +952,7 @@ fn text_goes_on_as_many_pages_as_it_needs() {
     assert!(pages.len() > 10);
     assert_eq!(text(&pages).join(" "), all.join(" "));
     for page in &pages {
-        assert_eq!(page.image().unwrap().size(), (250, 150));
+        assert_eq!(page.image().unwrap().dimensions(), (250, 150));
         for word in &page.words {
             assert!(word.x >= 24.9 && word.x + word.width <= 225.1, "{word:?}");
             assert!(word.y >= 23.9 && word.y + word.height <= 126.1, "{word:?}");
@@ -2672,7 +2680,7 @@ fn first_line_marker_and_content_images_draw() {
     .unwrap()
     .image()
     .unwrap();
-    let (pixels, (width, height)) = codec::rgb8(&img).unwrap();
+    let (pixels, (width, height)) = rgb8(&img);
     let has_red_marker = (0..height as usize).any(|y| {
         (0..40).any(|x| {
             let at = (y * width as usize + x) * 3;
@@ -2804,7 +2812,7 @@ fn text_wrap_mode_and_balance_work() {
     };
     let auto = words("");
     let bal = words("text-wrap: balance");
-    let line1_end = |ws: &[nmanga_ebook_paint::Word]| {
+    let line1_end = |ws: &[cetak_buku::Word]| {
         ws.iter()
             .filter(|w| (w.y - ws[0].y).abs() < 0.1)
             .map(|w| w.x + w.width)
@@ -2826,8 +2834,7 @@ fn japanese_spacing_properties_work() {
         .unwrap()
         .words
     };
-    let span =
-        |ws: &[nmanga_ebook_paint::Word]| ws.last().unwrap().x + ws.last().unwrap().width - ws[0].x;
+    let span = |ws: &[cetak_buku::Word]| ws.last().unwrap().x + ws.last().unwrap().width - ws[0].x;
     // `text-autospace: normal` adds space between kanji and Latin/digits.
     let no_auto = words("text-autospace: no-autospace", "<p>漢a1</p>");
     let auto = words("text-autospace: normal", "<p>漢a1</p>");
@@ -2939,7 +2946,7 @@ fn underline_skips_descenders_unless_turned_off() {
             .unwrap()
             .image()
             .unwrap();
-        let (pixels, (width, height)) = codec::rgb8(&image).unwrap();
+        let (pixels, (width, height)) = rgb8(&image);
         let mut count = 0;
         for y in 0..height as usize {
             for x in 0..width as usize {
@@ -3313,7 +3320,7 @@ fn background_image_clip_origin_and_shorthand_work() {
     .unwrap()
     .image()
     .unwrap();
-    let (pixels, (width, height)) = codec::rgb8(&img).unwrap();
+    let (pixels, (width, height)) = rgb8(&img);
     let red_count = (0..height as usize)
         .flat_map(|y| (0..width as usize).map(move |x| (x, y)))
         .filter(|&(x, y)| {
@@ -3346,7 +3353,7 @@ fn box_shadow_text_shadow_and_text_stroke_draw() {
     .unwrap()
     .image()
     .unwrap();
-    let (pixels, (width, height)) = codec::rgb8(&img).unwrap();
+    let (pixels, (width, height)) = rgb8(&img);
     let has_red = (0..height as usize).any(|y| {
         (0..width as usize).any(|x| {
             let at = (y * width as usize + x) * 3;
@@ -3363,7 +3370,7 @@ fn box_shadow_text_shadow_and_text_stroke_draw() {
     .unwrap()
     .image()
     .unwrap();
-    let (pixels, (width, height)) = codec::rgb8(&img).unwrap();
+    let (pixels, (width, height)) = rgb8(&img);
     let has_red = (0..height as usize).any(|y| {
         (0..width as usize).any(|x| {
             let at = (y * width as usize + x) * 3;
@@ -3385,7 +3392,7 @@ fn box_shadow_text_shadow_and_text_stroke_draw() {
 #[test]
 fn rtl_and_bidi_layout_works() {
     let face = "@font-face { font-family: A; src: url(font.ttf) } body { margin: 0; font-family: A; font-size: 10px }";
-    fn find<'a>(page: &'a Page, text: &str) -> &'a nmanga_ebook_paint::Word {
+    fn find<'a>(page: &'a Page, text: &str) -> &'a cetak_buku::Word {
         page.words
             .iter()
             .find(|w| w.text == text)
@@ -3478,7 +3485,7 @@ fn rtl_and_bidi_layout_works() {
     .unwrap()
     .image()
     .unwrap();
-    let (pixels, (width, height)) = codec::rgb8(&img).unwrap();
+    let (pixels, (width, height)) = rgb8(&img);
     let yellow = |x: usize, y: usize| {
         let at = (y * width as usize + x) * 3;
         pixels[at] > 200 && pixels[at + 1] > 200 && pixels[at + 2] < 50
@@ -3500,7 +3507,7 @@ fn rtl_and_bidi_layout_works() {
     .unwrap()
     .image()
     .unwrap();
-    let (pixels, (width, height)) = codec::rgb8(&img).unwrap();
+    let (pixels, (width, height)) = rgb8(&img);
     let red = |x: usize, y: usize| {
         let at = (y * width as usize + x) * 3;
         pixels[at] > 200 && pixels[at + 1] < 50 && pixels[at + 2] < 50
@@ -3562,7 +3569,7 @@ fn individual_transforms_gradients_lists_and_effects_work() {
     .unwrap()
     .image()
     .unwrap();
-    let (pixels, (w, _h)) = codec::rgb8(&img).unwrap();
+    let (pixels, (w, _h)) = rgb8(&img);
     let is_red = |x: usize, y: usize| {
         let at = (y * w as usize + x) * 3;
         pixels[at] > 200 && pixels[at + 1] < 50 && pixels[at + 2] < 50
@@ -3630,7 +3637,7 @@ fn individual_transforms_gradients_lists_and_effects_work() {
     .unwrap()
     .image()
     .unwrap();
-    let (pixels, (w, _h)) = codec::rgb8(&img).unwrap();
+    let (pixels, (w, _h)) = rgb8(&img);
     let is_red = |x: usize, y: usize| {
         let at = (y * w as usize + x) * 3;
         pixels[at] > 200 && pixels[at + 1] < 50 && pixels[at + 2] < 50
@@ -3883,9 +3890,8 @@ fn a_part_of_a_line_has_a_look_of_its_own() {
         let found = color(&image, x + 1, 2);
         let off = found.iter().zip(over).map(|(a, b)| a.abs_diff(b)).max();
         assert!(off <= Some(1), "{look}: {found:?}");
-        let places = |words: &[nmanga_ebook_paint::Word]| {
-            let place =
-                |word: &nmanga_ebook_paint::Word| (word.x.round() as i64, word.y.round() as i64);
+        let places = |words: &[cetak_buku::Word]| {
+            let place = |word: &cetak_buku::Word| (word.x.round() as i64, word.y.round() as i64);
             words.iter().map(place).collect::<Vec<_>>()
         };
         assert_eq!(places(&moved), places(&words), "{look}");

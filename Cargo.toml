@@ -1,0 +1,73 @@
+[workspace]
+resolver = "3"
+members = ["crates/cetak-buku"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["noaione <noaione@n4o.xyz>", "serik.at collective <intra@serik.at>"]
+license = "MPL-2.0"
+repository = "https://github.com/noaione/cetak-buku"
+rust-version = "1.101.0"
+keywords = ["epub", "ebook", "render", "manga"]
+
+[workspace.dependencies]
+## Reading
+# MIT. Reads XHTML without expanding entities. `escape-html` knows `&nbsp;` and the other entities that HTML
+# pages use without declaring them
+quick-xml = { version = "0.43.0", features = ["escape-html"] }
+
+## Drawing
+# MPL-2.0. Splits CSS into tokens and rules, and knows the names of colors
+cssparser = "0.38.0"
+# MIT or Apache-2.0. Reads `data:` links, and `usvg` has it too
+data-url = "0.3.2"
+# MIT. Places the glyphs of a text, and has their outlines. The version that `usvg` has
+harfrust = "0.16.2"
+# MIT or Apache-2.0. Hyphenation patterns for `hyphens: auto`. CJK (`ja`, `zh`, `ko`) is not in
+# `hypher` because it breaks per character via `icu_segmenter`.
+hypher = { version = "0.1.8", default-features = false, features = [
+    "alloc",
+    "dutch",
+    "english",
+    "french",
+    "german",
+    "italian",
+    "polish",
+    "portuguese",
+    "russian",
+    "spanish",
+    "swedish",
+    "ukrainian",
+] }
+# Unicode-3.0. Where a line of text can end, with the rules of CSS. `url` has the rest of ICU4X too
+icu_locale_core = { version = "2.4.0", default-features = false }
+icu_properties = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+icu_segmenter = { version = "2.4.0", default-features = false, features = ["compiled_data"] }
+# MIT or Apache-2.0. Makes an SVG simple enough to paint. Not with its fonts, as those of a page are used
+usvg = { version = "0.51.0", default-features = false, features = ["text"] }
+# MIT. Only the layout of `flex` and `grid`, for one box at a time
+taffy = { version = "0.17.0", default-features = false, features = ["std", "calc", "flexbox", "grid"] }
+# MIT or Apache-2.0. Paints on the CPU
+vello_cpu = { version = "0.5.0", default-features = false, features = ["std", "u8_pipeline"] }
+# MIT. Unpacks WOFF and WOFF2
+wuff = "0.2.10"
+# MIT or Apache-2.0. Unicode Bidirectional Algorithm.
+unicode-bidi = { version = "0.3.18", default-features = false, features = ["std", "hardcoded-data"] }
+# MIT. Finds the fonts of the system
+fontdb = { version = "0.24.0", default-features = false, features = ["fontconfig", "fs", "memmap", "std"] }
+
+## Error handling
+thiserror = "2.0.28"
+
+## Tests and examples
+# MIT or Apache-2.0
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+# Drawing takes many times longer without this.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false

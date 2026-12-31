@@ -238,8 +238,8 @@ def normalize_wpt_html(source, page_dir, root):
         meta.set("content", "width=800, height=600")
         head.insert(0, meta)
         style = ElementTree.Element("{http://www.w3.org/1999/xhtml}style")
-        # Browsers have an 8px body margin; cetak-buku deliberately starts at 0.
-        style.text = "body{margin:8px}"
+        # A fixed body margin is not part of this renderer; keep the page at 0.
+        style.text = ""
         head.insert(1, style)
 
     def esc_text(text):

@@ -1,0 +1,22 @@
+[package]
+name = "cetak-buku-epub"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+description = "Reads the package of an EPUB: its files, the order of its pages, and how they are shown"
+
+[dependencies]
+encoding_rs.workspace = true
+quick-xml.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+cetak-buku.workspace = true
+image.workspace = true
+tempfile.workspace = true

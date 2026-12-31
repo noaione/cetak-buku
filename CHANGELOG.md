@@ -1,0 +1,31 @@
+# changelog
+
+All notable changes to this project are documented in this file.
+The format follows [Keep a Changelog](https://keepachangelog.com/), and the
+project adheres to [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+The first version, which was `nmanga-ebook-paint` in [nmanga](https://github.com/noaione/nmanga-rs) before.
+
+### Added
+
+- **Fixed pages:** text, SVG and images where the book puts them, on the pixels of the art. An image that is all of a
+  page keeps its pixels. Rolls are drawn as one strip of pages with the same width.
+- **Novels:** text on as many pages as it needs, with a size, margins and DPI of your choice. Lists, tables, floats,
+  `shape-outside`, columns, flex, grid and large first letters work, and so do `orphans`, `widows` and breaks.
+- **Japanese:** vertical text in both directions, furigana, emphasis marks, upright numbers, and the spacing of brackets
+  and stops.
+- **Other languages:** Arabic and Hebrew from right to left, and hyphens for 11 languages.
+- **Fonts:** TrueType, OpenType, WOFF and WOFF2 of the book, and those of the system for each language.
+  `Painter::taken` says which ones were used.
+- **Black:** `Painter::fix_black` makes text black that a book left at the dark gray of black ink on paper, such as
+  (35, 31, 32).
+- **Words:** `Page::words` has each word and where it is.
+- **Errors:** what cannot be drawn says what and in which element, instead of a page that looks wrong.
+- **Your own image library:** `Images` and `Picture` are all that a project has to write. `examples/library` does it for
+  `image`.
+- **`cetak-buku-epub`:** `Book` reads the zip of an EPUB, with its language, the order of its pages and whether they are
+  fixed, flow or are a roll. It puts scrambled fonts right, says which files are protected, and has the links inside a
+  book, the encodings of its text and a small XML reader as modules.
+- **Examples:** `render` draws a whole book, and `draw` some pages of an unpacked one.

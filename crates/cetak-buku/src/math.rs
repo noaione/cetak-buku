@@ -273,7 +273,9 @@ fn write_node(document: &Document, styles: &Styles, node: usize, is_root: bool, 
                 .cloned()
                 .unwrap_or_default();
             let color = style.rgba(style.color);
-            let has_color = style.specified(Property::Color);
+            let parent_color = parent_style.rgba(parent_style.color);
+            let has_color = style.specified(Property::Color)
+                || (color != parent_color && element.get("mathcolor").is_none());
             let background = style.rgba(style.background_color);
             let has_background = style.specified(Property::BackgroundColor);
             let size = style.em();

@@ -27,7 +27,7 @@ use crate::style::{
 use crate::svg::Svg;
 use crate::{PaintError, Word};
 
-/// The longest side of a page, as in `epub render`.
+/// The longest side of a page.
 pub const MAX_SIDE: u32 = 16_384;
 
 /// How often the image behind an element can be there.

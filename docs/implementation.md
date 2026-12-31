@@ -1,8 +1,7 @@
 # implementation
 
-How `cetak-buku` draws, what it knows of [EPUB 3.4](#the-target), and what is [left](#later). It started as a crate
-of [nmanga](https://github.com/noaione/nmanga-rs) in December 2026, which used a browser before that. How to test it
-and compare it with Chrome is in [comparing.md](comparing.md).
+How `cetak-buku` draws, what it knows of [EPUB 3.4](#the-target), and what is [left](#later). How to test it and
+compare it with Chrome is in [comparing.md](comparing.md).
 
 ## what books need
 
@@ -75,7 +74,7 @@ trusted cannot reach anything else, and a test does not need an EPUB.
 
 `cetak-buku-epub` reads the package and its order of pages, and puts scrambled fonts right. It knows nothing of
 drawing, and `cetak-buku` nothing of it. Copying pages that are only an image, the size of a page of a novel, and
-saving are up to the caller, such as nmanga.
+saving are up to the caller.
 
 All that another project needs is in `examples/library/mod.rs`, which the tests use too.
 
@@ -109,7 +108,7 @@ It works in five steps, and each can be tested without the next one:
 | where a line may break | `icu_segmenter` |
 | which characters stand upright in vertical text | `icu_properties` |
 
-`vello_cpu` and `harfrust` stay at the versions that `hayro` and `usvg` have, so that nmanga does not build two.
+`harfrust` stays at the version that `usvg` has, so that there are not two.
 `blitz` does all of this, but is a beta and has `stylo`, the whole CSS engine of Firefox. `taffy` is only called for
 `flex` and `grid`, see [below](#flex-and-grid).
 
@@ -181,9 +180,9 @@ hundredths of a pixel.
 ### black
 
 Some books have the black of a press as the color of their text. In one sample it is `#231f1f`, as the text was
-taken from what was made for printing. `pdf fix-black` finds out what black became from the color spaces of the PDF, but
-an EPUB does not have those. So a color of the CSS becomes black if all of its channels are at most 40, and not more
-than 16 apart. That has common print blacks such as (35, 31, 32) and (29, 29, 27), and leaves
+taken from what was made for printing. An EPUB does not have the color spaces that would say what black became. So with
+`Painter::fix_black`, a color of the CSS becomes black if all of its channels are at most 40, and not more than 16
+apart. That has common print blacks such as (35, 31, 32) and (29, 29, 27), and leaves
 `#333` alone, which is meant to be gray. Pixels of images and shapes in an SVG are not changed.
 
 ### what the book does not say
@@ -198,7 +197,7 @@ A book that says something else wins, except for the margins.
 | side of the text | `start`, so not justified |
 | colors | black on white |
 
-nmanga takes 8% of the width of the page. At 1424x2000, that leaves 25 lines of about 57 letters in Times with the
+8% of the width of the page is a good start. At 1424x2000, that leaves 25 lines of about 57 letters in Times with the
 `line-height` of 140% that one of the books has. 6% looks cramped, and 10% loses a line.
 
 - The margins are those of the caller, as readers add them. Those in `@page` are not used, as they are 0 in the two

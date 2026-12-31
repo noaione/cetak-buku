@@ -1232,11 +1232,16 @@ macro_rules! properties {
     ($($css:literal $name:ident $field:ident: $type:ty = $first:expr, $inherited:literal;)+) => {
         /// All properties of an element.
         #[derive(Debug, Clone, PartialEq)]
-        pub struct Style { $(pub $field: $type),+ }
+        pub struct Style { $(pub $field: $type,)+
+
+            /// Which properties were set by a rule or presentation hint on
+            /// this element, rather than only inherited or default.
+            pub(crate) specified: [u64; 16],
+        }
 
         impl Default for Style {
             fn default() -> Self {
-                Self { $($field: $first),+ }
+                Self { $($field: $first,)+ specified: [0; 16] }
             }
         }
 
@@ -1274,15 +1279,32 @@ macro_rules! properties {
             /// What an element has that no rule is for.
             pub fn inside(&self) -> Self {
                 let first = Self::default();
-                Self { $($field: if $inherited { self.$field.clone() } else { first.$field }),+ }
+                Self { $($field: if $inherited { self.$field.clone() } else { first.$field },)+ specified: [0; 16] }
+            }
+
+            /// Whether a rule or hint on this element itself set this property.
+            pub fn specified(&self, property: Property) -> bool {
+                let index = property as usize;
+                self.specified[index / 64] & (1u64 << (index % 64)) != 0
+            }
+
+            fn mark(&mut self, property: Property) {
+                let index = property as usize;
+                self.specified[index / 64] |= 1u64 << (index % 64);
+            }
+
+            fn unmark(&mut self, property: Property) {
+                let index = property as usize;
+                self.specified[index / 64] &= !(1u64 << (index % 64));
             }
 
             fn set(&mut self, set: &Set) {
-                match set { $(Set::$name(value) => self.$field = value.clone()),+ }
+                match set { $(Set::$name(value) => { self.$field = value.clone(); self.mark(Property::$name); })+ }
             }
 
             fn copy(&mut self, property: Property, from: &Self) {
                 match property { $(Property::$name => self.$field = from.$field.clone()),+ }
+                self.mark(property);
             }
 
             fn compute(&mut self, units: &Units) {
@@ -1302,6 +1324,32 @@ pub enum TextCombine {
 }
 
 impl Compute for TextCombine {}
+
+/// MathML Core's `math-style`: normal is display style, compact is text style.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MathStyle {
+    Normal,
+    Compact,
+}
+
+/// MathML Core's `math-shift`: compact uses cramped superscript shifts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MathShift {
+    Normal,
+    Compact,
+}
+
+/// MathML Core's `math-depth`: auto-add, an additive delta, or an absolute depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MathDepth {
+    AutoAdd,
+    Add(i32),
+    Value(i32),
+}
+
+impl Compute for MathStyle {}
+impl Compute for MathShift {}
+impl Compute for MathDepth {}
 
 const ZERO: Length = px(0.0);
 const BLACK: Color = Color::Rgba([0, 0, 0, 255]);
@@ -1383,6 +1431,9 @@ properties! {
     "mix-blend-mode" MixBlendMode mix_blend_mode: BlendMode = BlendMode::Normal, false;
     "filter" Filter filter: Rc<[FilterOp]> = Rc::new([]), false;
     "visibility" Visibility visibility: Visibility = Visibility::Visible, true;
+    "math-style" MathStyle math_style: Option<MathStyle> = None, false;
+    "math-shift" MathShift math_shift: Option<MathShift> = None, false;
+    "math-depth" MathDepth math_depth: Option<MathDepth> = None, false;
     "transform" Transform transform: Rc<[Transform]> = Rc::new([]), false;
     "translate" Translate translate: Option<[Length; 3]> = None, false;
     "rotate" Rotate rotate: Option<Matrix> = None, false;
@@ -1630,6 +1681,7 @@ impl Style {
         match action {
             Action::Set(Set::FontWeight(weight)) => {
                 self.font_weight = resolve_weight(*weight, around.font_weight);
+                self.mark(Property::FontWeight);
             }
             Action::Set(set) => self.set(set),
             Action::Wide(property, wide) => {
@@ -2145,12 +2197,17 @@ pub fn styles(
             })
         });
         let mut unsupported = BTreeMap::new();
-        for (_, declaration) in found {
+        for ((_, origin, ..), declaration) in found {
             let name = declaration.name.as_str();
             unsupported.remove(name);
             if let Action::Set(Set::FontSize(size)) = &declaration.action {
                 fixed[at] |= !matches!(size.unit, Unit::Em | Unit::Percent | Unit::Calc(_));
             }
+            let property = match &declaration.action {
+                Action::Set(set) => Some(set.property()),
+                Action::Wide(property, _) => Some(*property),
+                _ => None,
+            };
             if let Action::Unsupported(value) = &declaration.action {
                 unsupported.insert(name, value.as_str());
             } else if let (Action::Wide(property, Wide::Revert), Some(plain)) =
@@ -2160,6 +2217,13 @@ pub fn styles(
                 style = style.with(&action, declaration.flows, plain, &first);
             } else {
                 style = style.with(&declaration.action, declaration.flows, &around, &first);
+            }
+            // User-agent defaults (origin 0) do not count as author CSS
+            // overriding a MathML presentation attribute.
+            if origin == 0
+                && let Some(property) = property
+            {
+                style.unmark(property);
             }
         }
         let is_letter = element.name == "::first-letter";

@@ -105,6 +105,12 @@ pub struct MathFont<'a> {
     #[cfg(feature = "shaping")]
     shaping_font: std::panic::AssertUnwindSafe<skrifa::Font>,
     fallbacks: Vec<FallbackFont>,
+    /// Whether the glyph font is also the font that supplied MATH. When it
+    /// is not, MATH glyph-indexed tables (variants, kerns, accents) cannot
+    /// be used and glyphs fall back to their base forms.
+    same_glyph_math: bool,
+    /// MATH design units → glyph-font design units.
+    math_scale: f32,
     units_per_em: f32,
     /// Font-wide ascent and descent in design units (descent positive).
     ascent: f32,
@@ -176,13 +182,35 @@ impl<'a> MathFont<'a> {
         index: u32,
         fallbacks: &[(&[u8], u32)],
     ) -> Result<Self, FontError> {
-        let font = FontRef::from_index(data, index).map_err(|e| FontError::Face(e.to_string()))?;
-        let math = font
+        Self::with_math_face(data, index, data, index, fallbacks)
+    }
+
+    /// Like [`Self::with_fallbacks`], but the glyphs, advances and outlines
+    /// come from one face while the MATH constants and tables (used when the
+    /// glyph face has no MATH table) come from another.
+    pub fn with_math_face(
+        glyph_data: &'a [u8],
+        glyph_index: u32,
+        math_data: &'a [u8],
+        math_index: u32,
+        fallbacks: &[(&[u8], u32)],
+    ) -> Result<Self, FontError> {
+        let font = FontRef::from_index(glyph_data, glyph_index)
+            .map_err(|e| FontError::Face(e.to_string()))?;
+        let math_font = FontRef::from_index(math_data, math_index)
+            .map_err(|e| FontError::Face(e.to_string()))?;
+        let math = math_font
             .table_data(MATH)
             .and_then(Math::read)
             .ok_or(FontError::NoMathTable)?;
         let head = font.head().map_err(|e| FontError::Face(e.to_string()))?;
         let units_per_em = f32::from(head.units_per_em());
+        let math_head = math_font
+            .head()
+            .map_err(|e| FontError::Face(e.to_string()))?;
+        let math_upem = f32::from(math_head.units_per_em()).max(1.0);
+        let same_glyph_math =
+            std::ptr::eq(glyph_data.as_ptr(), math_data.as_ptr()) && glyph_index == math_index;
         let metrics = font.metrics(Size::unscaled(), LocationRef::default());
         let ssty = ssty_subtables(&font);
         let mut fallback_fonts = Vec::with_capacity(fallbacks.len());
@@ -201,6 +229,8 @@ impl<'a> MathFont<'a> {
         }
         Ok(MathFont {
             units_per_em,
+            same_glyph_math,
+            math_scale: units_per_em / math_upem,
             ascent: metrics.ascent,
             descent: -metrics.descent,
             x_height: metrics.x_height,
@@ -215,7 +245,8 @@ impl<'a> MathFont<'a> {
             plans: std::panic::AssertUnwindSafe([const { std::sync::OnceLock::new() }; 3]),
             #[cfg(feature = "shaping")]
             shaping_font: std::panic::AssertUnwindSafe(
-                skrifa::Font::new(data.to_vec(), index).ok_or(FontError::NoMathTable)?,
+                skrifa::Font::new(glyph_data.to_vec(), glyph_index)
+                    .ok_or(FontError::NoMathTable)?,
             ),
         })
     }
@@ -257,6 +288,11 @@ impl<'a> MathFont<'a> {
 
     pub fn units_per_em(&self) -> f32 {
         self.units_per_em
+    }
+
+    /// Design-unit scale for values read from the MATH table.
+    pub(crate) fn math_scale(&self) -> f32 {
+        self.math_scale
     }
 
     /// The MATH constants table. Present by construction.
@@ -398,7 +434,7 @@ impl<'a> MathFont<'a> {
     /// extender parts; falls back to the largest variant (or the base glyph)
     /// when neither can reach the target.
     fn stretch(&self, glyph: GlyphId, target: f32, horizontal: bool) -> Stretched {
-        if glyph.1 != 0 {
+        if glyph.1 != 0 || !self.same_glyph_math {
             return Stretched::Glyph(glyph);
         }
         let Some(variants) = self.math.variants() else {
@@ -509,7 +545,7 @@ impl<'a> MathFont<'a> {
     /// the glyph's ink slants past its advance, used to attach superscripts
     /// (add) and subscripts (subtract) around slanted glyphs.
     pub(crate) fn italic_correction(&self, glyph: GlyphId) -> f32 {
-        if glyph.1 != 0 {
+        if glyph.1 != 0 || !self.same_glyph_math {
             return 0.0;
         }
         self.math
@@ -521,7 +557,7 @@ impl<'a> MathFont<'a> {
     /// The font's preferred horizontal accent position for `glyph`, in
     /// design units from the glyph origin, when the MATH table provides one.
     pub(crate) fn top_accent_attachment(&self, glyph: GlyphId) -> Option<f32> {
-        if glyph.1 != 0 {
+        if glyph.1 != 0 || !self.same_glyph_math {
             return None;
         }
         self.math
@@ -536,7 +572,7 @@ impl<'a> MathFont<'a> {
     /// The kern table is a staircase: `kern[i]` applies up to `height[i]`,
     /// with `kern[count]` above the last step.
     pub(crate) fn math_kern(&self, glyph: GlyphId, corner: KernCorner, height: f32) -> f32 {
-        if glyph.1 != 0 {
+        if glyph.1 != 0 || !self.same_glyph_math {
             return 0.0;
         }
         let Some(kern) = self

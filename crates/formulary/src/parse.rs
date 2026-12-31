@@ -6,8 +6,8 @@
 //! non-`<math>` root are hard errors.
 
 use crate::ast::{
-    Color, ColumnAlign, Direction, DisplayMode, Form, Length, MathRoot, Node, OperatorAttrs,
-    ScriptLevel, StyleOverrides, TableCell, Warning,
+    BorderSide, Color, ColumnAlign, Direction, DisplayMode, Form, Length, MathRoot, Node,
+    OperatorAttrs, ScriptLevel, StyleOverrides, TableCell, Warning,
 };
 use crate::mathvariant::{apply_variant, to_math_italic, MathVariant};
 
@@ -58,7 +58,12 @@ pub fn parse(source: &str) -> Result<MathRoot, ParseError> {
     // Style attributes on <math> itself scope over all its children.
     // displaystyle is handled via MathRoot, not the wrapper.
     let mut styles = style_overrides(root);
-    styles.display_style = None;
+    let css_math_style = root
+        .attribute("style")
+        .is_some_and(|style| style.to_ascii_lowercase().contains("math-style"));
+    if !css_math_style {
+        styles.display_style = None;
+    }
     if !styles.is_empty() {
         children = vec![Node::Styled { styles, children }];
     }
@@ -110,19 +115,185 @@ fn parse_node(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
 
 /// The global style attributes present on an element.
 fn style_overrides(node: roxmltree::Node) -> StyleOverrides {
-    StyleOverrides {
+    let mut styles = StyleOverrides {
         display_style: bool_attr(node, "displaystyle"),
         script_level: node.attribute("scriptlevel").and_then(parse_script_level),
         math_size: length_attr(node, "mathsize"),
         color: color_attr(node, "mathcolor"),
         background: color_attr(node, "mathbackground"),
-        border: None,
         dir: match node.attribute("dir") {
             Some(v) if v.eq_ignore_ascii_case("rtl") => Some(Direction::Rtl),
             Some(v) if v.eq_ignore_ascii_case("ltr") => Some(Direction::Ltr),
             _ => None,
         },
+        ..StyleOverrides::default()
+    };
+    if let Some(style) = node.attribute("style") {
+        apply_style_string(style, &mut styles);
     }
+    styles
+}
+
+/// The small CSS subset that affects math layout, as written by the page
+/// renderer into `style`. Lengths are resolved to px.
+fn apply_style_string(style: &str, styles: &mut StyleOverrides) {
+    let mut widths = [0.0_f32; 4];
+    let mut active = [false; 4];
+    let mut colors: [Option<Color>; 4] = [None, None, None, None];
+    let mut any_border = false;
+    for declaration in style.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if let Ok(px) = parse_px(value) {
+            match name.as_str() {
+                "padding-top" => styles.padding.get_or_insert([0.0; 4])[0] = px,
+                "padding-right" => styles.padding.get_or_insert([0.0; 4])[1] = px,
+                "padding-bottom" => styles.padding.get_or_insert([0.0; 4])[2] = px,
+                "padding-left" => styles.padding.get_or_insert([0.0; 4])[3] = px,
+                "margin-top" => styles.margin.get_or_insert([0.0; 4])[0] = px,
+                "margin-right" => styles.margin.get_or_insert([0.0; 4])[1] = px,
+                "margin-bottom" => styles.margin.get_or_insert([0.0; 4])[2] = px,
+                "margin-left" => styles.margin.get_or_insert([0.0; 4])[3] = px,
+                "width" => styles.width = Some(px),
+                "height" => styles.height = Some(px),
+                _ => {}
+            }
+        }
+        let index = match name.as_str() {
+            "border-top-width" => Some(0),
+            "border-right-width" => Some(1),
+            "border-bottom-width" => Some(2),
+            "border-left-width" => Some(3),
+            _ => None,
+        };
+        if let Some(index) = index {
+            any_border = true;
+            if let Ok(px) = parse_px(value) {
+                widths[index] = px;
+            }
+            continue;
+        }
+        let side = |name: &str| match name {
+            "border-top-style" | "border-top-color" => Some(0),
+            "border-right-style" | "border-right-color" => Some(1),
+            "border-bottom-style" | "border-bottom-color" => Some(2),
+            "border-left-style" | "border-left-color" => Some(3),
+            _ => None,
+        };
+        if let Some(index) = side(&name) {
+            any_border = true;
+            if name.ends_with("-style") {
+                active[index] = !matches!(value.to_ascii_lowercase().as_str(), "none" | "hidden");
+            } else {
+                colors[index] = parse_color(value);
+            }
+            continue;
+        }
+        match name.as_str() {
+            "padding" => {
+                let sides: Vec<f32> = value
+                    .split_whitespace()
+                    .filter_map(|one| parse_px(one).ok())
+                    .collect();
+                if !sides.is_empty() {
+                    let [top, right, bottom, left] = match sides.len() {
+                        1 => [sides[0]; 4],
+                        2 => [sides[0], sides[1], sides[0], sides[1]],
+                        3 => [sides[0], sides[1], sides[2], sides[1]],
+                        _ => [sides[0], sides[1], sides[2], sides[3]],
+                    };
+                    styles.padding = Some([top, right, bottom, left]);
+                }
+            }
+            "margin" => {
+                let sides: Vec<f32> = value
+                    .split_whitespace()
+                    .filter_map(|one| parse_px(one).ok())
+                    .collect();
+                if !sides.is_empty() {
+                    let [top, right, bottom, left] = match sides.len() {
+                        1 => [sides[0]; 4],
+                        2 => [sides[0], sides[1], sides[0], sides[1]],
+                        3 => [sides[0], sides[1], sides[2], sides[1]],
+                        _ => [sides[0], sides[1], sides[2], sides[3]],
+                    };
+                    styles.margin = Some([top, right, bottom, left]);
+                }
+            }
+            "color" => styles.color = parse_color(value),
+            "background-color" | "background" => {
+                if let Some(color) = parse_color(value) {
+                    styles.background = Some(color);
+                }
+            }
+            "font-size" => {
+                if let Ok(px) = parse_px(value) {
+                    styles.math_size = Some(Length::Px(px));
+                }
+            }
+            "visibility" => {
+                styles.visibility = match value.to_ascii_lowercase().as_str() {
+                    "hidden" | "collapse" => Some(false),
+                    "visible" => Some(true),
+                    _ => None,
+                };
+            }
+            "math-shift" => {
+                styles.cramped = match value.to_ascii_lowercase().as_str() {
+                    "compact" => Some(true),
+                    "normal" => Some(false),
+                    _ => None,
+                };
+            }
+            "math-style" => {
+                styles.display_style = match value.to_ascii_lowercase().as_str() {
+                    "normal" => Some(true),
+                    "compact" => Some(false),
+                    _ => None,
+                };
+            }
+            "math-depth" => {
+                let lower = value.to_ascii_lowercase();
+                if let Ok(depth) = lower.parse::<i32>() {
+                    styles.script_level = Some(ScriptLevel::Set(depth.clamp(0, 255) as u8));
+                } else if let Some(rest) = lower
+                    .strip_prefix("add(")
+                    .and_then(|one| one.strip_suffix(')'))
+                {
+                    if let Ok(delta) = rest.parse::<i32>() {
+                        styles.script_level = Some(ScriptLevel::Add(delta.clamp(-128, 127) as i8));
+                    }
+                }
+            }
+            "direction" => {
+                styles.dir = match value.to_ascii_lowercase().as_str() {
+                    "rtl" => Some(Direction::Rtl),
+                    "ltr" => Some(Direction::Ltr),
+                    _ => None,
+                };
+            }
+            _ => {}
+        }
+    }
+    if any_border {
+        let mut sides = [BorderSide::default(); 4];
+        for index in 0..4 {
+            sides[index] = BorderSide {
+                width: if active[index] { widths[index] } else { 0.0 },
+                color: colors[index],
+            };
+        }
+        styles.box_border = Some(sides);
+    }
+}
+
+fn parse_px(value: &str) -> Result<f32, ()> {
+    let value = value.trim();
+    let number = value.strip_suffix("px").unwrap_or(value).trim();
+    number.parse::<f32>().map_err(|_| ())
 }
 
 fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
@@ -166,7 +337,12 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
         "merror" => Node::Styled {
             styles: StyleOverrides {
                 background: Some(Color::rgb(0xFF, 0xFF, 0xE0)),
-                border: Some(Color::rgb(0xFF, 0, 0)),
+                box_border: Some(
+                    [BorderSide {
+                        width: 1.0,
+                        color: Some(Color::rgb(0xFF, 0, 0)),
+                    }; 4],
+                ),
                 ..StyleOverrides::default()
             },
             children: parse_children(node, warnings),
@@ -328,6 +504,7 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
                             };
                             TableCell {
                                 content: Node::Row(parse_children(cell, warnings)),
+                                padding: style_overrides(cell).padding,
                                 row_span: span("rowspan", 65_534),
                                 col_span: span("columnspan", 1_000),
                             }
@@ -538,6 +715,58 @@ fn parse_color(s: &str) -> Option<Color> {
             }
             _ => None,
         };
+    }
+    if let Some(rest) = s.strip_prefix("rgb(").and_then(|one| one.strip_suffix(')')) {
+        let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+        if parts.len() == 3 {
+            let value = |part: &str| -> Option<u8> {
+                if let Some(percent) = part.strip_suffix('%') {
+                    percent
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .map(|p| (p * 2.55).round().clamp(0.0, 255.0) as u8)
+                } else {
+                    part.parse::<f32>()
+                        .ok()
+                        .map(|n| n.round().clamp(0.0, 255.0) as u8)
+                }
+            };
+            return Some(Color {
+                r: value(parts[0])?,
+                g: value(parts[1])?,
+                b: value(parts[2])?,
+                a: 255,
+            });
+        }
+    }
+    if let Some(rest) = s
+        .strip_prefix("rgba(")
+        .and_then(|one| one.strip_suffix(')'))
+    {
+        let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
+        if parts.len() == 4 {
+            let channel = |part: &str| -> Option<u8> {
+                part.parse::<f32>()
+                    .ok()
+                    .map(|n| n.round().clamp(0.0, 255.0) as u8)
+            };
+            let r = channel(parts[0])?;
+            let g = channel(parts[1])?;
+            let b = channel(parts[2])?;
+            let alpha = parts[3]
+                .parse::<f32>()
+                .ok()
+                .map(|a| {
+                    if parts[3].ends_with('%') {
+                        a / 100.0
+                    } else {
+                        a
+                    }
+                })
+                .map(|a| (a.clamp(0.0, 1.0) * 255.0).round() as u8)?;
+            return Some(Color { r, g, b, a: alpha });
+        }
     }
     let named = match s.to_ascii_lowercase().as_str() {
         "black" => (0x00, 0x00, 0x00),

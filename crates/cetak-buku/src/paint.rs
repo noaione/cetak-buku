@@ -183,7 +183,7 @@ fn find_words(ops: &[Op], order: &HashMap<usize, usize>, all: &mut Vec<(usize, W
                     _ => 1.0,
                 };
                 for word in &math.words {
-                    let metrics = math.faces[0].metrics(word.size * scale);
+                    let metrics = math.faces[usize::from(word.face)].metrics(word.size * scale);
                     let top = rect.y + math.ascent * scale + word.baseline * scale - metrics.ascent;
                     let area = Area::new(
                         rect.x + word.x * scale,

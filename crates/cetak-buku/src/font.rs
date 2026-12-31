@@ -811,36 +811,44 @@ impl Fonts {
         }
     }
 
-    /// The math font for a `<math>` element: one of the CSS fonts that has a MATH table, then a
-    /// system math font, then the bundled STIX Two Math.
-    pub fn math_face(
+    /// The glyph face and MATH-table face for a `<math>` element. A font-family the author named is
+    /// used for glyphs even without a MATH table; a CSS font with MATH, a system math font or the
+    /// bundled STIX Two Math supplies the MATH constants.
+    pub fn math_faces(
         &self,
         style: &Style,
         text: TextKind,
         faces: &[FontFace],
         files: &Files,
-    ) -> Result<Arc<Face>, PaintError> {
-        if let Ok(stack) = self.stack(style, text, faces, files)
-            && let Some(face) = stack.into_iter().find(|face| face.has_math())
-        {
-            return Ok(face);
-        }
-        for name in MATH_FONTS {
-            if let Ok(Some(face)) = self.by_name(name, &Style::default())
-                && face.has_math()
-            {
-                return Ok(face);
-            }
-        }
-        if let Some(face) = self.bundled_math.get_or_init(|| {
-            let font = harfrust::Font::new(STIX_TWO_MATH.to_vec(), 0)?;
-            Face::new(font).map(Arc::new)
-        }) {
-            return Ok(Arc::clone(face));
-        }
-        Err(PaintError::Font(
-            "no math font is installed or bundled".into(),
-        ))
+    ) -> Result<MathFaces, PaintError> {
+        let stack = self.stack(style, text, faces, files).unwrap_or_default();
+        let math = stack
+            .iter()
+            .find(|face| face.has_math())
+            .cloned()
+            .or_else(|| {
+                MATH_FONTS.iter().find_map(|name| {
+                    self.by_name(name, &Style::default())
+                        .ok()
+                        .flatten()
+                        .filter(|face| face.has_math())
+                })
+            })
+            .or_else(|| {
+                self.bundled_math
+                    .get_or_init(|| {
+                        let font = harfrust::Font::new(STIX_TWO_MATH.to_vec(), 0)?;
+                        Face::new(font).map(Arc::new)
+                    })
+                    .clone()
+            })
+            .ok_or_else(|| PaintError::Font("no math font is installed or bundled".into()))?;
+        let glyph = if !style.font_family.is_empty() {
+            stack.first().cloned().unwrap_or_else(|| Arc::clone(&math))
+        } else {
+            Arc::clone(&math)
+        };
+        Ok((glyph, math, stack))
     }
 
     /// A font for a character that none of the ones for its text has.
@@ -1044,6 +1052,9 @@ impl Fonts {
         )))
     }
 }
+
+/// The glyph face, MATH face and CSS stack for a math element.
+type MathFaces = (Arc<Face>, Arc<Face>, Vec<Arc<Face>>);
 
 /// The fonts for the text of an SVG, which are those that the same text would have on a page.
 pub struct Chosen<'a> {

@@ -4,12 +4,12 @@
 # ///
 """Compare how `cetak-buku` draws pages with Chrome, with an older build, and with what may break it.
 
-    uv run scripts/compare.py pages [NAME...]        each page of compare.json, next to Chrome
+    uv run scripts/compare.py pages --chrome PATH    each page of compare.json, next to Chrome
     uv run scripts/compare.py breaks                 pages that end inside of something, to look at
     uv run scripts/compare.py extreme                pages that may hang, crash or need much memory
     uv run scripts/compare.py books OLD BOOK...      the text of books, next to an older `draw`
 
-All of it ends up in target/compare. See "comparing with Chrome" in docs/plan.md.
+All of it ends up in target/compare. See "comparing with Chrome" in docs/comparing.md.
 """
 
 import argparse
@@ -237,7 +237,7 @@ def pages(args):
     cases = [one for one in cases if not args.names or one["name"].startswith(tuple(args.names))]
     if not cases:
         sys.exit("No page has such a name.")
-    chrome, folder = find_chrome(args.chrome), OUT / "pages"
+    chrome, folder = args.chrome, OUT / "pages"
     shutil.rmtree(folder, ignore_errors=True)
     for name in ("page", "chrome", "ours"):
         (folder / name).mkdir(parents=True)

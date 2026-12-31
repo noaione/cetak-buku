@@ -168,12 +168,18 @@ fn check_invariants(markup: &str, font: &MathFont) -> Result<(), String> {
     // scaling with font size, so only em/ex/%-free fragments are checked.
     if !markup.contains("px") && !markup.contains("pt") {
         let at32 = layout(&tree, font, &LayoutOptions { font_size: 32.0 });
-        let lin = |a: f32, b: f32| (b - 2.0 * a).abs() <= 0.02 * a.abs().max(1.0);
-        // The UA stylesheet's 1px horizontal padding of each mfrac does not scale with font size.
+        // Two UA styles have fixed 1px lengths that do not scale with font size:
+        // mfrac's horizontal padding and merror's four-sided border.
         let mfrac_padding = 2.0 * markup.matches("<mfrac").count() as f32;
+        let merror_border = markup.matches("<merror").count() as f32;
         let width_lin = (at32.width - 2.0 * at16.width).abs()
-            <= 0.02 * at16.width.abs().max(1.0) + mfrac_padding;
-        if !(width_lin && lin(at16.ascent, at32.ascent) && lin(at16.descent, at32.descent)) {
+            <= 0.02 * at16.width.abs().max(1.0) + mfrac_padding + 2.0 * merror_border;
+        let lin_slack =
+            |a: f32, b: f32, slack: f32| (b - 2.0 * a).abs() <= 0.02 * a.abs().max(1.0) + slack;
+        if !(width_lin
+            && lin_slack(at16.ascent, at32.ascent, merror_border)
+            && lin_slack(at16.descent, at32.descent, merror_border))
+        {
             return Err("size scaling is not linear".into());
         }
     }

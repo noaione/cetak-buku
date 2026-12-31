@@ -232,7 +232,11 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
         "mfrac" => {
             let mut children = parse_children(node, warnings);
             if children.len() != 2 {
-                return invalid_parsed(name, children, warnings);
+                warnings.push(Warning::InvalidStructure {
+                    element: name.to_string(),
+                    detail: format!("wrong number of children ({})", children.len()),
+                });
+                return Node::FracFallback(children);
             }
             let den = Box::new(children.pop().expect("len checked"));
             let num = Box::new(children.pop().expect("len checked"));

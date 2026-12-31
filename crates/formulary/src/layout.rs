@@ -151,6 +151,7 @@ pub fn layout(root: &MathRoot, font: &MathFont, options: &LayoutOptions) -> Layo
 
 /// Immutable layout state threaded through the tree (MathML Core's
 /// math-style / math-depth / cramped trio, plus derived scale factors).
+#[derive(Clone, Copy)]
 struct Ctx<'a, 'f> {
     font: &'a MathFont<'f>,
     /// The caller's font size; script sizes derive from it.
@@ -413,6 +414,7 @@ fn layout_node(ctx: &Ctx, node: &Node) -> MathBox {
             den,
             line_thickness,
         } => layout_frac(ctx, num, den, *line_thickness),
+        Node::FracFallback(children) => layout_frac_fallback(ctx, children),
         Node::Scripts { base, sub, sup } => {
             layout_scripts(ctx, base, sub.as_deref(), sup.as_deref())
         }
@@ -518,10 +520,22 @@ fn layout_styled(ctx: &Ctx, styles: &StyleOverrides, children: &[Node]) -> MathB
 }
 
 /// Prepend the background fill and append the border rules for a style
-/// scope's box.
+/// scope's box. A border is real CSS border space: 1px around the content,
+/// growing the box and shifting the content, as for `<merror>`.
 fn decorate(styles: &StyleOverrides, mut b: MathBox) -> MathBox {
     if styles.background.is_none() && styles.border.is_none() {
         return b;
+    }
+    if styles.border.is_some() {
+        for item in &mut b.items {
+            item.translate(1.0, 0.0);
+        }
+        for word in &mut b.words {
+            word.x += 1.0;
+        }
+        b.width += 2.0;
+        b.ascent += 1.0;
+        b.descent += 1.0;
     }
     let (x, y, w, h) = (0.0, -b.ascent, b.width, b.ascent + b.descent);
     if let Some(color) = styles.background {
@@ -741,9 +755,10 @@ fn layout_radical(ctx: &Ctx, content: MathBox, degree: Option<MathBox>) -> MathB
         emit_stretched(ctx, s, 0.0, 0.0, false, &mut probe).0
     });
 
-    // A taller-than-needed glyph centers its excess: half widens the gap,
-    // half hangs below the radicand (TeX rule 11).
-    let gap = gap_min + (glyph_height - target).max(0.0) / 2.0;
+    // Per MathML Core, the radical glyph's top aligns with the overbar; a
+    // taller-than-needed variant simply extends below the radicand and grows
+    // the line descent instead of moving the bar up.
+    let gap = gap_min;
     // Top edge of the overbar; the radical glyph's ink top aligns with it.
     let bar_top = -(content.ascent + gap + thickness);
 
@@ -1412,9 +1427,38 @@ fn layout_frac(ctx: &Ctx, num: &Node, den: &Node, line_thickness: Option<Length>
     out
 }
 
+/// Invalid `<mfrac>`: the mrow fallback still carries the fraction
+/// user-agent styling. Its children use the fraction child context (compact
+/// math-style, auto-added depth), with the second child cramped, and the row
+/// has 1px inline padding on both sides.
+fn layout_frac_fallback(ctx: &Ctx, children: &[Node]) -> MathBox {
+    let mut out = layout_row_with(ctx, children, &|index, ctx| {
+        if index == 1 {
+            ctx.frac_child(true)
+        } else {
+            ctx.frac_child(false)
+        }
+    });
+    for item in &mut out.items {
+        item.translate(1.0, 0.0);
+    }
+    for word in &mut out.words {
+        word.x += 1.0;
+    }
+    out.width += 2.0;
+    out
+}
+
 /// Horizontal concatenation on a shared baseline, with operator-dictionary
 /// spacing around `<mo>` children and vertical stretching of stretchy ones.
 fn layout_row(ctx: &Ctx, children: &[Node]) -> MathBox {
+    layout_row_with(ctx, children, &|_, ctx| *ctx)
+}
+
+fn layout_row_with<'a, 'f, F>(ctx: &Ctx<'a, 'f>, children: &[Node], child_ctx: &F) -> MathBox
+where
+    F: Fn(usize, &Ctx<'a, 'f>) -> Ctx<'a, 'f>,
+{
     // Positions among non-space-like siblings decide each operator's form.
     let significant: Vec<usize> = children
         .iter()
@@ -1428,13 +1472,18 @@ fn layout_row(ctx: &Ctx, children: &[Node]) -> MathBox {
     // siblings is known. Spacing and stretchiness come from the embellished
     // operator's core `<mo>`, so `<msup><mo>)</mo>…</msup>` spaces and
     // stretches like the fence it wraps.
-    enum Slot<'n> {
+    enum Slot<'n, 'a, 'f> {
         Fixed(MathBox),
-        Stretchy { node: &'n Node, symmetric: bool },
+        Stretchy {
+            node: &'n Node,
+            symmetric: bool,
+            ctx: Ctx<'a, 'f>,
+        },
     }
-    let mut slots: Vec<(f32, f32, Slot)> = Vec::with_capacity(children.len());
+    let mut slots: Vec<(f32, f32, Slot<'_, 'a, 'f>)> = Vec::with_capacity(children.len());
     let (mut max_ascent, mut max_descent) = (0.0_f32, 0.0_f32);
     for (i, child) in children.iter().enumerate() {
+        let local = child_ctx(i, ctx);
         let slot = if let Some((text, attrs)) = core_operator(child) {
             let form = attrs.form.unwrap_or_else(|| infer_form(i, &significant));
             let (dict_l, dict_r, flags) = dictionary_entry(text, form);
@@ -1448,7 +1497,7 @@ fn layout_row(ctx: &Ctx, children: &[Node]) -> MathBox {
             let stretchy = attrs.stretchy.unwrap_or(flags & opdict::STRETCHY != 0)
                 && flags & opdict::HORIZONTAL == 0
                 && single_char(text)
-                    .and_then(|c| ctx.font.glyph_index(c))
+                    .and_then(|c| local.font.glyph_index(c))
                     .is_some();
             if stretchy {
                 let symmetric = attrs.symmetric.unwrap_or(flags & opdict::SYMMETRIC != 0);
@@ -1458,6 +1507,7 @@ fn layout_row(ctx: &Ctx, children: &[Node]) -> MathBox {
                     Slot::Stretchy {
                         node: child,
                         symmetric,
+                        ctx: local,
                     },
                 )
             } else if let Node::Operator {
@@ -1470,18 +1520,26 @@ fn layout_row(ctx: &Ctx, children: &[Node]) -> MathBox {
                 // embellished wrappers layout_operator_base handles it.
                 match single_char(text) {
                     Some(c)
-                        if ctx.display_style
+                        if local.display_style
                             && attrs.largeop.unwrap_or(flags & opdict::LARGEOP != 0) =>
                     {
-                        (lspace, rspace, Slot::Fixed(layout_large_operator(ctx, c)))
+                        (
+                            lspace,
+                            rspace,
+                            Slot::Fixed(layout_large_operator(&local, c)),
+                        )
                     }
-                    _ => (lspace, rspace, Slot::Fixed(layout_token(ctx, text, source))),
+                    _ => (
+                        lspace,
+                        rspace,
+                        Slot::Fixed(layout_token(&local, text, source)),
+                    ),
                 }
             } else {
-                (lspace, rspace, Slot::Fixed(layout_node(ctx, child)))
+                (lspace, rspace, Slot::Fixed(layout_node(&local, child)))
             }
         } else {
-            (0.0, 0.0, Slot::Fixed(layout_node(ctx, child)))
+            (0.0, 0.0, Slot::Fixed(layout_node(&local, child)))
         };
         if let (_, _, Slot::Fixed(b)) = &slot {
             max_ascent = max_ascent.max(b.ascent);
@@ -1497,9 +1555,11 @@ fn layout_row(ctx: &Ctx, children: &[Node]) -> MathBox {
         .map(|(lspace, rspace, slot)| {
             let b = match slot {
                 Slot::Fixed(b) => b,
-                Slot::Stretchy { node, symmetric } => {
-                    layout_embellished_stretchy(ctx, node, symmetric, max_ascent, max_descent)
-                }
+                Slot::Stretchy {
+                    node,
+                    symmetric,
+                    ctx: local,
+                } => layout_embellished_stretchy(&local, node, symmetric, max_ascent, max_descent),
             };
             (lspace, rspace, b)
         })
@@ -1691,25 +1751,34 @@ fn emit_stretched(
 /// returning its box (width from the stretch axis, ascent/descent from ink).
 fn layout_stretched_horizontal(ctx: &Ctx, stretched: &Stretched) -> MathBox {
     let mut out = MathBox::empty();
+    let mut has_ink = false;
+    let mut add_ink = |out: &mut MathBox, ink: Option<skrifa::metrics::BoundingBox>| {
+        if let Some(ink) = ink {
+            let ascent = ink.y_max * ctx.scale;
+            let descent = -ink.y_min * ctx.scale;
+            if has_ink {
+                out.ascent = out.ascent.max(ascent);
+                out.descent = out.descent.max(descent);
+            } else {
+                out.ascent = ascent;
+                out.descent = descent;
+                has_ink = true;
+            }
+        }
+    };
     match stretched {
         Stretched::Glyph(g) => {
             out.items.push(ctx.glyph_item(*g, 0.0, 0.0, false));
             out.width = ctx.font.advance(*g) * ctx.scale;
             out.lone_glyph = Some(*g);
-            if let Some(ink) = ctx.font.ink_box(*g) {
-                out.ascent = ink.y_max * ctx.scale;
-                out.descent = -ink.y_min * ctx.scale;
-            }
+            add_ink(&mut out, ctx.font.ink_box(*g));
         }
         Stretched::Assembly { parts, extent } => {
             out.width = extent * ctx.scale;
             for &(g, offset) in parts {
                 out.items
                     .push(ctx.glyph_item(g, offset * ctx.scale, 0.0, false));
-                if let Some(ink) = ctx.font.ink_box(g) {
-                    out.ascent = out.ascent.max(ink.y_max * ctx.scale);
-                    out.descent = out.descent.max(-ink.y_min * ctx.scale);
-                }
+                add_ink(&mut out, ctx.font.ink_box(g));
             }
         }
     }
@@ -1848,15 +1917,20 @@ fn layout_large_operator(ctx: &Ctx, c: char) -> MathBox {
     out.width = advance;
     out.ascent = ascent;
     out.descent = height - ascent;
-    if let Stretched::Glyph(g) = stretched {
-        out.italic_correction = ctx.font.italic_correction(g) * ctx.scale;
-        out.lone_glyph = Some(g);
-    }
-    let line_ascent = ctx.font.line_metrics().0 * ctx.scale;
+    let word_baseline = match stretched {
+        Stretched::Glyph(g) => {
+            out.italic_correction = ctx.font.italic_correction(g) * ctx.scale;
+            out.lone_glyph = Some(g);
+            ctx.font
+                .ink_box(g)
+                .map_or(0.0, |ink| -ascent + ink.y_max * ctx.scale)
+        }
+        Stretched::Assembly { .. } => 0.0,
+    };
     out.words.push(Word {
         text: c.to_string(),
         x: 0.0,
-        y: -(out.ascent - line_ascent),
+        y: word_baseline,
         width: out.width,
         size: ctx.size,
     });
@@ -1953,6 +2027,7 @@ fn layout_text_run(ctx: &Ctx, text: &str) -> MathBox {
 #[cfg(not(feature = "shaping"))]
 fn layout_text_run_unshaped(ctx: &Ctx, text: &str) -> MathBox {
     let mut out = MathBox::empty();
+    let mut has_ink = false;
     for c in text.chars() {
         let c = directed_char(ctx, c);
         let Some(gid) = ctx.font.glyph_index(c) else {
@@ -1965,11 +2040,19 @@ fn layout_text_run_unshaped(ctx: &Ctx, text: &str) -> MathBox {
         out.width += advance;
         out.italic_correction = ctx.font.italic_correction(gid) * ctx.scale;
         if let Some(ink) = ctx.font.ink_box(gid) {
-            out.ascent = out.ascent.max(ink.y_max * ctx.scale);
-            out.descent = out.descent.max(-ink.y_min * ctx.scale);
+            let ascent = ink.y_max * ctx.scale;
+            let descent = -ink.y_min * ctx.scale;
+            if has_ink {
+                out.ascent = out.ascent.max(ascent);
+                out.descent = out.descent.max(descent);
+            } else {
+                out.ascent = ascent;
+                out.descent = descent;
+                has_ink = true;
+            }
         }
     }
-    finish_text_run(ctx, out)
+    finish_text_run(ctx, out, has_ink)
 }
 
 /// Shape a run with harfrust. `ssty` is enabled in script styles so fonts
@@ -2001,6 +2084,7 @@ fn shape_text_run(ctx: &Ctx, text: &str) -> MathBox {
     }
 
     let mut out = MathBox::empty();
+    let mut has_ink = false;
     for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
         let x = out.width + pos.x_offset as f32 * ctx.scale;
         // HarfBuzz y offsets are y-up; the display list is y-down.
@@ -2021,17 +2105,29 @@ fn shape_text_run(ctx: &Ctx, text: &str) -> MathBox {
         out.items.push(ctx.glyph_item(gid, x, y, false));
         out.italic_correction = ctx.font.italic_correction(gid) * ctx.scale;
         if let Some(ink) = ctx.font.ink_box(gid) {
-            out.ascent = out.ascent.max(ink.y_max * ctx.scale - y);
-            out.descent = out.descent.max(y - ink.y_min * ctx.scale);
+            // Ink extents are signed: a glyph entirely above the baseline
+            // (arrow, accent) has negative descent, and one entirely below
+            // (underscore) has negative ascent. Over/underbar shifts rely on
+            // the real ink edge, not a zero-clamped one.
+            let ascent = ink.y_max * ctx.scale - y;
+            let descent = y - ink.y_min * ctx.scale;
+            if has_ink {
+                out.ascent = out.ascent.max(ascent);
+                out.descent = out.descent.max(descent);
+            } else {
+                out.ascent = ascent;
+                out.descent = descent;
+                has_ink = true;
+            }
         }
     }
-    finish_text_run(ctx, out)
+    finish_text_run(ctx, out, has_ink)
 }
 
 /// A run with no ink (all spaces) still occupies the line: fall back to
 /// font-wide metrics so an empty-looking box doesn't collapse vertically.
-fn finish_text_run(ctx: &Ctx, mut out: MathBox) -> MathBox {
-    if !out.items.is_empty() && out.ascent == 0.0 && out.descent == 0.0 {
+fn finish_text_run(ctx: &Ctx, mut out: MathBox, has_ink: bool) -> MathBox {
+    if !out.items.is_empty() && !has_ink {
         let (asc, desc) = ctx.font.line_metrics();
         out.ascent = asc * ctx.scale;
         out.descent = desc * ctx.scale;

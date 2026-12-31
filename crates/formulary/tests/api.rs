@@ -60,7 +60,7 @@ fn glyph_items_carry_the_nominal_advance() {
         .collect();
     assert_eq!(glyphs.len(), 1);
     let (id, advance) = glyphs[0];
-    assert!(id != GlyphId(0), "x should map to a real glyph");
+    assert!(id != GlyphId(0, 0), "x should map to a real glyph");
     assert!(advance > 0.0);
     // The nominal advance and the run width coincide here because a lone
     // glyph gets no kerning and STIX applies no GPOS width adjustment to

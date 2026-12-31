@@ -247,7 +247,7 @@ impl Face {
     }
 
     /// The bytes that this font was read from, when it has a flat file.
-    fn data(&self) -> Option<&[u8]> {
+    pub(crate) fn data(&self) -> Option<&[u8]> {
         match self.font.source() {
             Bytes::Blob(data) => Some(data.as_ref()),
             Bytes::TableFunction(_) => None,
@@ -255,16 +255,8 @@ impl Face {
     }
 
     /// Its number in the file.
-    fn face_index(&self) -> u32 {
+    pub(crate) fn face_index(&self) -> u32 {
         self.index
-    }
-
-    /// This font as a math font, when it has an OpenType MATH table.
-    pub(crate) fn math_font(&self) -> Option<MathFont<'_>> {
-        let data = self.data()?;
-        MathFont::probe(data, self.face_index())
-            .then(|| MathFont::new(data, self.face_index()).ok())
-            .flatten()
     }
 
     /// Whether this font can lay out MathML.

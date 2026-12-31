@@ -9,7 +9,7 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-use cetak_buku::{File, Options, Painter, Paper, size_of};
+use cetak_buku::{File, Options, Page, PaintError, Painter, Paper, size_of};
 use cetak_buku_epub::{Book, EpubError, PageLayout};
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -43,7 +43,13 @@ fn main() -> Result<(), Box<dyn Error>> {
     };
 
     let mut number = 0;
-    let mut pages = Vec::new();
+    // Each page is saved before the next one is drawn, as all pages of a chapter need a lot of memory.
+    let mut save = |page: Page| -> Result<(), String> {
+        number += 1;
+        let to = folder.join(format!("{number:04}.png"));
+        let image = library::whole(&page)?;
+        image.save(to).map_err(|error| error.to_string())
+    };
     for (path, layout) in spine.iter().zip(layouts) {
         // shortcut: a page that is an image and not a document is an error, `nmanga` copies those.
         let path = path
@@ -59,19 +65,14 @@ fn main() -> Result<(), Box<dyn Error>> {
         if flows {
             let all = |_| true;
             painter.pages(path, &text, &files, &paper, all, |_, page| {
-                pages.push(page);
-                Ok(())
+                save(page).map_err(PaintError::Edit)
             })?;
         } else {
             let options = Options {
                 view: Some(view),
                 ..Options::default()
             };
-            pages.push(painter.paint(path, &text, &files, options)?);
-        }
-        for page in pages.drain(..) {
-            number += 1;
-            library::whole(&page)?.save(folder.join(format!("{number:04}.png")))?;
+            save(painter.paint(path, &text, &files, options)?)?;
         }
     }
     println!("{number} pages");

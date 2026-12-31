@@ -1,6 +1,6 @@
 //! Draws pages of an EPUB that is unpacked, for a look at them:
 //!
-//! `cargo run -p nmanga-ebook-paint --example draw -- <folder for the images> <page.xhtml>...`
+//! `cargo run -p cetak-buku --example draw -- <folder for the images> <page.xhtml>...`
 //!
 //! With `--flow 1400x2000` before all of that, the text goes on as many pages of that size as it needs.
 //! It prints each word with its place in CSS pixels, to compare them with a browser.
@@ -10,8 +10,7 @@ mod library;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-use nmanga_ebook_paint::{File, Options, Page, Painter, Paper};
-use nmanga_image::codec;
+use cetak_buku::{File, Options, Page, Painter, Paper};
 
 fn main() -> ExitCode {
     let mut all = std::env::args_os().skip(1).map(PathBuf::from).peekable();
@@ -47,7 +46,7 @@ fn draw(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let text = std::fs::read_to_string(path)?;
     let files = |base: &str, link: &str| {
-        // shortcut: no `%20` and the like, `nmanga-ebook` reads links properly.
+        // shortcut: no `%20` and the like, use `cetak-buku-epub` for real books.
         let link = link.split(['#', '?']).next()?;
         let path = clean(&Path::new(base).parent()?.join(link));
         let data = std::fs::read(&path).ok()?;
@@ -79,7 +78,7 @@ fn draw(
 
 fn save(folder: &Path, name: &str, page: &Page) -> Result<(), Box<dyn std::error::Error>> {
     let to = folder.join(format!("{name}.png"));
-    std::fs::write(&to, codec::encode_png_fast(&library::whole(page)?)?)?;
+    library::whole(page)?.save(&to)?;
     for word in &page.words {
         let (x, y, width, height) = (word.x, word.y, word.width, word.height);
         println!(

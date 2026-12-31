@@ -9,6 +9,7 @@ mod boxes;
 mod calc;
 mod css;
 mod doc;
+pub mod families;
 mod font;
 mod layout;
 mod pages;

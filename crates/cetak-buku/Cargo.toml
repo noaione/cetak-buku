@@ -1,5 +1,5 @@
 [package]
-name = "nmanga-ebook-paint"
+name = "cetak-buku"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
@@ -7,8 +7,7 @@ license.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 keywords.workspace = true
-publish.workspace = true
-description = "Drawing the documents of an EPUB for nmanga"
+description = "Draws the documents of an EPUB as pixels, without a browser"
 
 [dependencies]
 cssparser.workspace = true
@@ -19,7 +18,6 @@ hypher.workspace = true
 icu_locale_core.workspace = true
 icu_properties.workspace = true
 icu_segmenter.workspace = true
-nmanga-fonts.workspace = true
 quick-xml.workspace = true
 taffy.workspace = true
 thiserror.workspace = true
@@ -30,4 +28,4 @@ wuff.workspace = true
 
 # Only what uses this crate has an image library, as the tests and the example do.
 [dev-dependencies]
-nmanga-image.workspace = true
+image.workspace = true

@@ -2,14 +2,14 @@
 # requires-python = ">=3.10"
 # dependencies = ["numpy", "pillow", "websockets"]
 # ///
-"""Compare how `nmanga-ebook-paint` draws pages with Chrome, with an older build, and with what may break it.
+"""Compare how `cetak-buku` draws pages with Chrome, with an older build, and with what may break it.
 
-    uv run scripts/ebook_compare.py pages [NAME...]        each page of ebook_compare.json, next to Chrome
-    uv run scripts/ebook_compare.py breaks                 pages that end inside of something, to look at
-    uv run scripts/ebook_compare.py extreme                pages that may hang, crash or need much memory
-    uv run scripts/ebook_compare.py books OLD BOOK...      the text of books, next to an older `draw`
+    uv run scripts/compare.py pages [NAME...]        each page of compare.json, next to Chrome
+    uv run scripts/compare.py breaks                 pages that end inside of something, to look at
+    uv run scripts/compare.py extreme                pages that may hang, crash or need much memory
+    uv run scripts/compare.py books OLD BOOK...      the text of books, next to an older `draw`
 
-All of it ends up in target/ebook-compare. See "comparing with Chrome" in docs/dev/epub-plan.md.
+All of it ends up in target/compare. See "comparing with Chrome" in docs/plan.md.
 """
 
 import argparse
@@ -35,7 +35,7 @@ from PIL import Image, ImageDraw, ImageFilter
 from websockets.sync.client import connect
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT = ROOT / "target/ebook-compare"
+OUT = ROOT / "target/compare"
 DRAW = ROOT / "target/release/examples" / ("draw.exe" if os.name == "nt" else "draw")
 WIDTH, HEIGHT = 300, 160
 # What `draw` uses: 300 DPI. Another one for Chrome makes one of the two look blurry when they are put side by side.
@@ -107,15 +107,8 @@ def draw(program, folder, page, *options, timeout=30):
 
 
 def build():
-    command = ["cargo", "build", "--release", "-p", "nmanga-ebook-paint", "--example", "draw", "-j", str(THREADS)]
+    command = ["cargo", "build", "--release", "-p", "cetak-buku", "--example", "draw", "-j", str(THREADS)]
     subprocess.run(command, cwd=ROOT, check=True)
-
-
-def find_chrome(given):
-    home = Path.home() / ("AppData/Local" if os.name == "nt" else ".cache")
-    found = [Path(given)] if given else sorted((home / "nmanga/chromium").glob("**/chrome-headless-shell*"))
-    found = [one for one in found if one.is_file()]
-    return found[-1] if found else sys.exit("No Chrome Headless Shell was found, give one with --chrome.")
 
 
 def in_chrome(chrome, pages, folder):
@@ -516,7 +509,7 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 commands = parser.add_subparsers(required=True)
 one = commands.add_parser("pages")
 one.add_argument("names", nargs="*", metavar="NAME", help="only pages whose name starts like this")
-one.add_argument("--chrome", help="Chrome Headless Shell, else the one that nmanga downloaded before 0.3.0")
+one.add_argument("--chrome", required=True, help="the path of a Chrome Headless Shell")
 one.set_defaults(run=pages)
 commands.add_parser("breaks").set_defaults(run=breaks)
 one = commands.add_parser("extreme")

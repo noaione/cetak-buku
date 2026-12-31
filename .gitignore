@@ -1,0 +1,7 @@
+/target
+/sandbox
+.DS_Store
+__pycache__/
+.venv/
+.ruff_cache/
+.claude

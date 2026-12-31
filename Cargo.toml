@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cetak-buku", "crates/cetak-buku-epub"]
+members = ["crates/cetak-buku", "crates/cetak-buku-epub", "crates/formulary"]
 
 [workspace.package]
 version = "0.1.0"
@@ -64,6 +64,14 @@ wuff = "0.2.10"
 unicode-bidi = { version = "0.3.18", default-features = false, features = ["std", "hardcoded-data"] }
 # MIT. Finds the fonts of the system
 fontdb = { version = "0.24.0", default-features = false, features = ["fontconfig", "fs", "memmap", "std"] }
+
+## MathML
+# MIT OR Apache-2.0. The vendored `formulary` reads OpenType MATH tables and metrics.
+read-fonts = { version = "0.47.0" }
+# MIT OR Apache-2.0. Metrics and outlines of math fonts; the version `harfrust` uses.
+skrifa = { version = "0.50.0", default-features = false }
+# MIT. Parses the MathML fragments of `formulary`. The version `usvg` uses.
+roxmltree = { version = "0.21.3", default-features = false }
 
 ## Error handling
 thiserror = "2.0.28"

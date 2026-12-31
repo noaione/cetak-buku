@@ -43,7 +43,7 @@ font.setupHorizontalMetrics({name: (width, box[0] if box else 0) for name, (widt
 font.setupHorizontalHeader(ascent=TOP, descent=BOTTOM)
 font.setupVerticalMetrics({name: (1000, TOP - box[3] if box else 0) for name, (_, box) in glyphs.items()})
 font.setupVerticalHeader(ascent=500, descent=-500)
-font.setupNameTable({"familyName": "Square", "styleName": "Regular"})
+font.setupNameTable({"familyName": "Square", "styleName": "Regular", "psName": "Square-Regular"})
 font.setupOS2(sTypoAscender=TOP, sTypoDescender=BOTTOM, usWinAscent=TOP, usWinDescent=-BOTTOM, sxHeight=500)
 font.setupPost(underlinePosition=-100, underlineThickness=100)
 feature = "feature vert { sub open by open.vert; sub close by close.vert; } vert;"

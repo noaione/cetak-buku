@@ -38,6 +38,9 @@ const GENERIC: &[(&str, &[&str])] = &[
     ("fantasy", &["Impact", "Arial", "Liberation Sans"]),
 ];
 
+/// What `taken` calls the characters that the fonts of a text do not have.
+const OTHERS: &str = "other characters";
+
 /// How many bytes a font can have once it is unpacked.
 const MAX_FONT: u32 = 128 << 20;
 
@@ -574,6 +577,8 @@ pub struct TextKind<'a> {
 #[derive(Default)]
 pub struct Fonts {
     system: OnceLock<Database>,
+    /// What comes before the usual fonts, by the name in the book or the kind, in small letters.
+    own: Vec<(String, Vec<ID>)>,
     installed: Mutex<HashMap<ID, Option<Arc<Face>>>>,
     fitted: Mutex<HashMap<Fitted, Arc<Face>>>,
     /// By the path in the book.
@@ -592,6 +597,68 @@ impl Fonts {
     /// computer that was used for each.
     pub fn taken(&self) -> Vec<(String, String)> {
         lock(&self.taken).iter().cloned().collect()
+    }
+
+    /// Takes an installed font before the usual ones for `family`.
+    pub fn use_installed(&mut self, family: &str, name: &str) -> Result<(), PaintError> {
+        let faces: Vec<&FaceInfo> = self.named(name).collect();
+        let ids: Vec<ID> = faces.iter().map(|face| face.id).collect();
+        // One that cannot be read is told now, and not left out later.
+        self.like(faces, &Style::default())?;
+        if ids.is_empty() {
+            return Err(PaintError::Font(format!(
+                "the font `{name}` is not installed"
+            )));
+        }
+        self.own.push((family.to_ascii_lowercase(), ids));
+        Ok(())
+    }
+
+    /// Takes a font from its file before the usual ones for `family`.
+    pub fn use_file(&mut self, family: &str, data: Vec<u8>) -> Result<(), PaintError> {
+        let broken =
+            || PaintError::Font("the file is not a font, is damaged, or has no name in it".into());
+        let data = unpack(data).ok_or_else(broken)?;
+        self.system();
+        let system = self.system.get_mut().ok_or_else(broken)?;
+        let ids = system.load_font_source(Place::Binary(Arc::new(data.clone())));
+        let name = |id: ID| Some(system.face(id)?.families.first()?.0.clone());
+        let first = ids.first().ok_or_else(broken)?;
+        Face::new(Font::new(data, 0).ok_or_else(broken)?).ok_or_else(broken)?;
+        // A file can have more than one font, such as the narrower one of a Japanese font.
+        let same = ids.iter().copied().filter(|&id| name(id) == name(*first));
+        let family = family.to_ascii_lowercase();
+        // The bold and the slanted letters of a font are often files of their own.
+        let mut before = self.own.iter_mut();
+        match before.find(|(one, ids)| *one == family && name(ids[0]) == name(*first)) {
+            Some((_, ids)) => ids.extend(same),
+            None => {
+                let ids = same.collect();
+                self.own.push((family, ids));
+            }
+        }
+        Ok(())
+    }
+
+    /// The fonts that were asked for in place of `family`.
+    fn of_caller(&self, family: &str, style: &Style) -> Stack {
+        let name = family.to_ascii_lowercase();
+        let has = |name: &str| self.own.iter().any(|(one, _)| one == name);
+        let kind = match &*name {
+            "serif-ja" | "serif-ja-v" => "serif",
+            "sans-serif-ja" | "sans-serif-ja-v" => "sans-serif",
+            // They are the same without a choice too.
+            "cursive" if !has(&name) => "serif",
+            other => other,
+        };
+        let own = self.own.iter().filter(|(one, _)| one == kind);
+        let faces = own.filter_map(|(_, ids)| {
+            let faces = ids.iter().filter_map(|&id| self.system().face(id));
+            let found = self.like(faces.collect(), style).ok()??;
+            self.note(&name, &found);
+            Some(found)
+        });
+        faces.collect()
     }
 
     fn system(&self) -> &Database {
@@ -624,7 +691,14 @@ impl Fonts {
             let own = faces
                 .iter()
                 .filter(|one| one.family.eq_ignore_ascii_case(family));
-            let found = if let Some(face) = best(own, want, look) {
+            let own = best(own, want, look);
+            let callers = match own {
+                Some(_) => Vec::new(),
+                None => self.of_caller(family, style),
+            };
+            let is_ours = !callers.is_empty();
+            stack.extend(callers);
+            let found = if let Some(face) = own {
                 self.of_book(face, files).map(|found| {
                     let is = look(face);
                     // The axis of its weight only goes as far as the rule says.
@@ -638,7 +712,9 @@ impl Fonts {
                 })
             } else if let Some(names) = generic_names(family, text.language) {
                 generic = true;
-                self.generic(family, &names, style)
+                self.generic(family, &names, style, is_ours)
+            } else if is_ours {
+                Ok(None)
             } else {
                 self.by_name(family, style)
             };
@@ -657,7 +733,10 @@ impl Fonts {
         }
         if !generic {
             let names = generic_names("serif", text.language).unwrap_or_default();
-            match self.generic("serif", &names, style) {
+            let callers = self.of_caller("serif", style);
+            let is_ours = !callers.is_empty();
+            stack.extend(callers);
+            match self.generic("serif", &names, style, is_ours) {
                 Ok(found) => stack.extend(found),
                 Err(error) if stack.is_empty() => return Err(error),
                 Err(_) => {}
@@ -708,7 +787,7 @@ impl Fonts {
             });
             has(self.of_system(system.face((*id)?)?, style))
         })?;
-        self.note("other characters", &found);
+        self.note(OTHERS, &found);
         Some(found)
     }
 
@@ -716,21 +795,28 @@ impl Fonts {
         lock(&self.taken).insert((asked.to_owned(), face.name.clone()));
     }
 
-    /// The first of `names` that is installed, or what the system has for text.
+    /// The first of `names` that is installed, or what the system has for text. If it comes after one of
+    /// the caller, it is only for the characters that one does not have.
     fn generic(
         &self,
         asked: &str,
         names: &[&str],
         style: &Style,
+        is_second: bool,
     ) -> Result<Option<Arc<Face>>, PaintError> {
+        let kind = asked.to_ascii_lowercase();
+        let asked = match is_second {
+            true => OTHERS,
+            false => &kind,
+        };
         for name in names {
             if let Some(face) = self.by_name(name, style)? {
-                self.note(&asked.to_ascii_lowercase(), &face);
+                self.note(asked, &face);
                 return Ok(Some(face));
             }
         }
         // On Linux, fontconfig says what these are.
-        let family = match asked.to_ascii_lowercase().as_str() {
+        let family = match kind.as_str() {
             "monospace" => fontdb::Family::Monospace,
             "sans-serif" | "sans-serif-ja" | "sans-serif-ja-v" | "fantasy" => {
                 fontdb::Family::SansSerif
@@ -739,19 +825,31 @@ impl Fonts {
         };
         let found = self.by_name(self.system().family_name(&family), style)?;
         if let Some(face) = &found {
-            self.note(&asked.to_ascii_lowercase(), face);
+            self.note(asked, face);
         }
         Ok(found)
     }
 
-    fn by_name(&self, name: &str, style: &Style) -> Result<Option<Arc<Face>>, PaintError> {
-        let system = self.system();
-        let is_same = |face: &&FaceInfo| {
+    /// All fonts with this name.
+    fn named(&self, name: &str) -> impl Iterator<Item = &FaceInfo> {
+        let is_same = move |face: &&FaceInfo| {
             let mut names = face.families.iter();
             names.any(|(one, _)| one.eq_ignore_ascii_case(name))
                 || face.post_script_name.eq_ignore_ascii_case(name)
         };
-        let mut all: Vec<&FaceInfo> = system.faces().filter(is_same).collect();
+        self.system().faces().filter(is_same)
+    }
+
+    fn by_name(&self, name: &str, style: &Style) -> Result<Option<Arc<Face>>, PaintError> {
+        self.like(self.named(name).collect(), style)
+    }
+
+    /// The one of `all` that looks like `style` the most.
+    fn like(
+        &self,
+        mut all: Vec<&FaceInfo>,
+        style: &Style,
+    ) -> Result<Option<Arc<Face>>, PaintError> {
         // Of two that look the same the first one is taken. Ornaments can have the name of the letters that
         // they are for, with one more word in this one.
         all.sort_by_key(|face| face.post_script_name.len());

@@ -225,8 +225,9 @@ the same places on all three. A name that is not installed is skipped.
   is the `lang` of the text, or that of the book. For Japanese and Korean the browser takes the first ones of the
   lists too, but it draws Chinese with a Japanese font.
 - `serif-ja`, `serif-ja-v`, `sans-serif-ja` and `sans-serif-ja-v` are names for the Japanese lists, not fonts.
-- Text in those languages still differs between systems. So `Painter::taken` says which fonts it took. There is
-  no option yet to take another one.
+- Text in those languages still differs between systems. So `Painter::taken` says which fonts it took.
+- `Painter::use_font` and `Painter::use_font_file` put fonts of the caller before all of these, but not before those of
+  the book. They can also stand for a font that the book asks for and does not have.
 - Bold and slanted letters are made from the normal ones if a font has none, as browsers do.
 
 It is done when no text of a book is missing or cut off, also between two pages. A test compares the text of the

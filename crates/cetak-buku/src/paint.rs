@@ -403,6 +403,9 @@ fn text_order(fragment: &Fragment, order: &mut HashMap<usize, usize>) {
             Piece::Math(math, _) => {
                 order.insert(Rc::as_ptr(math) as usize, order.len());
             }
+            Piece::Svg(drawing, ..) => {
+                order.insert(Rc::as_ptr(drawing) as usize, order.len());
+            }
             Piece::Block(child) | Piece::Atom(child) | Piece::Turned(_, child) => {
                 text_order(child, order);
             }
@@ -419,6 +422,27 @@ fn find_words(ops: &[Op], order: &HashMap<usize, usize>, all: &mut Vec<(usize, W
             }
             What::Masked { body, .. } | What::Reflected { body, .. } => {
                 find_words(body, order, all)
+            }
+            What::Svg(drawing, rect, _) => {
+                let place = op.place * Affine::translate(rect.origin().to_vec2());
+                let at = order
+                    .get(&(std::ptr::from_ref(*drawing) as usize))
+                    .copied()
+                    .unwrap_or(usize::MAX);
+                for word in drawing.words() {
+                    let area = Area::new(word.x, word.y, word.x + word.width, word.y + word.height);
+                    let area = place.transform_rect_bbox(area);
+                    all.push((
+                        at,
+                        Word {
+                            text: word.text.clone(),
+                            x: area.x0,
+                            y: area.y0,
+                            width: area.width(),
+                            height: area.height(),
+                        },
+                    ));
+                }
             }
             What::Text(text) => {
                 let top = text.baseline - text.metrics.ascent;

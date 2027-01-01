@@ -1187,7 +1187,7 @@ impl<'a> Chosen<'a> {
         FontKey(at as u64)
     }
 
-    fn face(&self, key: FontKey) -> Option<Arc<Face>> {
+    pub fn face(&self, key: FontKey) -> Option<Arc<Face>> {
         lock(&self.all).get(key.0 as usize).cloned()
     }
 

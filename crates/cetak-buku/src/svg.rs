@@ -3,6 +3,7 @@
 mod filter;
 mod foreign;
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use usvg::tiny_skia_path::PathSegment;
 use usvg::{BlendMode, Group, ImageKind, Node, Options, Paint, Resolvers, Transform, Tree};
 use vello_cpu::color::{AlphaColor, Srgb};
-use vello_cpu::kurbo::{Affine, BezPath, Cap, Join, Rect, Shape, Stroke};
+use vello_cpu::kurbo::{Affine, BezPath, Cap, Join, Point, Rect, Shape, Stroke};
 use vello_cpu::peniko::{
     ColorStop, Compose, Extend, Fill, Gradient, ImageAlphaType, ImageQuality, ImageSampler,
     InterpolationAlphaSpace, Mix,
@@ -23,7 +24,7 @@ use crate::font::{Chosen, Fonts, SplitRun, TextKind};
 use crate::paint::pixmap;
 use crate::pixels::{Images, Pixels};
 use crate::style::{Caps, FontStyle, Style};
-use crate::{Files, PaintError, open};
+use crate::{Files, PaintError, Word, layout, open};
 
 /// How deep an SVG can have others as images.
 const MAX_NESTED: usize = 4;
@@ -32,7 +33,11 @@ const MAX_NESTED: usize = 4;
 const MAX_TILE: f64 = 4096.0;
 
 /// An SVG that is ready to be painted, with a size that fits where it is.
-pub struct Svg(Tree);
+pub struct Svg {
+    tree: Tree,
+    /// The words of its text, in the pixels of its own box.
+    words: Vec<Word>,
+}
 
 /// What an SVG can use.
 #[derive(Clone, Copy)]
@@ -54,7 +59,8 @@ impl Svg {
         book: Book,
     ) -> Result<Self, PaintError> {
         let first = Some((size, inherited(style)));
-        read_node(document, node, first, (css, faces), path, book, 0).map(Self)
+        read_node(document, node, first, (css, faces), path, book, 0)
+            .map(|(tree, words)| Self { tree, words })
     }
 
     /// The document at `path`, which is an SVG of its own.
@@ -64,7 +70,7 @@ impl Svg {
         size: (f64, f64),
         book: Book,
     ) -> Result<Self, PaintError> {
-        of_file(document, path, size, book, 0).map(Self)
+        of_file(document, path, size, book, 0).map(|(tree, words)| Self { tree, words })
     }
 
     /// Draws it with its corner at the start of `place`.
@@ -74,7 +80,7 @@ impl Svg {
         library: &dyn Images,
         place: Affine,
     ) -> Result<(), PaintError> {
-        group(context, library, self.0.root(), place)
+        group(context, library, self.tree.root(), place)
     }
 
     /// The pixels of it, `scale` times as large as it is.
@@ -98,6 +104,10 @@ impl Svg {
         let data = pixmap.take_rgba8(ImageAlphaType::Alpha);
         Ok(Pixels { data, size })
     }
+    /// The words of its text, in the pixels of its own box.
+    pub(crate) fn words(&self) -> &[Word] {
+        &self.words
+    }
 }
 
 fn of_file(
@@ -106,7 +116,7 @@ fn of_file(
     size: (f64, f64),
     book: Book,
     depth: usize,
-) -> Result<Tree, PaintError> {
+) -> Result<(Tree, Vec<Word>), PaintError> {
     // `usvg` reads the rules in it, but not the ones for fonts.
     let mut faces = Vec::new();
     for at in 0..document.nodes.len() {
@@ -179,6 +189,7 @@ struct WriteContext<'a> {
     book: Book<'a>,
     root: usize,
     root_size: (f64, f64),
+    words: &'a RefCell<Vec<Word>>,
 }
 
 fn text_id(document: &Document, node: usize) -> String {
@@ -248,6 +259,7 @@ fn write_node(
             context.path,
             context.book,
             &prefix,
+            context.words,
         )?;
         out.push_str("<g");
         for (name, value) in &element.attributes {
@@ -314,12 +326,13 @@ fn read_node(
     base: &str,
     book: Book,
     depth: usize,
-) -> Result<Tree, PaintError> {
+) -> Result<(Tree, Vec<Word>), PaintError> {
     let chosen = Chosen::new(book.fonts, faces, book.files, book.text);
     let root_size = first.as_ref().map_or_else(
         || size_of(document),
         |((width, height), _)| (*width, *height),
     );
+    let collected: RefCell<Vec<Word>> = RefCell::new(Vec::new());
     let context = WriteContext {
         css,
         faces,
@@ -327,6 +340,7 @@ fn read_node(
         book,
         root,
         root_size,
+        words: &collected,
     };
     let mut written = String::new();
     let mode = WriteMode {
@@ -340,6 +354,7 @@ fn read_node(
         tree
     } else {
         drop(tree);
+        collected.borrow_mut().clear();
         chosen.stop_fallback();
         written.clear();
         let mode = WriteMode {
@@ -349,10 +364,56 @@ fn read_node(
         write_node(document, root, first, &mut written, mode, context)?;
         parse_text(&written, css, base, book, depth, &chosen)?
     };
+    let mut words = collect_svg_words(&tree, &chosen);
+    let root_affine = root_transform(document, root, root_size);
+    for mut word in std::mem::take(&mut *collected.borrow_mut()) {
+        let origin = root_affine * Point::new(word.x, word.y);
+        let corner = root_affine * Point::new(word.x + word.width, word.y + word.height);
+        word.x = origin.x;
+        word.y = origin.y;
+        word.width = (corner.x - origin.x).abs();
+        word.height = (corner.y - origin.y).abs();
+        words.push(word);
+    }
     if let Some(problem) = chosen.problem() {
         return Err(problem);
     }
-    Ok(tree)
+    Ok((tree, words))
+}
+
+/// The transform from an SVG's user space to its own box, as `usvg` makes it.
+fn root_transform(document: &Document, root: usize, (width, height): (f64, f64)) -> Affine {
+    let Some(element) = document.element(root) else {
+        return Affine::IDENTITY;
+    };
+    let Some([vx, vy, vw, vh]) = layout::view_box(element.get("viewBox")) else {
+        return Affine::IDENTITY;
+    };
+    if vw <= 0.0 || vh <= 0.0 {
+        return Affine::IDENTITY;
+    }
+    let ratio = element
+        .get("preserveAspectRatio")
+        .unwrap_or("xMidYMid meet");
+    if ratio.contains("none") {
+        return Affine::scale_non_uniform(width / vw, height / vh) * Affine::translate((-vx, -vy));
+    }
+    let sx = width / vw;
+    let sy = height / vh;
+    let scale = if ratio.contains("slice") {
+        sx.max(sy)
+    } else {
+        sx.min(sy)
+    };
+    let share = |key: &str, low: &str, high: &str| match () {
+        _ if ratio.contains(key) => 0.5,
+        _ if ratio.contains(low) => 0.0,
+        _ if ratio.contains(high) => 1.0,
+        _ => 0.5,
+    };
+    let offset_x = (width - vw * scale) * share("xMid", "xMin", "xMax");
+    let offset_y = (height - vh * scale) * share("YMid", "YMin", "YMax");
+    Affine::translate((offset_x, offset_y)) * Affine::scale(scale) * Affine::translate((-vx, -vy))
 }
 
 fn parse_text(
@@ -644,6 +705,99 @@ fn analyze_text(
     splits
 }
 
+/// The words of the text of an SVG, in the pixels of its own box.
+fn collect_svg_words(tree: &Tree, chosen: &Chosen) -> Vec<Word> {
+    struct Open {
+        text: String,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        size: f64,
+    }
+    fn finish(open: &mut Option<Open>, end: Option<f64>, out: &mut Vec<Word>) {
+        let Some(mut word) = open.take() else {
+            return;
+        };
+        let width = end.map_or(word.width, |end| end - word.x).max(0.0);
+        word.width = if width > 0.0 { width } else { word.size * 0.5 };
+        out.push(Word {
+            text: word.text,
+            x: word.x,
+            y: word.y,
+            width: word.width,
+            height: word.height,
+        });
+    }
+    let mut out = Vec::new();
+    let mut visit = |text: &usvg::Text| {
+        let base = affine(text.abs_transform());
+        let (mut ascent, mut descent) = (0.0_f64, 0.0_f64);
+        for span in text.layouted().iter().filter(|span| span.visible) {
+            for glyph in &span.positioned_glyphs {
+                let size = f64::from(glyph.font_size());
+                let (a, d) = chosen
+                    .face(glyph.font)
+                    .map_or((size * 0.8, size * 0.2), |face| {
+                        let metrics = face.metrics(size);
+                        (metrics.ascent, metrics.descent)
+                    });
+                ascent = ascent.max(a);
+                descent = descent.max(d);
+            }
+        }
+        if ascent <= 0.0 {
+            return;
+        }
+        let mut open: Option<Open> = None;
+        for span in text.layouted() {
+            if !span.visible {
+                continue;
+            }
+            for glyph in &span.positioned_glyphs {
+                let size = f64::from(glyph.font_size());
+                let combined = base * affine(glyph.transform());
+                let point = combined * Point::new(0.0, 0.0);
+                for ch in glyph.text.chars() {
+                    let cjk = matches!(u32::from(ch), 0x3001..=0x9fff | 0xff00..=0xffef);
+                    if ch.is_whitespace() {
+                        finish(&mut open, Some(point.x), &mut out);
+                    } else if cjk {
+                        finish(&mut open, Some(point.x), &mut out);
+                        open = Some(Open {
+                            text: ch.to_string(),
+                            x: point.x,
+                            y: point.y - ascent,
+                            width: 0.0,
+                            height: ascent + descent,
+                            size,
+                        });
+                    } else {
+                        match &mut open {
+                            Some(word) => word.text.push(ch),
+                            None => {
+                                open = Some(Open {
+                                    text: ch.to_string(),
+                                    x: point.x,
+                                    y: point.y - ascent,
+                                    width: 0.0,
+                                    height: ascent + descent,
+                                    size,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        finish(&mut open, None, &mut out);
+    };
+    for node in tree.root().children() {
+        walk_node_texts(node, &mut visit);
+    }
+    out
+}
+
 fn image(link: &str, base: &str, book: Book, depth: usize) -> Result<ImageKind, PaintError> {
     let missing = || PaintError::File(format!("the image {link} cannot be read"));
     let file = open(book.files, base, link).ok_or_else(missing)?;
@@ -678,7 +832,8 @@ fn nested(data: &[u8], base: &str, book: Book, depth: usize) -> Result<ImageKind
         )));
     }
     let document = Document::read(&String::from_utf8_lossy(data))?;
-    of_file(&document, base, size_of(&document), book, depth + 1).map(ImageKind::SVG)
+    of_file(&document, base, size_of(&document), book, depth + 1)
+        .map(|(tree, _)| ImageKind::SVG(tree))
 }
 
 /// Whether a file is an SVG and not an image with pixels.

@@ -670,6 +670,24 @@ fn an_svg_has_text() {
 }
 
 #[test]
+fn an_svg_text_has_words() {
+    let body = "<svg viewBox=\"0 0 100 100\"><text x=\"10\" y=\"40\" font-size=\"20\">Hello 一</text>\
+                <foreignObject x=\"10\" y=\"50\" width=\"60\" height=\"20\">\
+                <div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"width:100%;height:100%;\
+                font:14px Georgia\">Two words</div></foreignObject></svg>";
+    let page = draw("svg { display: block }", body).unwrap();
+    let texts: Vec<&str> = page.words.iter().map(|word| word.text.as_str()).collect();
+    for expected in ["Hello", "一", "Two", "words"] {
+        assert!(texts.contains(&expected), "{expected} not in {texts:?}");
+    }
+    let hello = page.words.iter().find(|word| word.text == "Hello").unwrap();
+    assert!(
+        (hello.x - 10.0).abs() < 0.1 && (hello.y - 22.0).abs() < 1.0,
+        "{hello:?}"
+    );
+}
+
+#[test]
 fn an_svg_text_takes_a_font_for_each_script() {
     // The square font has both `a` and `一`, so `usvg` would take it for both if only it covered
     // the missing one. The `a` stays in Inter, which is shorter than the square.

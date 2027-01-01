@@ -1,10 +1,10 @@
 //! Draws the HTML inside an SVG `<foreignObject>` by laying it out as a page the size of the
 //! `foreignObject` and writing what it found as SVG shapes and text outlines.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write;
 
-use crate::PaintError;
 use crate::css::{self, FontFace, Item};
 use crate::doc::{Document, Element, Kind};
 use crate::font::TextKind;
@@ -13,6 +13,7 @@ use crate::paint;
 use crate::pixels::Pixels;
 use crate::style::{self, FontUnit, Style};
 use crate::svg::Book;
+use crate::{PaintError, Word};
 
 /// A length in the user space of the SVG, where a percentage is a share of `side`.
 fn length(value: Option<&str>, side: f64) -> Option<f64> {
@@ -167,6 +168,7 @@ pub(super) fn render(
     path: &str,
     book: Book,
     prefix: &str,
+    words: &RefCell<Vec<Word>>,
 ) -> Result<String, PaintError> {
     let element = document
         .element(node)
@@ -230,9 +232,11 @@ pub(super) fn render(
         path,
         book,
         prefix,
+        words,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_foreign(
     document: Document,
     view: (f64, f64),
@@ -241,6 +245,7 @@ fn layout_foreign(
     path: &str,
     book: Book,
     prefix: &str,
+    words: &RefCell<Vec<Word>>,
 ) -> Result<String, PaintError> {
     let mut rules = Vec::new();
     for item in css::sheet(crate::DEFAULTS, "", view) {
@@ -323,6 +328,12 @@ fn layout_foreign(
             }
         }
         let markup = paint::svg_fragment(&page, &layout.bg_images, prefix, "<foreignObject>")?;
+        let mut found = paint::words(&page);
+        for word in &mut found {
+            word.x += at.0;
+            word.y += at.1;
+        }
+        words.borrow_mut().extend(found);
         let mut out = String::new();
         let _ = write!(
             out,

@@ -19,15 +19,22 @@ The first version.
 - **Forms:** static `progress`/`meter`, buttons, closed `select`s, common `input`s (text-like, `password`, checkbox,
   radio, submit/reset/button, image and hidden) and `textarea`, with native-like state colors and CSS box styling.
   List-box selects, native picker inputs, scripts and form submission are refused.
-- **Effects:** CSS masks with gradients/images, alpha or luminance modes and mask composites; `background-blend-mode`;
-  `-webkit-box-reflect`; the full set of CSS color filters (brightness, contrast, grayscale, hue-rotate, invert,
-  saturate and sepia); SVG `clip-path: url(#id)` references; and effects on inline boxes around blocks, floats and
-  absolute boxes. `clip-path: shape()` and CSS `filter: url()` are still refused.
-- **SVG:** filters (`feGaussianBlur`, `feDropShadow`, `feOffset`, `feFlood`, `feColorMatrix`, `feComponentTransfer`,
-  `feComposite`, `feBlend`, `feMerge`, `feMorphology`, `feConvolveMatrix` and `feDisplacementMap`), small capitals
-  (real or synthesized), per-script fallback fonts, `<switch>` conditions, and HTML inside `<foreignObject>` laid out
-  with the page engine and drawn as shapes and glyph outlines. Its words are in `Page::words`. Unsupported filter
-  primitives and HTML effects are refused with an error.
+- **Effects:** CSS masks with gradients/images, alpha or luminance modes, mask composites, `mask-clip: no-clip`,
+  `mask-box-image`/`-webkit-mask-box-image`; `background-blend-mode`; `-webkit-box-reflect`; the full set of CSS color
+  filters (brightness, contrast, grayscale, hue-rotate, invert, saturate and sepia) and SVG `filter: url()` references;
+  `clip-path` shapes including `shape()`, SVG references (also transformed or in another file) and effects on inline
+  boxes around blocks, floats and absolute boxes. Masked inline text follows line fragments and reflections do not
+  wrap inline text, as in browsers.
+- **SVG:** every filter primitive (blur, drop shadow, offset, flood, color matrix, component transfer, composite, blend,
+  merge, morphology, convolution, displacement, image, tile, turbulence and lighting), including rotated and skewed
+  transforms; small capitals (real or synthesized), per-script fallback fonts, `<switch>` conditions, and HTML inside
+  `<foreignObject>` laid out with the page engine and drawn as shapes and glyph outlines, including images, conic
+  gradients, masks, filters, nested SVG and MathML. Its words are in `Page::words`. Cases SVG cannot express are
+  rasterized for that object; an `iframe` inside `<foreignObject>` and overly wide rotated filters are refused with an
+  error.
+- **Frames:** local HTML/XHTML `<iframe>` documents and `srcdoc` are drawn at their CSS box size and the page's
+  resolution, with the browser border, transparent canvas and `#id` anchor scrolling. Scripts and events never run,
+  and nesting is limited to four.
 - **MathML:** presentation MathML with fractions, radicals, scripts, limits, tables, stretchy operators, colors and
   backgrounds, legacy `mfenced` and `ms`, and MathML Core error recovery. It uses a vendored `formulary` and the same
   fonts as the page, including CSS fonts without a MATH table, per-element `font-family` faces and per-glyph fallback;

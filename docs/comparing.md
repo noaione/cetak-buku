@@ -141,8 +141,8 @@ off), and the rest differ mostly where Chromium deviates from MathML Core, or ha
 
 ## what it found
 
-Updated on 2027-01-01, after looking for what was ignored or drawn wrong without a message, and with columns. Of 403
-pages, **319** match Chrome Headless Shell, **0** hang, **0** crash, and **1** is refused (`wm-table`). Of the 40 `extreme` pages, 36 are drawn, and
+Updated on 2027-01-02, after looking for what was ignored or drawn wrong without a message, and with columns. Of 445
+pages, **361** match Chrome Headless Shell, **0** hang, **0** crash, and **1** is refused (`wm-table`). Of the 40 `extreme` pages, 36 are drawn, and
 `tile-tiny`, `border-image-thin`, `columns-in-columns` and `columns-low-empty` are refused. No page and no word of the
 readable sample books changed (every third document of them; one duplicated copy stays undrawn with the same refusal
 before and after), and the W3C book results are unchanged.
@@ -177,6 +177,15 @@ before and after), and the W3C book results are unchanged.
   - SVG filters, small capitals, per-script fallback fonts, `<switch>` conditions and HTML in `<foreignObject>`, and
     the words of SVG and `foreignObject` text (`svg-text`, `svg-caps`, `svg-switch`, `svg-filter`, `svg-filter2`,
     `fo-html`, `fo-style`).
+  - The remaining SVG filter primitives (`feImage`, `feTile`, `feTurbulence`, lighting), rotated and skewed SVG
+    filters, `foreignObject` conic gradients, complex masks, nested SVG, MathML and outer SVG definitions
+    (`svg-turb`, `svg-image`, `svg-diff`, `svg-spec`, `svg-blur-rot`, `svg-light-rot`, `svg-morph-rot`, `fo-conic`,
+    `fo-nested-svg`, `fo-mask-complex`, `fo-outer-refs2`).
+  - CSS `clip-path: shape()`, transformed and external `clipPath` references, `mask-box-image`, `mask-clip: no-clip`,
+    CSS `filter: url()` references and inline reflections (`clip-shape*`, `clip-transform`, `clip-external`, `mask-*`,
+    `fx-url*`, `in-reflect-lines`, `reflect-inline-block`).
+  - Local `<iframe>` documents and `srcdoc` at their CSS size with the browser border and resolution, transparent
+    frames and anchor scrolling (`iframe-*`).
 - **Hangs and crashes:** `tab-in-code`, `tabs-past`, `tab-1000`, `nth-of`, `nesting-lists`, and `shadow-inset`
   (`vello_common` blur/pad clamp). `vertical-tall` and `vertical-wide` now refuse with an error instead of silently
   cutting text off.

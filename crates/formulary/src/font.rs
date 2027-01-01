@@ -15,8 +15,10 @@ use crate::math::{self, Math, MathKernCorner};
 /// A glyph index in the math font — the same 16-bit id the font's own
 /// tables use; `0` is `.notdef`.
 ///
-/// The second field names the font face: `0` is the primary MATH font, and
-/// higher values are fallback fonts supplied to [`MathFont::with_fallbacks`].
+/// The second field names the face in the caller's face list. [`MathFont::new`]
+/// uses `0` for its primary font and higher values for fallbacks supplied to
+/// [`MathFont::with_fallbacks`]. [`MathFont::with_math_face_ids`] lets a caller
+/// assign global ids so several faces can live in one formula.
 /// Pass `.0` to whatever rasterization API draws your glyphs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct GlyphId(pub u16, pub u8);
@@ -27,7 +29,7 @@ impl GlyphId {
         GlyphId16::new(self.0)
     }
 
-    /// Which supplied face holds this glyph (`0` is the MATH font).
+    /// Which supplied face holds this glyph.
     pub fn face(self) -> u8 {
         self.1
     }
@@ -81,6 +83,7 @@ const MATH: Tag = Tag::new(b"MATH");
 const SSTY: Tag = Tag::new(b"ssty");
 
 struct FallbackFont {
+    face: u8,
     data: Vec<u8>,
     index: u32,
     units_per_em: f32,
@@ -104,6 +107,8 @@ impl FallbackFont {
 pub struct MathFont<'a> {
     #[cfg(feature = "shaping")]
     shaping_font: std::panic::AssertUnwindSafe<skrifa::Font>,
+    /// The global face id in which this font's primary glyphs live.
+    primary_face: u8,
     fallbacks: Vec<FallbackFont>,
     /// Whether the glyph font is also the font that supplied MATH. When it
     /// is not, MATH glyph-indexed tables (variants, kerns, accents) cannot
@@ -195,6 +200,26 @@ impl<'a> MathFont<'a> {
         math_index: u32,
         fallbacks: &[(&[u8], u32)],
     ) -> Result<Self, FontError> {
+        let ids: Vec<(u8, &[u8], u32)> = fallbacks
+            .iter()
+            .enumerate()
+            .map(|(index, &(data, face_index))| ((index + 1) as u8, data, face_index))
+            .collect();
+        Self::with_math_face_ids(glyph_data, glyph_index, math_data, math_index, 0, &ids)
+    }
+
+    /// Like [`Self::with_math_face`], with explicit face ids. Each entry of
+    /// `fallbacks` is `(face id, font bytes, collection index)`; `primary_face`
+    /// names the glyph face. Ids are reported on [`GlyphId`] so callers can
+    /// draw several selected faces with one layout.
+    pub fn with_math_face_ids(
+        glyph_data: &'a [u8],
+        glyph_index: u32,
+        math_data: &'a [u8],
+        math_index: u32,
+        primary_face: u8,
+        fallbacks: &[(u8, &[u8], u32)],
+    ) -> Result<Self, FontError> {
         let font = FontRef::from_index(glyph_data, glyph_index)
             .map_err(|e| FontError::Face(e.to_string()))?;
         let math_font = FontRef::from_index(math_data, math_index)
@@ -214,7 +239,7 @@ impl<'a> MathFont<'a> {
         let metrics = font.metrics(Size::unscaled(), LocationRef::default());
         let ssty = ssty_subtables(&font);
         let mut fallback_fonts = Vec::with_capacity(fallbacks.len());
-        for &(data, index) in fallbacks {
+        for &(face, data, index) in fallbacks {
             if fallback_fonts.len() >= 254 {
                 break;
             }
@@ -222,12 +247,14 @@ impl<'a> MathFont<'a> {
                 FontRef::from_index(data, index).map_err(|e| FontError::Face(e.to_string()))?;
             let upem = f32::from(font.head().map(|h| h.units_per_em()).unwrap_or(0));
             fallback_fonts.push(FallbackFont {
+                face,
                 data: data.to_vec(),
                 index,
                 units_per_em: if upem > 0.0 { upem } else { units_per_em },
             });
         }
         Ok(MathFont {
+            primary_face,
             units_per_em,
             same_glyph_math,
             math_scale: units_per_em / math_upem,
@@ -300,11 +327,21 @@ impl<'a> MathFont<'a> {
         self.math.constants()
     }
 
+    pub(crate) fn primary_face(&self) -> u8 {
+        self.primary_face
+    }
+
+    pub(crate) fn owns(&self, glyph: GlyphId) -> bool {
+        glyph.1 == self.primary_face || self.fallback(glyph).is_some()
+    }
+
     pub(crate) fn glyph_index(&self, c: char) -> Option<GlyphId> {
         if let Some(id) = self.charmap.map(c) {
-            return u16::try_from(id.to_u32()).ok().map(|id| GlyphId(id, 0));
+            return u16::try_from(id.to_u32())
+                .ok()
+                .map(|id| GlyphId(id, self.primary_face));
         }
-        for (index, fallback) in self.fallbacks.iter().enumerate() {
+        for fallback in &self.fallbacks {
             let Some(font) = fallback.font() else {
                 continue;
             };
@@ -312,7 +349,7 @@ impl<'a> MathFont<'a> {
                 continue;
             };
             if let Ok(id) = u16::try_from(id.to_u32()) {
-                return Some(GlyphId(id, (index + 1) as u8));
+                return Some(GlyphId(id, fallback.face));
             }
         }
         None
@@ -324,9 +361,10 @@ impl<'a> MathFont<'a> {
     }
 
     fn fallback(&self, glyph: GlyphId) -> Option<&FallbackFont> {
-        usize::from(glyph.1)
-            .checked_sub(1)
-            .and_then(|index| self.fallbacks.get(index))
+        if glyph.1 == self.primary_face {
+            return None;
+        }
+        self.fallbacks.iter().find(|one| one.face == glyph.1)
     }
 
     fn fallback_scale(&self, glyph: GlyphId) -> f32 {
@@ -343,6 +381,9 @@ impl<'a> MathFont<'a> {
             let metrics = font.glyph_metrics(Size::unscaled(), LocationRef::default());
             return metrics.advance_width(glyph.raw().into()).unwrap_or(0.0)
                 * self.fallback_scale(glyph);
+        }
+        if glyph.1 != self.primary_face {
+            return 0.0;
         }
         self.metrics
             .advance_width(glyph.raw().into())
@@ -364,6 +405,9 @@ impl<'a> MathFont<'a> {
                     x_max: b.x_max * scale,
                     y_max: b.y_max * scale,
                 });
+        }
+        if glyph.1 != self.primary_face {
+            return None;
         }
         let table = self.ink_boxes.get_or_init(|| {
             std::iter::repeat_with(std::sync::OnceLock::new)
@@ -403,6 +447,9 @@ impl<'a> MathFont<'a> {
                 )
                 .is_ok();
         }
+        if glyph.1 != self.primary_face {
+            return false;
+        }
         let Some(outline) = self.outlines.get(glyph.raw().into()) else {
             return false;
         };
@@ -434,7 +481,7 @@ impl<'a> MathFont<'a> {
     /// extender parts; falls back to the largest variant (or the base glyph)
     /// when neither can reach the target.
     fn stretch(&self, glyph: GlyphId, target: f32, horizontal: bool) -> Stretched {
-        if glyph.1 != 0 || !self.same_glyph_math {
+        if glyph.1 != self.primary_face || !self.same_glyph_math {
             return Stretched::Glyph(glyph);
         }
         let Some(variants) = self.math.variants() else {
@@ -445,7 +492,7 @@ impl<'a> MathFont<'a> {
         };
         let mut best = glyph;
         for v in construction.variants() {
-            best = v.variant_glyph.into();
+            best = GlyphId(v.variant_glyph.to_u16(), self.primary_face);
             if f32::from(v.advance_measurement) >= target {
                 return Stretched::Glyph(best);
             }
@@ -496,7 +543,7 @@ impl<'a> MathFont<'a> {
             let mut parts = Vec::with_capacity(seq.len());
             let mut bottom = 0.0;
             for p in &seq {
-                parts.push((p.glyph_id.into(), bottom));
+                parts.push((GlyphId(p.glyph_id.to_u16(), self.primary_face), bottom));
                 bottom += f32::from(p.full_advance) - overlap;
             }
             let extent = bottom + overlap;
@@ -514,7 +561,7 @@ impl<'a> MathFont<'a> {
     /// accents) need script alternates too.
     pub(crate) fn script_alternate(&self, glyph: GlyphId, level: u16) -> Option<GlyphId> {
         debug_assert!(level >= 1);
-        if glyph.1 != 0 {
+        if glyph.1 != self.primary_face {
             return None;
         }
         for alt in &self.ssty {
@@ -536,7 +583,7 @@ impl<'a> MathFont<'a> {
             };
             return alternates
                 .get(usize::from(level.saturating_sub(1)).min(last))
-                .map(|g| g.get().into());
+                .map(|g| GlyphId(g.get().to_u16(), self.primary_face));
         }
         None
     }
@@ -545,7 +592,7 @@ impl<'a> MathFont<'a> {
     /// the glyph's ink slants past its advance, used to attach superscripts
     /// (add) and subscripts (subtract) around slanted glyphs.
     pub(crate) fn italic_correction(&self, glyph: GlyphId) -> f32 {
-        if glyph.1 != 0 || !self.same_glyph_math {
+        if glyph.1 != self.primary_face || !self.same_glyph_math {
             return 0.0;
         }
         self.math
@@ -557,7 +604,7 @@ impl<'a> MathFont<'a> {
     /// The font's preferred horizontal accent position for `glyph`, in
     /// design units from the glyph origin, when the MATH table provides one.
     pub(crate) fn top_accent_attachment(&self, glyph: GlyphId) -> Option<f32> {
-        if glyph.1 != 0 || !self.same_glyph_math {
+        if glyph.1 != self.primary_face || !self.same_glyph_math {
             return None;
         }
         self.math
@@ -572,7 +619,7 @@ impl<'a> MathFont<'a> {
     /// The kern table is a staircase: `kern[i]` applies up to `height[i]`,
     /// with `kern[count]` above the last step.
     pub(crate) fn math_kern(&self, glyph: GlyphId, corner: KernCorner, height: f32) -> f32 {
-        if glyph.1 != 0 || !self.same_glyph_math {
+        if glyph.1 != self.primary_face || !self.same_glyph_math {
             return 0.0;
         }
         let Some(kern) = self

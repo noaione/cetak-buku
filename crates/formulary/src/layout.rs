@@ -132,9 +132,29 @@ fn script_factor(font: &MathFont, script_level: u8) -> f32 {
 }
 
 /// Lay out a parsed formula against `font` at `options.font_size`.
-pub fn layout(root: &MathRoot, font: &MathFont, options: &LayoutOptions) -> Layout {
+pub fn layout<'a, 'f>(root: &MathRoot, font: &'a MathFont<'f>, options: &LayoutOptions) -> Layout {
+    layout_with_fonts(root, std::slice::from_ref(font), options)
+}
+
+/// Lay out a parsed formula with a list of faces. Elements carrying a selected
+/// face override (`data-cetak-face` or [`StyleOverrides::face`]) use that
+/// entry; every other element inherits its parent's face.
+pub fn layout_with_fonts<'a, 'f>(
+    root: &MathRoot,
+    fonts: &'a [MathFont<'f>],
+    options: &LayoutOptions,
+) -> Layout {
+    if fonts.is_empty() {
+        return Layout {
+            width: 0.0,
+            ascent: 0.0,
+            descent: 0.0,
+            items: Vec::new(),
+            words: Vec::new(),
+        };
+    }
     let ctx = Ctx::new(
-        font,
+        fonts,
         options.font_size,
         // Per MathML Core, display="block" starts in displaystyle and inline
         // math in text style, unless the displaystyle attribute overrides.
@@ -155,7 +175,9 @@ pub fn layout(root: &MathRoot, font: &MathFont, options: &LayoutOptions) -> Layo
 /// math-style / math-depth / cramped trio, plus derived scale factors).
 #[derive(Clone, Copy)]
 struct Ctx<'a, 'f> {
-    font: &'a MathFont<'f>,
+    fonts: &'a [MathFont<'f>],
+    /// Index into `fonts` selected for this subtree.
+    face: usize,
     /// The caller's font size; script sizes derive from it.
     base_size: f32,
     /// MathML Core math-depth: 0 at top level, +1 inside scripts and
@@ -177,16 +199,32 @@ struct Ctx<'a, 'f> {
     size: f32,
     /// Font design units → output units at the current script level.
     scale: f32,
+    /// Extra horizontal width requested for a stretchy operator in this
+    /// subtree, e.g. from an over/under script or an embellished operator.
+    hstretch: Option<f32>,
+    /// Row ascent/descent for a vertically stretchy operator in this subtree.
+    vstretch: Option<(f32, f32)>,
 }
 
 impl<'a, 'f> Ctx<'a, 'f> {
-    fn new(font: &'a MathFont<'f>, base_size: f32, display_style: bool) -> Self {
-        Self::derive(font, base_size, 0, display_style, false, None, false, true)
+    fn new(fonts: &'a [MathFont<'f>], base_size: f32, display_style: bool) -> Self {
+        Self::derive(
+            fonts,
+            0,
+            base_size,
+            0,
+            display_style,
+            false,
+            None,
+            false,
+            true,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
     fn derive(
-        font: &'a MathFont<'f>,
+        fonts: &'a [MathFont<'f>],
+        face: usize,
         base_size: f32,
         script_level: u8,
         display_style: bool,
@@ -195,9 +233,11 @@ impl<'a, 'f> Ctx<'a, 'f> {
         rtl: bool,
         visible: bool,
     ) -> Self {
+        let font = fonts.get(face).unwrap_or(&fonts[0]);
         let size = base_size * script_factor(font, script_level);
         Ctx {
-            font,
+            fonts,
+            face,
             base_size,
             script_level,
             display_style,
@@ -207,7 +247,13 @@ impl<'a, 'f> Ctx<'a, 'f> {
             visible,
             size,
             scale: size / font.units_per_em(),
+            hstretch: None,
+            vstretch: None,
         }
+    }
+
+    fn font(&self) -> &MathFont<'f> {
+        self.fonts.get(self.face).unwrap_or(&self.fonts[0])
     }
 
     /// Child context for a fraction part. Displaystyle switches off; the
@@ -219,7 +265,8 @@ impl<'a, 'f> Ctx<'a, 'f> {
             self.script_level.saturating_add(1)
         };
         Ctx::derive(
-            self.font,
+            self.fonts,
+            self.face,
             self.base_size,
             level,
             false,
@@ -233,7 +280,8 @@ impl<'a, 'f> Ctx<'a, 'f> {
     /// Child context under a radical: same size and style, but cramped.
     fn cramped_child(&self) -> Self {
         Ctx::derive(
-            self.font,
+            self.fonts,
+            self.face,
             self.base_size,
             self.script_level,
             self.display_style,
@@ -248,7 +296,8 @@ impl<'a, 'f> Ctx<'a, 'f> {
     /// displaystyle off (TeX's scriptscript style).
     fn root_degree_child(&self) -> Self {
         Ctx::derive(
-            self.font,
+            self.fonts,
+            self.face,
             self.base_size,
             self.script_level.saturating_add(2),
             false,
@@ -263,7 +312,8 @@ impl<'a, 'f> Ctx<'a, 'f> {
     /// script-level bump) so the mark stays as wide as its base.
     fn accent_child(&self, cramped: bool) -> Self {
         Ctx::derive(
-            self.font,
+            self.fonts,
+            self.face,
             self.base_size,
             self.script_level,
             false,
@@ -278,7 +328,8 @@ impl<'a, 'f> Ctx<'a, 'f> {
     /// displaystyle switches off. Subscripts are additionally cramped.
     fn script_child(&self, cramped: bool) -> Self {
         Ctx::derive(
-            self.font,
+            self.fonts,
+            self.face,
             self.base_size,
             self.script_level.saturating_add(1),
             false,
@@ -292,6 +343,11 @@ impl<'a, 'f> Ctx<'a, 'f> {
     /// Child context under a style scope (`mstyle` or any element's global
     /// style attributes).
     fn styled_child(&self, styles: &StyleOverrides) -> Self {
+        let face = styles
+            .face
+            .filter(|&face| face < self.fonts.len())
+            .unwrap_or(self.face);
+        let font = self.fonts.get(face).unwrap_or(&self.fonts[0]);
         let script_level = match styles.script_level {
             None => self.script_level,
             Some(ScriptLevel::Set(n)) => n,
@@ -304,12 +360,13 @@ impl<'a, 'f> Ctx<'a, 'f> {
         let base_size = match styles.math_size {
             Some(len) => {
                 let target = self.resolve(len, self.size).max(0.0);
-                target / script_factor(self.font, script_level)
+                target / script_factor(font, script_level)
             }
             None => self.base_size,
         };
-        Ctx::derive(
-            self.font,
+        let mut child = Ctx::derive(
+            self.fonts,
+            face,
             base_size,
             script_level,
             styles.display_style.unwrap_or(self.display_style),
@@ -320,13 +377,49 @@ impl<'a, 'f> Ctx<'a, 'f> {
                 None => self.rtl,
             },
             styles.visibility.unwrap_or(self.visible),
-        )
+        );
+        child.hstretch = self.hstretch;
+        child.vstretch = self.vstretch;
+        child
+    }
+
+    fn horizontal_extra(&self, delta: f32) -> Self {
+        Ctx {
+            hstretch: Some(delta),
+            vstretch: None,
+            ..*self
+        }
+    }
+
+    fn vertical_target(&self, ascent: f32, descent: f32) -> Self {
+        Ctx {
+            hstretch: None,
+            vstretch: Some((ascent, descent)),
+            ..*self
+        }
+    }
+
+    /// The face a node would select through style scopes without laying it out.
+    fn face_of(&self, node: &Node) -> usize {
+        match node {
+            Node::Styled { styles, children } if children.len() == 1 => {
+                let face = styles
+                    .face
+                    .filter(|&face| face < self.fonts.len())
+                    .unwrap_or(self.face);
+                let next = Ctx { face, ..*self };
+                next.face_of(&children[0])
+            }
+            Node::Scripts { base, .. } | Node::UnderOver { base, .. } => self.face_of(base),
+            Node::Row(children) if children.len() == 1 => self.face_of(&children[0]),
+            _ => self.face,
+        }
     }
 
     /// A MATH constant, converted from design units to output units at this
     /// context's scale.
     fn constant(&self, v: crate::math::MathValue) -> f32 {
-        v.value as f32 * self.font.math_scale() * self.scale
+        v.value as f32 * self.font().math_scale() * self.scale
     }
 
     /// A glyph display-list item at `(x, y)` in the current style: size,
@@ -338,7 +431,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
             x,
             y,
             size: self.size,
-            advance: self.font.advance(id) * self.scale,
+            advance: self.font().advance(id) * self.scale,
             color: self.color,
             mirrored,
         }
@@ -349,7 +442,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
         if self.script_level == 0 {
             return glyph;
         }
-        self.font
+        self.font()
             .script_alternate(glyph, u16::from(self.script_level.min(2)))
             .unwrap_or(glyph)
     }
@@ -361,7 +454,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
     fn resolve(&self, len: Length, percent_ref: f32) -> f32 {
         match len {
             Length::Em(v) => v * self.size,
-            Length::Ex(v) => v * self.font.x_height() * self.scale,
+            Length::Ex(v) => v * self.font().x_height() * self.scale,
             Length::Px(v) => v,
             Length::Pt(v) => v * 96.0 / 72.0,
             Length::Percent(v) => v / 100.0 * percent_ref,
@@ -412,7 +505,21 @@ fn layout_node(ctx: &Ctx, node: &Node) -> MathBox {
         Node::Identifier { text, source } => layout_token(ctx, text, source),
         // An <mo> reached outside row context (e.g. as a script base) gets no
         // form-dependent spacing; the surrounding row handles spacing.
-        Node::Operator { text, source, .. } => layout_token(ctx, text, source),
+        Node::Operator {
+            text,
+            source,
+            attrs,
+        } => {
+            if ctx.display_style {
+                if let Some(c) = single_char(text) {
+                    let flags = dictionary_entry(text, Form::Infix).2;
+                    if attrs.largeop.unwrap_or(flags & opdict::LARGEOP != 0) {
+                        return layout_large_operator(ctx, c);
+                    }
+                }
+            }
+            layout_operator_box(ctx, text, source, attrs)
+        }
         Node::Number { text, source }
         | Node::Text { text, source }
         | Node::String { text, source } => layout_token(ctx, text, source),
@@ -643,11 +750,6 @@ fn decorate(styles: &StyleOverrides, mut b: MathBox, ctx: &Ctx) -> MathBox {
 /// `columnalign` sets per-column alignment (default center; last entry
 /// repeats).
 fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]) -> MathBox {
-    let cell_ctx = ctx.styled_child(&StyleOverrides {
-        display_style: Some(false),
-        ..StyleOverrides::default()
-    });
-
     // Grid placement with occupancy, as in HTML tables: cells slide right
     // past slots claimed by earlier row/column spans.
     struct Placed {
@@ -662,7 +764,7 @@ fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]
     let mut occupied: Vec<Vec<bool>> = vec![Vec::new(); n_rows];
     let mut placed: Vec<Placed> = Vec::new();
     let hpad = 0.4 * ctx.size;
-    let vpad = 0.5 * ctx.font.x_height() * ctx.scale;
+    let vpad = 0.5 * ctx.font().x_height() * ctx.scale;
     for (r, row) in rows.iter().enumerate() {
         let mut c = 0usize;
         for cell in row {
@@ -680,6 +782,11 @@ fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]
                 }
             }
             let padding = cell.padding.unwrap_or([vpad, hpad, vpad, hpad]);
+            let cell_ctx = ctx.styled_child(&StyleOverrides {
+                display_style: Some(false),
+                face: cell.face,
+                ..StyleOverrides::default()
+            });
             placed.push(Placed {
                 row: r,
                 col: c,
@@ -753,7 +860,7 @@ fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]
 
     // Center the table vertically on the math axis; a table shorter than
     // twice the axis height sits on the baseline instead of dipping below.
-    let axis = ctx.constant(ctx.font.constants().axis_height());
+    let axis = ctx.constant(ctx.font().constants().axis_height());
     let descent = (total_height / 2.0 - axis).max(0.0);
     let mut out = MathBox {
         width: total_width,
@@ -818,7 +925,7 @@ const RADICAL_CHAR: char = '\u{221A}';
 /// from its top across the radicand, with RadicalExtraAscender white space
 /// above.
 fn layout_radical(ctx: &Ctx, content: MathBox, degree: Option<MathBox>) -> MathBox {
-    let c = ctx.font.constants();
+    let c = ctx.font().constants();
     let gap_min = if ctx.display_style {
         ctx.constant(c.radical_display_style_vertical_gap())
     } else {
@@ -829,9 +936,9 @@ fn layout_radical(ctx: &Ctx, content: MathBox, degree: Option<MathBox>) -> MathB
     // Pick or assemble a radical glyph tall enough for radicand + gap + rule.
     let target = content.ascent + content.descent + gap_min + thickness;
     let stretched = ctx
-        .font
+        .font()
         .glyph_index(RADICAL_CHAR)
-        .map(|base| ctx.font.stretch_vertical(base, target / ctx.scale));
+        .map(|base| ctx.font().stretch_vertical(base, target / ctx.scale));
     let glyph_height = stretched.as_ref().map_or(0.0, |s| {
         let mut probe = Vec::new();
         emit_stretched(ctx, s, 0.0, 0.0, false, &mut probe).0
@@ -963,43 +1070,22 @@ fn layout_underover(
     let under_box = under.map(|n| layout_node(&under_ctx, n));
 
     // Horizontal stretching to the widest slot.
-    let width = base_box
+    let target = base_box
         .width
         .max(over_box.as_ref().map_or(0.0, |b| b.width))
         .max(under_box.as_ref().map_or(0.0, |b| b.width));
     let stretch_h = |ctx: &Ctx, node: &Node, natural: MathBox| -> MathBox {
-        if natural.width < width - 1e-3 {
-            if let Node::Operator {
-                text,
-                source,
-                attrs,
-            } = node
-            {
-                if let Some(c) = single_char(text) {
+        if natural.width < target - 1e-3 {
+            if let Some((text, attrs)) = core_operator(node) {
+                if single_char(text).is_some() {
                     let flags = dictionary_entry(text, Form::Infix).2;
                     if attrs.stretchy.unwrap_or(flags & opdict::STRETCHY != 0)
                         && flags & opdict::HORIZONTAL != 0
                     {
-                        if let Some(g) = ctx.font.glyph_index(c) {
-                            let stretched = ctx.font.stretch_horizontal(g, width / ctx.scale);
-                            let mut out = layout_stretched_horizontal(ctx, &stretched);
-                            let face = out
-                                .items
-                                .iter()
-                                .find_map(|item| match *item {
-                                    Item::Glyph { id, .. } => Some(id.face()),
-                                    _ => None,
-                                })
-                                .unwrap_or(0);
-                            out.words.push(Word {
-                                text: source.trim().to_string(),
-                                x: 0.0,
-                                y: 0.0,
-                                width: out.width,
-                                size: ctx.size,
-                                face,
-                            });
-                            return out;
+                        let stretched =
+                            layout_node(&ctx.horizontal_extra(target - natural.width), node);
+                        if stretched.width > natural.width + 1e-3 {
+                            return stretched;
                         }
                     }
                 }
@@ -1010,8 +1096,9 @@ fn layout_underover(
     let base_box = stretch_h(ctx, base, base_box);
     let over_box = over.map(|n| stretch_h(&over_ctx, n, over_box.expect("laid out above")));
     let under_box = under.map(|n| stretch_h(&under_ctx, n, under_box.expect("laid out above")));
+    let width = target;
 
-    let c = ctx.font.constants();
+    let c = ctx.font().constants();
     // Operators carrying limits use the limit constants; plain bases the bar
     // constants.
     let limits_base = base_flags & (opdict::LARGEOP | opdict::MOVABLE_LIMITS) != 0;
@@ -1025,7 +1112,7 @@ fn layout_underover(
     // attachment point when the box is a single glyph, else its center.
     let attach = |b: &MathBox| {
         b.lone_glyph
-            .and_then(|g| ctx.font.top_accent_attachment(g))
+            .and_then(|g| ctx.font().top_accent_attachment(g))
             .map_or(b.width / 2.0, |v| v * ctx.scale)
     };
     let base_attach = base_dx + attach(&base_box);
@@ -1117,7 +1204,7 @@ fn layout_underover(
 /// OpenType MATH stack constants: preferred shifts, then both parts pushed
 /// apart symmetrically until StackGapMin holds.
 fn layout_stack(ctx: &Ctx, num_box: MathBox, den_box: MathBox) -> MathBox {
-    let c = ctx.font.constants();
+    let c = ctx.font().constants();
     let (mut num_shift, mut den_shift, gap_min) = if ctx.display_style {
         (
             ctx.constant(c.stack_top_display_style_shift_up()),
@@ -1182,16 +1269,19 @@ fn script_kern(
 ) -> f32 {
     let mut kern = 0.0;
     if let Some(g) = base.lone_glyph {
-        kern += ctx.font.math_kern(g, base_corner, base_height / ctx.scale) * ctx.scale;
+        kern += ctx
+            .font()
+            .math_kern(g, base_corner, base_height / ctx.scale)
+            * ctx.scale;
     }
     if let Some(g) = script.lone_glyph {
         // The script glyph was laid out at script scale.
         let script_scale = script.items.first().map_or(ctx.scale, |i| match i {
-            Item::Glyph { size, .. } => size / ctx.font.units_per_em(),
+            Item::Glyph { size, .. } => size / ctx.font().units_per_em(),
             _ => ctx.scale,
         });
         kern += ctx
-            .font
+            .font()
             .math_kern(g, script_corner, script_height / script_scale)
             * script_scale;
     }
@@ -1202,7 +1292,7 @@ fn script_kern(
 /// (the TeX u/v computation, taken as maxima over all scripts so multiple
 /// pairs align on common baselines).
 fn script_shifts(ctx: &Ctx, base: &MathBox, subs: &[&MathBox], sups: &[&MathBox]) -> (f32, f32) {
-    let c = ctx.font.constants();
+    let c = ctx.font().constants();
 
     // Superscript shift above the baseline (u in TeX terms).
     let mut sup_shift = 0.0_f32;
@@ -1340,7 +1430,7 @@ fn layout_multiscripts(
         }
         x = col_end;
     }
-    out.width = x + ctx.constant(ctx.font.constants().space_after_script());
+    out.width = x + ctx.constant(ctx.font().constants().space_after_script());
     out
 }
 
@@ -1357,7 +1447,7 @@ fn layout_scripts_on(
     let subs: Vec<&MathBox> = sub_box.iter().collect();
     let sups: Vec<&MathBox> = sup_box.iter().collect();
     let (sup_shift, sub_shift) = script_shifts(ctx, &base_box, &subs, &sups);
-    let c = ctx.font.constants();
+    let c = ctx.font().constants();
 
     // In RTL, scripts sit to the left of the base (no kern/italic
     // correction refinement on the mirrored side yet).
@@ -1466,7 +1556,7 @@ fn layout_frac(ctx: &Ctx, num: &Node, den: &Node, line_thickness: Option<Length>
     let num_box = layout_node(&ctx.frac_child(false), num);
     let den_box = layout_node(&ctx.frac_child(true), den);
 
-    let c = ctx.font.constants();
+    let c = ctx.font().constants();
     let axis = ctx.constant(c.axis_height());
     let default_thickness = ctx.constant(c.fraction_rule_thickness());
     let thickness = line_thickness
@@ -1581,20 +1671,26 @@ where
     let (mut max_ascent, mut max_descent) = (0.0_f32, 0.0_f32);
     for (i, child) in children.iter().enumerate() {
         let local = child_ctx(i, ctx);
-        let slot = if let Some((text, attrs)) = core_operator(child) {
+        let slot = if let Some((text, attrs)) = row_core_operator(child) {
             let form = attrs.form.unwrap_or_else(|| infer_form(i, &significant));
             let (dict_l, dict_r, flags) = dictionary_entry(text, form);
             let em = ctx.size / 18.0;
-            let lspace = attrs
-                .lspace
+            // lspace/rspace attributes belong to a direct <mo> token. When
+            // the row spaces an embellished wrapper (scripts, under/over, a
+            // multi-child row), the dictionary spacing applies instead.
+            let direct = direct_operator_attrs(child);
+            let lspace = direct
+                .and_then(|attrs| attrs.lspace)
                 .map_or(f32::from(dict_l) * em, |l| ctx.resolve(l, 0.0).max(0.0));
-            let rspace = attrs
-                .rspace
+            let rspace = direct
+                .and_then(|attrs| attrs.rspace)
                 .map_or(f32::from(dict_r) * em, |l| ctx.resolve(l, 0.0).max(0.0));
+            let face = local.face_of(child);
+            let operator_ctx = Ctx { face, ..local };
             let stretchy = attrs.stretchy.unwrap_or(flags & opdict::STRETCHY != 0)
                 && flags & opdict::HORIZONTAL == 0
                 && single_char(text)
-                    .and_then(|c| local.font.glyph_index(c))
+                    .and_then(|c| operator_ctx.font().glyph_index(c))
                     .is_some();
             if stretchy {
                 let symmetric = attrs.symmetric.unwrap_or(flags & opdict::SYMMETRIC != 0);
@@ -1629,7 +1725,7 @@ where
                     _ => (
                         lspace,
                         rspace,
-                        Slot::Fixed(layout_token(&local, text, source)),
+                        Slot::Fixed(layout_operator_box(&local, text, source, attrs)),
                     ),
                 }
             } else {
@@ -1733,6 +1829,26 @@ fn layout_embellished_stretchy(
             }
             None => layout_node(ctx, node),
         },
+        Node::Row(children) if children.len() == 1 => {
+            layout_embellished_stretchy(ctx, &children[0], symmetric, max_ascent, max_descent)
+        }
+        Node::UnderOver {
+            base,
+            under,
+            over,
+            accent,
+            accent_under,
+        } => {
+            let vertical = ctx.vertical_target(max_ascent, max_descent);
+            layout_underover(
+                &vertical,
+                base,
+                under.as_deref(),
+                over.as_deref(),
+                accent.unwrap_or(false),
+                accent_under.unwrap_or(false),
+            )
+        }
         Node::Scripts { base, sub, sup } => {
             let base_box =
                 layout_embellished_stretchy(ctx, base, symmetric, max_ascent, max_descent);
@@ -1785,10 +1901,10 @@ fn directed_char(ctx: &Ctx, c: char) -> char {
 fn natural_glyph_box(ctx: &Ctx, glyph: GlyphId) -> MathBox {
     let mut out = MathBox::empty();
     out.items.push(ctx.glyph_item(glyph, 0.0, 0.0, false));
-    out.width = ctx.font.advance(glyph) * ctx.scale;
-    out.italic_correction = ctx.font.italic_correction(glyph) * ctx.scale;
+    out.width = ctx.font().advance(glyph) * ctx.scale;
+    out.italic_correction = ctx.font().italic_correction(glyph) * ctx.scale;
     out.lone_glyph = Some(glyph);
-    if let Some(ink) = ctx.font.ink_box(glyph) {
+    if let Some(ink) = ctx.font().ink_box(glyph) {
         out.ascent = ink.y_max * ctx.scale;
         out.descent = -ink.y_min * ctx.scale;
     }
@@ -1816,8 +1932,8 @@ fn emit_stretched(
 ) -> (f32, f32) {
     match stretched {
         Stretched::Glyph(g) => {
-            let advance = ctx.font.advance(*g) * ctx.scale;
-            let Some(ink) = ctx.font.ink_box(*g) else {
+            let advance = ctx.font().advance(*g) * ctx.scale;
+            let Some(ink) = ctx.font().ink_box(*g) else {
                 return (0.0, advance);
             };
             items.push(ctx.glyph_item(*g, x, top + ink.y_max * ctx.scale, mirror));
@@ -1828,8 +1944,8 @@ fn emit_stretched(
             let bottom = top + height;
             let mut advance = 0.0_f32;
             for &(g, offset) in parts {
-                advance = advance.max(ctx.font.advance(g) * ctx.scale);
-                let Some(ink) = ctx.font.ink_box(g) else {
+                advance = advance.max(ctx.font().advance(g) * ctx.scale);
+                let Some(ink) = ctx.font().ink_box(g) else {
                     continue;
                 };
                 // Part's ink bottom sits `offset` above the assembly bottom.
@@ -1867,16 +1983,16 @@ fn layout_stretched_horizontal(ctx: &Ctx, stretched: &Stretched) -> MathBox {
     match stretched {
         Stretched::Glyph(g) => {
             out.items.push(ctx.glyph_item(*g, 0.0, 0.0, false));
-            out.width = ctx.font.advance(*g) * ctx.scale;
+            out.width = ctx.font().advance(*g) * ctx.scale;
             out.lone_glyph = Some(*g);
-            add_ink(&mut out, ctx.font.ink_box(*g));
+            add_ink(&mut out, ctx.font().ink_box(*g));
         }
         Stretched::Assembly { parts, extent } => {
             out.width = extent * ctx.scale;
             for &(g, offset) in parts {
                 out.items
                     .push(ctx.glyph_item(g, offset * ctx.scale, 0.0, false));
-                add_ink(&mut out, ctx.font.ink_box(g));
+                add_ink(&mut out, ctx.font().ink_box(g));
             }
         }
     }
@@ -1891,11 +2007,47 @@ fn core_operator(node: &Node) -> Option<(&str, &crate::ast::OperatorAttrs)> {
     match node {
         Node::Operator { text, attrs, .. } => Some((text, attrs)),
         Node::Scripts { base, .. } | Node::UnderOver { base, .. } => core_operator(base),
+        Node::Styled { children, .. } if children.len() == 1 => core_operator(&children[0]),
+        Node::Row(nodes)
+        | Node::Padded {
+            children: nodes, ..
+        }
+        | Node::Phantom(nodes) => core_in_children(nodes),
+        _ => None,
+    }
+}
+
+fn direct_operator_attrs(node: &Node) -> Option<&crate::ast::OperatorAttrs> {
+    match node {
+        Node::Operator { attrs, .. } => Some(attrs),
+        Node::Styled { children, .. } if children.len() == 1 => direct_operator_attrs(&children[0]),
+        _ => None,
+    }
+}
+
+/// The core operator that a row applies spacing and row stretching to. A
+/// wrapper row with more than one child spaces its own operator, so its
+/// parent does not treat the whole row as another operator.
+fn row_core_operator(node: &Node) -> Option<(&str, &crate::ast::OperatorAttrs)> {
+    match node {
+        Node::Operator { text, attrs, .. } => Some((text, attrs)),
+        Node::Scripts { base, .. } | Node::UnderOver { base, .. } => row_core_operator(base),
         Node::Styled { children, .. } | Node::Row(children) if children.len() == 1 => {
-            core_operator(&children[0])
+            row_core_operator(&children[0])
         }
         _ => None,
     }
+}
+
+fn core_in_children(nodes: &[Node]) -> Option<(&str, &crate::ast::OperatorAttrs)> {
+    let mut found = None;
+    for child in nodes.iter().filter(|one| !is_space_like(one)) {
+        if found.is_some() {
+            return None;
+        }
+        found = Some(core_operator(child)?);
+    }
+    found
 }
 
 /// Lay out a node that may be a lone large operator: in display style the
@@ -1940,13 +2092,13 @@ fn layout_stretchy_operator(
     // row-pass check, but degrade to an empty box rather than trust that at
     // a distance.)
     let Some(glyph) = ctx
-        .font
+        .font()
         .glyph_index(directed_char(ctx, c))
-        .or_else(|| ctx.font.glyph_index(c))
+        .or_else(|| ctx.font().glyph_index(c))
     else {
         return MathBox::empty();
     };
-    let axis = ctx.constant(ctx.font.constants().axis_height());
+    let axis = ctx.constant(ctx.font().constants().axis_height());
     let (mut target, mut target_ascent) = if symmetric {
         let above = (max_ascent - axis).max(max_descent + axis).max(0.0);
         (2.0 * above, axis + above)
@@ -1955,7 +2107,7 @@ fn layout_stretchy_operator(
     };
     if minsize.is_some() || maxsize.is_some() {
         let natural = ctx
-            .font
+            .font()
             .ink_box(glyph)
             .map_or(0.0, |ink| (ink.y_max - ink.y_min) * ctx.scale);
         let clamped = target
@@ -1977,7 +2129,7 @@ fn layout_stretchy_operator(
         // mirroring being an involution, undo it.
         return natural_glyph_box(ctx, ctx.script_glyph(glyph));
     }
-    let stretched = ctx.font.stretch_vertical(glyph, target / ctx.scale);
+    let stretched = ctx.font().stretch_vertical(glyph, target / ctx.scale);
     let mut out = MathBox::empty();
     // Probe the actual ink height first to center any excess.
     let mut probe = Vec::new();
@@ -1987,7 +2139,7 @@ fn layout_stretchy_operator(
     out.width = advance;
     out.ascent = ascent;
     out.descent = height - ascent;
-    let line_ascent = ctx.font.line_metrics().0 * ctx.scale;
+    let line_ascent = ctx.font().line_metrics().0 * ctx.scale;
     let face = out
         .items
         .iter()
@@ -2010,12 +2162,12 @@ fn layout_stretchy_operator(
 /// A large operator (∫, ∑, …) in display style: the variant reaching
 /// DisplayOperatorMinHeight, vertically centered on the math axis.
 fn layout_large_operator(ctx: &Ctx, c: char) -> MathBox {
-    let Some(glyph) = ctx.font.glyph_index(c) else {
+    let Some(glyph) = ctx.font().glyph_index(c) else {
         return layout_text_run(ctx, &c.to_string());
     };
-    let min_height = f32::from(ctx.font.constants().display_operator_min_height());
-    let stretched = ctx.font.stretch_vertical(glyph, min_height);
-    let axis = ctx.constant(ctx.font.constants().axis_height());
+    let min_height = f32::from(ctx.font().constants().display_operator_min_height());
+    let stretched = ctx.font().stretch_vertical(glyph, min_height);
+    let axis = ctx.constant(ctx.font().constants().axis_height());
     let mut probe = Vec::new();
     let (height, _) = emit_stretched(ctx, &stretched, 0.0, 0.0, false, &mut probe);
     let ascent = axis + height / 2.0;
@@ -2026,9 +2178,9 @@ fn layout_large_operator(ctx: &Ctx, c: char) -> MathBox {
     out.descent = height - ascent;
     let word_baseline = match stretched {
         Stretched::Glyph(g) => {
-            out.italic_correction = ctx.font.italic_correction(g) * ctx.scale;
+            out.italic_correction = ctx.font().italic_correction(g) * ctx.scale;
             out.lone_glyph = Some(g);
-            ctx.font
+            ctx.font()
                 .ink_box(g)
                 .map_or(0.0, |ink| -ascent + ink.y_max * ctx.scale)
         }
@@ -2104,6 +2256,71 @@ fn dictionary_entry(text: &str, form: Form) -> (u8, u8, u8) {
     (5, 5, 0)
 }
 
+/// Lay out an operator token, applying the horizontal or vertical stretch
+/// requested by an enclosing under/over or embellished-operator layout.
+fn layout_operator_box(
+    ctx: &Ctx,
+    text: &str,
+    source: &str,
+    attrs: &crate::ast::OperatorAttrs,
+) -> MathBox {
+    if let Some((ascent, descent)) = ctx.vstretch {
+        if let Some(c) = single_char(text) {
+            let flags = dictionary_entry(text, Form::Infix).2;
+            let stretchy = attrs.stretchy.unwrap_or(flags & opdict::STRETCHY != 0)
+                && flags & opdict::HORIZONTAL == 0
+                && ctx.font().glyph_index(c).is_some();
+            if stretchy {
+                let symmetric = attrs.symmetric.unwrap_or(flags & opdict::SYMMETRIC != 0);
+                return layout_stretchy_operator(
+                    ctx,
+                    c,
+                    symmetric,
+                    attrs.minsize,
+                    attrs.maxsize,
+                    ascent,
+                    descent,
+                );
+            }
+        }
+    }
+    let natural = layout_token(ctx, text, source);
+    if let Some(delta) = ctx.hstretch {
+        if let Some(c) = single_char(text) {
+            let target = natural.width + delta;
+            if target > natural.width + 1e-3 {
+                if let Some(out) = stretch_horizontal_operator(ctx, c, source, target) {
+                    return out;
+                }
+            }
+        }
+    }
+    natural
+}
+
+fn stretch_horizontal_operator(ctx: &Ctx, c: char, source: &str, target: f32) -> Option<MathBox> {
+    let glyph = ctx.font().glyph_index(c)?;
+    let stretched = ctx.font().stretch_horizontal(glyph, target / ctx.scale);
+    let mut out = layout_stretched_horizontal(ctx, &stretched);
+    let face = out
+        .items
+        .iter()
+        .find_map(|item| match *item {
+            Item::Glyph { id, .. } => Some(id.face()),
+            _ => None,
+        })
+        .unwrap_or_else(|| ctx.font().primary_face());
+    out.words.push(Word {
+        text: source.trim().to_string(),
+        x: 0.0,
+        y: 0.0,
+        width: out.width,
+        size: ctx.size,
+        face,
+    });
+    Some(out)
+}
+
 /// A token and its source text, with a word box kept for the renderer.
 fn layout_token(ctx: &Ctx, text: &str, source: &str) -> MathBox {
     let mut out = layout_text_run(ctx, text);
@@ -2139,7 +2356,7 @@ fn layout_text_run(ctx: &Ctx, text: &str) -> MathBox {
         // HarfBuzz shapes against the primary font only; if any character
         // needs a fallback face, place glyphs per character instead so the
         // fallback advance and ink box are used.
-        if text.chars().all(|c| ctx.font.has_primary(c)) {
+        if text.chars().all(|c| ctx.font().has_primary(c)) {
             return shape_text_run(ctx, text);
         }
     }
@@ -2152,18 +2369,18 @@ fn layout_text_run_unshaped(ctx: &Ctx, text: &str) -> MathBox {
     let mut has_ink = false;
     for c in text.chars() {
         let c = directed_char(ctx, c);
-        let Some(gid) = ctx.font.glyph_index(c) else {
+        let Some(gid) = ctx.font().glyph_index(c) else {
             // No .notdef rendering yet: skip unmapped characters.
             continue;
         };
         let gid = ctx.script_glyph(gid);
-        let advance = ctx.font.advance(gid) * ctx.scale;
+        let advance = ctx.font().advance(gid) * ctx.scale;
         if ctx.visible {
             out.items.push(ctx.glyph_item(gid, out.width, 0.0, false));
         }
         out.width += advance;
-        out.italic_correction = ctx.font.italic_correction(gid) * ctx.scale;
-        if let Some(ink) = ctx.font.ink_box(gid) {
+        out.italic_correction = ctx.font().italic_correction(gid) * ctx.scale;
+        if let Some(ink) = ctx.font().ink_box(gid) {
             let ascent = ink.y_max * ctx.scale;
             let descent = -ink.y_min * ctx.scale;
             if has_ink {
@@ -2199,8 +2416,8 @@ fn shape_text_run(ctx: &Ctx, text: &str) -> MathBox {
     // Plans (which enable `ssty` at script levels) are cached on the font:
     // compiling one walks the entire feature list, which dwarfs the actual
     // shaping cost of a short run.
-    let plan = ctx.font.shape_plan(ctx.script_level);
-    let shaper_font = harfrust::ShaperFont::new(ctx.font.shaping_font());
+    let plan = ctx.font().shape_plan(ctx.script_level);
+    let shaper_font = harfrust::ShaperFont::new(ctx.font().shaping_font());
     let options = harfrust::ShapeOptions::new().plan(Some(plan));
     if let Err(error) = harfrust::shape(&shaper_font, &mut buffer, options) {
         let _ = error;
@@ -2217,20 +2434,20 @@ fn shape_text_run(ctx: &Ctx, text: &str) -> MathBox {
             out.width += pos.x_advance as f32 * ctx.scale;
             continue; // unmapped: advance but draw nothing, like the fallback
         }
-        let shaped_gid = GlyphId(info.glyph_id as u16, 0);
+        let shaped_gid = GlyphId(info.glyph_id as u16, ctx.font().primary_face());
         let gid = ctx.script_glyph(shaped_gid);
         // A substituted alternate has its own advance; the shaped advance
         // belongs to the glyph it replaced.
         out.width += if gid == shaped_gid {
             pos.x_advance as f32 * ctx.scale
         } else {
-            ctx.font.advance(gid) * ctx.scale
+            ctx.font().advance(gid) * ctx.scale
         };
         if ctx.visible {
             out.items.push(ctx.glyph_item(gid, x, y, false));
         }
-        out.italic_correction = ctx.font.italic_correction(gid) * ctx.scale;
-        if let Some(ink) = ctx.font.ink_box(gid) {
+        out.italic_correction = ctx.font().italic_correction(gid) * ctx.scale;
+        if let Some(ink) = ctx.font().ink_box(gid) {
             // Ink extents are signed: a glyph entirely above the baseline
             // (arrow, accent) has negative descent, and one entirely below
             // (underscore) has negative ascent. Over/underbar shifts rely on
@@ -2254,7 +2471,7 @@ fn shape_text_run(ctx: &Ctx, text: &str) -> MathBox {
 /// font-wide metrics so an empty-looking box doesn't collapse vertically.
 fn finish_text_run(ctx: &Ctx, mut out: MathBox, has_ink: bool) -> MathBox {
     if !out.items.is_empty() && !has_ink {
-        let (asc, desc) = ctx.font.line_metrics();
+        let (asc, desc) = ctx.font().line_metrics();
         out.ascent = asc * ctx.scale;
         out.descent = desc * ctx.scale;
     }

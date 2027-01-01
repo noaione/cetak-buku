@@ -3,9 +3,11 @@
 use std::fmt::Write;
 use std::sync::Arc;
 
+use crate::Files;
 use crate::PaintError;
+use crate::css::FontFace;
 use crate::doc::{Document, Kind};
-use crate::font::Face;
+use crate::font::{Face, Fonts, TextKind};
 use crate::style::{BoxSizing, Case, Property, Style, Styles, TextDirection, Visibility};
 
 /// A laid out formula, in CSS pixels, with its baseline at `y = 0` before painting.
@@ -64,18 +66,122 @@ pub enum Item {
     },
 }
 
-/// Lays out the `<math>` element at `node`, using the math font `face` at `size` pixels.
-/// Characters missing from `face` are looked up with `fallback`.
-pub fn of(
+/// A face selection for one MathML element, or one inherited by its subtree.
+struct FaceSpec {
+    glyph: Arc<Face>,
+    math: Arc<Face>,
+    stack: Vec<Arc<Face>>,
+    style: Style,
+    language: String,
+    flows: bool,
+}
+
+/// The XML writer and face list for one formula.
+struct Builder<'a, 'b> {
+    fonts: &'a Fonts,
+    css_faces: &'a [FontFace],
+    files: &'a Files<'b>,
+    flows: bool,
+    specs: Vec<FaceSpec>,
+}
+
+impl Builder<'_, '_> {
+    fn select_face(&mut self, style: &Style, language: &str) -> Result<usize, PaintError> {
+        if let Some(index) = self.specs.iter().position(|spec| {
+            spec.language == language && spec.flows == self.flows && spec.style == *style
+        }) {
+            return Ok(index);
+        }
+        let kind = TextKind {
+            language,
+            flows: self.flows,
+        };
+        let (glyph, math, stack) =
+            self.fonts
+                .math_faces(style, kind, self.css_faces, self.files)?;
+        if let Some(index) = self.specs.iter().position(|spec| {
+            spec.language == language
+                && spec.flows == self.flows
+                && same_face(&spec.glyph, &glyph)
+                && same_face(&spec.math, &math)
+                && spec.stack.len() == stack.len()
+                && spec
+                    .stack
+                    .iter()
+                    .zip(&stack)
+                    .all(|(one, other)| same_face(one, other))
+                && spec.style.font_family == style.font_family
+                && spec.style.font_weight == style.font_weight
+                && spec.style.font_style == style.font_style
+                && spec.style.font_stretch == style.font_stretch
+                && spec.style.font_size == style.font_size
+        }) {
+            return Ok(index);
+        }
+        self.specs.push(FaceSpec {
+            glyph,
+            math,
+            stack,
+            style: style.clone(),
+            language: language.to_owned(),
+            flows: self.flows,
+        });
+        Ok(self.specs.len() - 1)
+    }
+}
+
+fn same_face(one: &Arc<Face>, other: &Arc<Face>) -> bool {
+    Arc::ptr_eq(one, other) || one.same_face(other)
+}
+
+fn add_face(faces: &mut Vec<Arc<Face>>, face: Arc<Face>) -> Result<u8, PaintError> {
+    if let Some(at) = faces.iter().position(|one| same_face(one, &face)) {
+        return Ok(at as u8);
+    }
+    if faces.len() > usize::from(u8::MAX) {
+        return Err(PaintError::Font(
+            "a formula has more than 256 font faces".into(),
+        ));
+    }
+    faces.push(face);
+    Ok((faces.len() - 1) as u8)
+}
+
+/// Lays out the `<math>` element at `node` at `size` pixels. A CSS
+/// `font-family` on a descendant selects its own face from the page stack,
+/// inherited through its MathML subtree.
+#[allow(clippy::too_many_arguments)]
+pub fn of<'a, 'b>(
     document: &Document,
     styles: &Styles,
     node: usize,
-    face: Arc<Face>,
-    math_face: Arc<Face>,
+    fonts: &'a Fonts,
+    css_faces: &'a [FontFace],
+    files: &'a Files<'b>,
+    kind: TextKind,
     size: f64,
-    fallback: &dyn Fn(char) -> Option<Arc<Face>>,
 ) -> Result<Math, PaintError> {
-    let markup = markup(document, styles, node);
+    let root_style = styles
+        .get(node)
+        .and_then(Option::as_deref)
+        .cloned()
+        .unwrap_or_default();
+    let (glyph, math, stack) = fonts.math_faces(&root_style, kind, css_faces, files)?;
+    let mut builder = Builder {
+        fonts,
+        css_faces,
+        files,
+        flows: kind.flows,
+        specs: vec![FaceSpec {
+            glyph,
+            math,
+            stack,
+            style: root_style,
+            language: kind.language.to_owned(),
+            flows: kind.flows,
+        }],
+    };
+    let markup = markup(document, styles, node, &mut builder)?;
     let tree = formulary::parse(&markup)
         .map_err(|error| PaintError::Math(format!("{error} in {}", document.tag(node))))?;
     if tree.has_arabic_text() {
@@ -84,61 +190,100 @@ pub fn of(
             element: document.tag(node),
         });
     }
-    let missing = missing_letters(&tree.children, &face);
-    let mut faces = vec![Arc::clone(&face)];
-    for letter in missing {
-        if faces.iter().any(|one| one.has(letter)) {
-            continue;
-        }
-        let found = fallback(letter)
-            .filter(|one| one.has(letter))
-            .ok_or_else(|| {
-                PaintError::Font(format!(
-                    "no math glyph has `{letter}` (U+{:04X}) in {}",
-                    u32::from(letter),
-                    document.tag(node)
-                ))
-            })?;
-        faces.push(found);
+
+    let specs = builder.specs;
+    let mut missing = vec![Vec::new(); specs.len()];
+    collect_missing(&tree.children, 0, &specs, &mut missing);
+
+    let mut faces: Vec<Arc<Face>> = Vec::new();
+    let mut primary_ids = Vec::with_capacity(specs.len());
+    for spec in &specs {
+        primary_ids.push(add_face(&mut faces, Arc::clone(&spec.glyph))?);
     }
-    let primary_data = face.data().ok_or_else(|| {
-        PaintError::Font(format!(
-            "the font of {} has no font file bytes",
-            document.tag(node)
-        ))
-    })?;
-    let math_data = math_face.data().ok_or_else(|| {
-        PaintError::Font(format!(
-            "the math font of {} has no font file bytes",
-            document.tag(node)
-        ))
-    })?;
-    let mut extra = Vec::with_capacity(faces.len().saturating_sub(1));
-    for one in &faces[1..] {
-        let data = one.data().ok_or_else(|| {
+    let mut fallbacks: Vec<Vec<(u8, Arc<Face>)>> = vec![Vec::new(); specs.len()];
+    for (index, spec) in specs.iter().enumerate() {
+        for &letter in &missing[index] {
+            let found = spec
+                .stack
+                .iter()
+                .find(|one| one.has(letter))
+                .cloned()
+                .or_else(|| {
+                    (spec.math.has(letter) && !same_face(&spec.math, &spec.glyph))
+                        .then(|| Arc::clone(&spec.math))
+                })
+                .or_else(|| {
+                    fonts.other(
+                        letter,
+                        &spec.style,
+                        TextKind {
+                            language: &spec.language,
+                            flows: spec.flows,
+                        },
+                    )
+                })
+                .filter(|one| one.has(letter))
+                .ok_or_else(|| {
+                    PaintError::Font(format!(
+                        "no math glyph has `{letter}` (U+{:04X}) in {}",
+                        u32::from(letter),
+                        document.tag(node)
+                    ))
+                })?;
+            let id = add_face(&mut faces, Arc::clone(&found))?;
+            if !fallbacks[index].iter().any(|(one, _)| *one == id) {
+                fallbacks[index].push((id, found));
+            }
+        }
+    }
+
+    let mut math_fonts = Vec::with_capacity(specs.len());
+    for (index, spec) in specs.iter().enumerate() {
+        let primary_id = primary_ids[index];
+        let glyph = &faces[usize::from(primary_id)];
+        let glyph_data = glyph.data().ok_or_else(|| {
             PaintError::Font(format!(
-                "a fallback font of {} has no font file bytes",
+                "the font of {} has no font file bytes",
                 document.tag(node)
             ))
         })?;
-        extra.push((data, one.face_index()));
+        let math_data = spec.math.data().ok_or_else(|| {
+            PaintError::Font(format!(
+                "the math font of {} has no font file bytes",
+                document.tag(node)
+            ))
+        })?;
+        let mut fallback_refs = Vec::with_capacity(fallbacks[index].len());
+        for (id, _) in &fallbacks[index] {
+            let face = &faces[usize::from(*id)];
+            let data = face.data().ok_or_else(|| {
+                PaintError::Font(format!(
+                    "a fallback font of {} has no font file bytes",
+                    document.tag(node)
+                ))
+            })?;
+            fallback_refs.push((*id, data, face.face_index()));
+        }
+        let font = formulary::MathFont::with_math_face_ids(
+            glyph_data,
+            glyph.face_index(),
+            math_data,
+            spec.math.face_index(),
+            primary_id,
+            &fallback_refs,
+        )
+        .map_err(|error| {
+            PaintError::Font(format!(
+                "the math font of {} has no MATH table: {error}",
+                document.tag(node)
+            ))
+        })?;
+        math_fonts.push(font);
     }
-    let font = formulary::MathFont::with_math_face(
-        primary_data,
-        face.face_index(),
-        math_data,
-        math_face.face_index(),
-        &extra,
-    )
-    .map_err(|error| {
-        PaintError::Font(format!(
-            "the math font of {} has no MATH table: {error}",
-            document.tag(node)
-        ))
-    })?;
-    let laid = formulary::layout(
+
+    let laid = formulary::layout_with_fonts(
         &tree,
-        &font,
+        &math_fonts,
         &formulary::LayoutOptions {
             font_size: size.max(0.0) as f32,
         },
@@ -217,10 +362,15 @@ pub fn of(
 
 /// Writes the `<math>` subtree as XML for `formulary::parse`, carrying the CSS that the
 /// surrounding page applies to its elements as MathML attributes.
-fn markup(document: &Document, styles: &Styles, node: usize) -> String {
+fn markup<'a, 'b>(
+    document: &Document,
+    styles: &Styles,
+    node: usize,
+    builder: &mut Builder<'a, 'b>,
+) -> Result<String, PaintError> {
     let mut out = String::new();
-    write_node(document, styles, node, true, &mut out);
-    out
+    write_node(document, styles, node, true, 0, &mut out, builder)?;
+    Ok(out)
 }
 
 fn has_any(style: &Style, properties: &[Property]) -> bool {
@@ -254,18 +404,36 @@ fn transformed(text: &str, case: Case) -> String {
     }
 }
 
-fn write_node(document: &Document, styles: &Styles, node: usize, is_root: bool, out: &mut String) {
+fn write_node<'a, 'b>(
+    document: &Document,
+    styles: &Styles,
+    node: usize,
+    is_root: bool,
+    parent_face: usize,
+    out: &mut String,
+    builder: &mut Builder<'a, 'b>,
+) -> Result<(), PaintError> {
     match &document.nodes[node].kind {
-        Kind::Text(text) => escape(text, out),
+        Kind::Text(text) => {
+            escape(text, out);
+            Ok(())
+        }
         Kind::Element(element) => {
             if element.name.starts_with("::") || element.is_generated() {
-                return;
+                return Ok(());
             }
             let style = styles.get(node).map(Option::as_deref);
             if !is_root && style == Some(None) {
-                return;
+                return Ok(());
             }
             let style = style.flatten().cloned().unwrap_or_default();
+            let face = if is_root {
+                0
+            } else if style.specified(Property::FontFamily) {
+                builder.select_face(&style, document.language(node).unwrap_or(""))?
+            } else {
+                parent_face
+            };
             let parent = document.nodes[node].parent;
             let parent_style = parent
                 .and_then(|parent| styles.get(parent))
@@ -435,6 +603,7 @@ fn write_node(document: &Document, styles: &Styles, node: usize, is_root: bool, 
                     .is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
                     || name.contains(':') && !name.starts_with("xml:")
                     || name == "style"
+                    || name == "data-cetak-face"
                     || (emit_dir.is_some() && name == "dir")
                 {
                     continue;
@@ -451,6 +620,9 @@ fn write_node(document: &Document, styles: &Styles, node: usize, is_root: bool, 
             }
             if let Some(dir) = emit_dir {
                 let _ = write!(out, " dir=\"{dir}\"");
+            }
+            if face != parent_face {
+                let _ = write!(out, " data-cetak-face=\"{face}\"");
             }
             if has_color {
                 if color[3] == 255 {
@@ -489,104 +661,111 @@ fn write_node(document: &Document, styles: &Styles, node: usize, is_root: bool, 
                         let mapped = transformed(text, style.text_transform.case);
                         escape(&mapped, out);
                     }
-                    _ => write_node(document, styles, child, false, out),
+                    _ => write_node(document, styles, child, false, face, out, builder)?,
                 }
             }
             let _ = write!(out, "</{}>", element.name);
+            Ok(())
         }
     }
 }
 
-/// Every token character that the primary face does not have (deduplicated).
-fn missing_letters(nodes: &[formulary::ast::Node], face: &Face) -> Vec<char> {
-    fn of_text(text: &str, face: &Face, out: &mut Vec<char>) {
+/// Every token character that each selected face does not have (deduplicated).
+fn collect_missing(
+    nodes: &[formulary::ast::Node],
+    face: usize,
+    specs: &[FaceSpec],
+    out: &mut [Vec<char>],
+) {
+    for node in nodes {
+        collect_node_missing(node, face, specs, out);
+    }
+}
+
+fn collect_node_missing(
+    node: &formulary::ast::Node,
+    face: usize,
+    specs: &[FaceSpec],
+    out: &mut [Vec<char>],
+) {
+    use formulary::ast::Node;
+    let add_text = |text: &str, out: &mut [Vec<char>]| {
         for letter in text.chars() {
             if !letter.is_whitespace()
                 && !letter.is_control()
-                && !face.has(letter)
-                && !out.contains(&letter)
+                && !specs[face].glyph.has(letter)
+                && !out[face].contains(&letter)
             {
-                out.push(letter);
+                out[face].push(letter);
             }
         }
-    }
-    fn of_node(node: &formulary::ast::Node, face: &Face, out: &mut Vec<char>) {
-        use formulary::ast::Node;
-        match node {
-            Node::Identifier { text, .. }
-            | Node::Number { text, .. }
-            | Node::Text { text, .. }
-            | Node::String { text, .. }
-            | Node::Operator { text, .. } => of_text(text, face, out),
-            Node::Row(children)
-            | Node::FracFallback(children)
-            | Node::Sqrt(children)
-            | Node::Phantom(children)
-            | Node::Styled { children, .. }
-            | Node::Padded { children, .. } => missing_letters(children, face)
-                .into_iter()
-                .for_each(|letter| {
-                    if !out.contains(&letter) {
-                        out.push(letter);
-                    }
-                }),
-            Node::Frac { num, den, .. } => {
-                of_node(num, face, out);
-                of_node(den, face, out);
+    };
+    match node {
+        Node::Identifier { text, .. }
+        | Node::Number { text, .. }
+        | Node::Text { text, .. }
+        | Node::String { text, .. }
+        | Node::Operator { text, .. } => add_text(text, out),
+        Node::Row(children)
+        | Node::FracFallback(children)
+        | Node::Sqrt(children)
+        | Node::Phantom(children)
+        | Node::Padded { children, .. } => collect_missing(children, face, specs, out),
+        Node::Styled { styles, children } => {
+            let next = styles
+                .face
+                .filter(|&next| next < specs.len())
+                .unwrap_or(face);
+            collect_missing(children, next, specs, out);
+        }
+        Node::Frac { num, den, .. } => {
+            collect_node_missing(num, face, specs, out);
+            collect_node_missing(den, face, specs, out);
+        }
+        Node::Scripts { base, sub, sup } => {
+            collect_node_missing(base, face, specs, out);
+            if let Some(sub) = sub {
+                collect_node_missing(sub, face, specs, out);
             }
-            Node::Scripts { base, sub, sup } => {
-                of_node(base, face, out);
+            if let Some(sup) = sup {
+                collect_node_missing(sup, face, specs, out);
+            }
+        }
+        Node::MultiScripts { base, post, pre } => {
+            collect_node_missing(base, face, specs, out);
+            for (sub, sup) in post.iter().chain(pre) {
                 if let Some(sub) = sub {
-                    of_node(sub, face, out);
+                    collect_node_missing(sub, face, specs, out);
                 }
                 if let Some(sup) = sup {
-                    of_node(sup, face, out);
+                    collect_node_missing(sup, face, specs, out);
                 }
             }
-            Node::MultiScripts { base, post, pre } => {
-                of_node(base, face, out);
-                for (sub, sup) in post.iter().chain(pre) {
-                    if let Some(sub) = sub {
-                        of_node(sub, face, out);
-                    }
-                    if let Some(sup) = sup {
-                        of_node(sup, face, out);
-                    }
-                }
-            }
-            Node::Root { base, index } => {
-                of_node(base, face, out);
-                of_node(index, face, out);
-            }
-            Node::UnderOver {
-                base, under, over, ..
-            } => {
-                of_node(base, face, out);
-                if let Some(under) = under {
-                    of_node(under, face, out);
-                }
-                if let Some(over) = over {
-                    of_node(over, face, out);
-                }
-            }
-            Node::Table { rows, .. } => {
-                for row in rows {
-                    for cell in row {
-                        of_node(&cell.content, face, out);
-                    }
-                }
-            }
-            Node::Space { .. } => {}
         }
-    }
-    let mut out = Vec::new();
-    fn walk(nodes: &[formulary::ast::Node], face: &Face, out: &mut Vec<char>) {
-        for node in nodes {
-            of_node(node, face, out);
+        Node::Root { base, index } => {
+            collect_node_missing(base, face, specs, out);
+            collect_node_missing(index, face, specs, out);
         }
+        Node::UnderOver {
+            base, under, over, ..
+        } => {
+            collect_node_missing(base, face, specs, out);
+            if let Some(under) = under {
+                collect_node_missing(under, face, specs, out);
+            }
+            if let Some(over) = over {
+                collect_node_missing(over, face, specs, out);
+            }
+        }
+        Node::Table { rows, .. } => {
+            for row in rows {
+                for cell in row {
+                    collect_node_missing(&cell.content, face, specs, out);
+                }
+            }
+        }
+        Node::Space { .. } => {}
     }
-    walk(nodes, face, &mut out);
-    out
 }
 
 fn escape(text: &str, out: &mut String) {

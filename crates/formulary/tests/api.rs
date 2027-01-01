@@ -1,7 +1,7 @@
 //! Feature-independent tests of the 0.2 public API additions: `probe`,
 //! `Item::Glyph::advance`, the `GlyphId` newtype, and Arabic-text detection.
 
-use formulary::{layout, parse, GlyphId, Item, LayoutOptions, MathFont};
+use formulary::{layout, layout_with_fonts, parse, GlyphId, Item, LayoutOptions, MathFont};
 
 fn stix() -> Vec<u8> {
     std::fs::read(concat!(
@@ -150,4 +150,42 @@ fn ms_is_not_a_space_like_operand() {
         &opts,
     );
     assert!((after_mtext.width - as_text.width).abs() < 1e-3);
+}
+
+#[test]
+fn layout_with_fonts_selects_face_per_element() {
+    let data = stix();
+    let first = MathFont::new(&data, 0).unwrap();
+    // A global face id that is not the font list index, to check that the
+    // layout reports face ids rather than font list indices.
+    let second = MathFont::with_math_face_ids(&data, 0, &data, 0, 7, &[]).unwrap();
+    let tree = parse(r#"<math><mi>x</mi><mo data-cetak-face="1">+</mo><mn>2</mn></math>"#).unwrap();
+    let laid = layout_with_fonts(&tree, &[first, second], &LayoutOptions { font_size: 16.0 });
+    let faces: Vec<u8> = laid
+        .items
+        .iter()
+        .filter_map(|item| match *item {
+            Item::Glyph { id, .. } => Some(id.face()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(faces, [0, 7, 0]);
+    let word_faces: Vec<u8> = laid.words.iter().map(|word| word.face).collect();
+    assert_eq!(word_faces, [0, 7, 0]);
+    let fonts = [
+        MathFont::new(&data, 0).unwrap(),
+        MathFont::with_math_face_ids(&data, 0, &data, 0, 7, &[]).unwrap(),
+    ];
+    let svg = formulary::svg::to_svg_with_fonts(&laid, &fonts);
+    assert!(svg.contains("<path"));
+}
+
+#[test]
+fn face_override_out_of_range_is_ignored() {
+    let data = stix();
+    let font = MathFont::new(&data, 0).unwrap();
+    let tree = parse(r#"<math><mo data-cetak-face="99">+</mo></math>"#).unwrap();
+    let laid = layout_with_fonts(&tree, &[font], &LayoutOptions { font_size: 16.0 });
+    assert_eq!(laid.words.len(), 1);
+    assert_eq!(laid.words[0].face, 0);
 }

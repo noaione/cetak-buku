@@ -259,6 +259,15 @@ impl Face {
         self.index
     }
 
+    /// Whether this is the same face in the same state, although it may be
+    /// another `Arc`.
+    pub(crate) fn same_face(&self, other: &Self) -> bool {
+        self.bytes() == other.bytes()
+            && self.index == other.index
+            && self.fake == other.fake
+            && self.variations == other.variations
+    }
+
     /// Whether this font can lay out MathML.
     fn has_math(&self) -> bool {
         self.data()

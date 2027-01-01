@@ -70,7 +70,7 @@ fn draw_as(view: &str, css: &str, body: &str) -> Result<Page, PaintError> {
             "square.ttf" | "small.woff" | "small.woff2" => fs::read(tests().join(link)).ok()?,
             "a.svg" => format!("<?xml version=\"1.0\"?>\n{SVG}").into_bytes(),
             "math.otf" => {
-                fs::read(tests().join("../formulary/fonts/STIXTwoMath-Regular.otf")).ok()?
+                fs::read(tests().join("../../formulary/fonts/STIXTwoMath-Regular.otf")).ok()?
             }
             "red.css" => b"@import 'more.css'; .linked { background: red }".to_vec(),
             "more.css" => b".linked { width: 10px; height: 10px }".to_vec(),
@@ -4611,6 +4611,51 @@ fn mathml_takes_css_box_properties() {
     let (pixels, (width, height)) = rgb8(&page.image().unwrap());
     assert!(width > 0 && height > 0);
     assert!(pixels.chunks(3).any(|rgb| rgb[0] > 200 && rgb[1] < 50));
+}
+
+#[test]
+fn mathml_uses_font_family_per_element() {
+    let draw_with = |rule: &str, body: &str| {
+        draw(
+            &format!(
+                "@font-face {{ font-family: BookMath; src: url(math.otf) }} \
+                 @font-face {{ font-family: TestBody; src: url(font.ttf) }} \
+                 body {{ margin: 0 }} math {{ font-family: BookMath; font-size: 20px }} {rule}"
+            ),
+            body,
+        )
+        .unwrap()
+    };
+    let body =
+        "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi>x</mi><mo>+</mo><mn>2</mn></math>";
+    let plus_width = |page: &Page| {
+        page.words
+            .iter()
+            .find(|word| word.text == "+")
+            .unwrap()
+            .width
+    };
+    let root = draw_with("", body);
+    let switched = draw_with("mo { font-family: TestBody }", body);
+    assert!(
+        (plus_width(&root) - plus_width(&switched)).abs() > 0.5,
+        "{} vs {}",
+        plus_width(&root),
+        plus_width(&switched)
+    );
+    // An inherited face still falls back per glyph to the formula MATH face.
+    let fallback = draw_with(
+        "mrow { font-family: TestBody }",
+        "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mrow><mo>&#x2245;</mo></mrow></math>",
+    );
+    assert!(
+        fallback
+            .words
+            .iter()
+            .any(|word| word.text == "\u{2245}" && word.width > 0.0),
+        "{:?}",
+        fallback.words
+    );
 }
 
 #[test]

@@ -126,6 +126,9 @@ fn style_overrides(node: roxmltree::Node) -> StyleOverrides {
             Some(v) if v.eq_ignore_ascii_case("ltr") => Some(Direction::Ltr),
             _ => None,
         },
+        face: node
+            .attribute("data-cetak-face")
+            .and_then(|value| value.parse().ok()),
         ..StyleOverrides::default()
     };
     if let Some(style) = node.attribute("style") {
@@ -509,6 +512,7 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
                         });
                         return vec![TableCell::new(parse_node(row, warnings))];
                     }
+                    let row_face = style_overrides(row).face;
                     row.children()
                         .filter(|c| c.is_element())
                         .map(|cell| {
@@ -532,9 +536,11 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
                                     .unwrap_or(1)
                                     .min(cap)
                             };
+                            let styles = style_overrides(cell);
                             TableCell {
                                 content: Node::Row(parse_children(cell, warnings)),
-                                padding: style_overrides(cell).padding,
+                                padding: styles.padding,
+                                face: styles.face.or(row_face),
                                 row_span: span("rowspan", 65_534),
                                 col_span: span("columnspan", 1_000),
                             }

@@ -774,28 +774,15 @@ impl<'a> Layout<'a> {
         let fonts = self.book.fonts;
         let faces = self.book.faces;
         let files = self.book.files;
-        let (face, math_face, stack) = fonts.math_faces(&style, kind, faces, files)?;
-        let primary = Arc::clone(&face);
-        let math_fallback = Arc::clone(&math_face);
-        let fallback = move |letter: char| {
-            stack
-                .iter()
-                .find(|one| one.has(letter))
-                .cloned()
-                .or_else(|| {
-                    (math_fallback.has(letter) && !Arc::ptr_eq(&math_fallback, &primary))
-                        .then(|| Arc::clone(&math_fallback))
-                })
-                .or_else(|| fonts.other(letter, &style, kind))
-        };
         let found = Rc::new(math::of(
             self.document,
             self.styles,
             node,
-            face,
-            math_face,
+            fonts,
+            faces,
+            files,
+            kind,
             size,
-            &fallback,
         )?);
         self.maths.insert(key, Rc::clone(&found));
         Ok(found)

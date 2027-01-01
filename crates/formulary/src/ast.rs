@@ -89,6 +89,9 @@ pub struct StyleOverrides {
     pub visibility: Option<bool>,
     /// `dir`: layout direction for the subtree.
     pub dir: Option<Direction>,
+    /// Internal face selection from the page font stack, as an index into the
+    /// font list given to [`crate::layout_with_fonts`].
+    pub face: Option<usize>,
 }
 
 impl StyleOverrides {
@@ -103,6 +106,8 @@ pub struct TableCell {
     pub content: Node,
     /// CSS padding on the `<mtd>` itself; `None` means the Core UA padding.
     pub padding: Option<[f32; 4]>,
+    /// Selected font face inherited from `<mtr>`/`<mtd>`.
+    pub face: Option<usize>,
     /// `rowspan`, clamped to at least 1 (and to the table's extent at
     /// layout time).
     pub row_span: u32,
@@ -115,6 +120,7 @@ impl TableCell {
         TableCell {
             content,
             padding: None,
+            face: None,
             row_span: 1,
             col_span: 1,
         }

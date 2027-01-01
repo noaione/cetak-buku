@@ -1575,6 +1575,16 @@ properties! {
 }
 
 impl Style {
+    /// A style for a box that no element is for, with only a writing mode and display. It is made here so that
+    /// its copied fields are not on the stack of a box that lays out what is in it.
+    pub fn plain(writing_mode: WritingMode, display: Option<Display>) -> Rc<Self> {
+        Rc::new(Self {
+            writing_mode,
+            display: display.unwrap_or(Display::Inline),
+            ..Self::default()
+        })
+    }
+
     /// OpenType feature overrides in CSS precedence order.
     pub fn font_features(&self) -> Vec<([u8; 4], u32)> {
         let mut out = Vec::new();

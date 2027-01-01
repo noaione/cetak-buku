@@ -986,10 +986,7 @@ impl<'a> Layout<'a> {
 
     /// The look of a box that no element is for.
     fn plain(&self, container: usize) -> Rc<Style> {
-        Rc::new(Style {
-            writing_mode: self.style(container).writing_mode,
-            ..Style::default()
-        })
+        Style::plain(self.style(container).writing_mode, None)
     }
 
     /// Puts boxes that are next to each other in a row like that of a table, so that a page can end after it.
@@ -1010,11 +1007,7 @@ impl<'a> Layout<'a> {
             rows.push(row);
         }
         rows.sort_by(|one, other| one.0.total_cmp(&other.0));
-        let style = Rc::new(Style {
-            writing_mode: container.writing_mode,
-            display: Display::Row,
-            ..Style::default()
-        });
+        let style = Style::plain(container.writing_mode, Some(Display::Row));
         let row = |(top, bottom, mut boxes): (f64, f64, Vec<Fragment>)| {
             if boxes.len() == 1 {
                 return boxes.pop().map(Piece::Block);

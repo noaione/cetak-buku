@@ -96,7 +96,7 @@ enum What<'a> {
     },
     /// A mirrored copy beside the box, `-webkit-box-reflect`.
     Reflected {
-        reflect: BoxReflect,
+        reflect: Box<BoxReflect>,
         width: f64,
         height: f64,
         mask_ops: Vec<Op<'a>>,
@@ -865,6 +865,20 @@ impl Collect<'_> {
         if style.display == crate::style::Display::Cell {
             self.look_border(fragment, &state, &mut all);
         }
+        let all = self.wrap_context(fragment, style, &state, outer, all);
+        out.extend(all);
+    }
+
+    /// Wraps what is in a box in the effects that make it one picture.
+    #[inline(never)]
+    fn wrap_context<'a>(
+        &self,
+        fragment: &'a Fragment,
+        style: &'a Style,
+        state: &State,
+        outer: Clips,
+        mut all: Vec<Op<'a>>,
+    ) -> Vec<Op<'a>> {
         let op = |clips, what| Op {
             place: Affine::IDENTITY,
             clips,
@@ -882,7 +896,7 @@ impl Collect<'_> {
                 what: What::Filtered(Rc::clone(&style.filter), style, all),
             }];
         }
-        let layers = mask_layers(fragment, style, &state, self.bg_images);
+        let layers = mask_layers(fragment, style, state, self.bg_images);
         if !layers.is_empty() {
             all = vec![Op {
                 place: Affine::IDENTITY,
@@ -900,7 +914,7 @@ impl Collect<'_> {
                 .mask
                 .as_ref()
                 .map(|mask| {
-                    reflect_mask_ops(mask, reflect, width, height, style, &state, self.bg_images)
+                    reflect_mask_ops(mask, reflect, width, height, style, state, self.bg_images)
                 })
                 .unwrap_or_default();
             all = vec![Op {
@@ -927,7 +941,7 @@ impl Collect<'_> {
         } else if !outer.is_empty() {
             all = vec![op(outer, What::Together(1.0, all))];
         }
-        out.extend(all);
+        all
     }
 
     /// The background and borders of a box.
@@ -1368,9 +1382,15 @@ fn clip_path(fragment: &Fragment) -> Option<Clip> {
             path.close_path();
             (path, rule_of(*is_even_odd))
         }
-        BasicShape::Path(is_even_odd, path) => {
-            (Affine::translate((x, y)) * path, rule_of(*is_even_odd))
-        }
+        BasicShape::Path(is_even_odd, path) => (
+            Affine::translate((x, y)) * path.clone(),
+            rule_of(*is_even_odd),
+        ),
+        BasicShape::PathIn(is_even_odd, path) => (
+            Affine::new([width, 0.0, 0.0, height, x, y]) * path.clone(),
+            rule_of(*is_even_odd),
+        ),
+        BasicShape::Reference { .. } => return None,
     };
     path.apply_affine(turn);
     Some(Clip::Path(path, rule))

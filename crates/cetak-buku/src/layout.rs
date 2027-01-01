@@ -28,12 +28,12 @@ use crate::pages::Rooms;
 use crate::paint::BgMap;
 use crate::pixels::{Drawn, Images, Loaded};
 use crate::style::{
-    Auto, BasicShape, BgBox, BgImage, BoxDecorationBreak, BoxSizing, Caps, Case, Clear, Color,
-    Display, Float, Hyphens, Length, LineBreak, LineHeight, LineStyle, ListPlace, ListStyle,
-    ObjectFit, OverflowWrap, Position, RubyAlign, RubyOverhang, RubyPosition, Say, SkipInk, Style,
-    Styles, TabSize, TextAlign, TextAutospace, TextCombine, TextOrientation, TextSpacingTrim,
-    TextWrapMode, TextWrapStyle, UnicodeBidi, Unit as LengthUnit, VerticalAlign, WhiteSpace,
-    WordBreak, WritingMode, px,
+    Auto, BasicShape, BgImage, BoxDecorationBreak, BoxSizing, Caps, Case, Clear, Color, Display,
+    Float, Hyphens, Length, LineBreak, LineHeight, LineStyle, ListPlace, ListStyle, ObjectFit,
+    OverflowWrap, Position, RubyAlign, RubyOverhang, RubyPosition, Say, SkipInk, Style, Styles,
+    TabSize, TextAlign, TextAutospace, TextCombine, TextOrientation, TextSpacingTrim, TextWrapMode,
+    TextWrapStyle, UnicodeBidi, Unit as LengthUnit, VerticalAlign, WhiteSpace, WordBreak,
+    WritingMode, px,
 };
 use crate::svg::{self, Svg};
 use crate::{Files, PaintError, open};
@@ -953,7 +953,8 @@ impl<'a> Layout<'a> {
             } else if !style.is_out() && !self.is_atom(child) && self.has_block(child) {
                 // Split the inline element around block children per CSS 2.1 §9.2.1.1.
                 let plain = Style::default();
-                let looks = style.has_background()
+                let looks = style.has_effects()
+                    || style.has_background()
                     || style.border() != [0.0; 4]
                     || style.border_image.is_some()
                     || !matches!(
@@ -964,11 +965,6 @@ impl<'a> Layout<'a> {
                     || style.padding(0.0) != [0.0; 4]
                     || style.margin() != plain.margin()
                     || style.is_positioned();
-                if style.has_effects() {
-                    return Err(
-                        self.unsupported(child, "`opacity`, `filter` or such around a block")
-                    );
-                }
                 if looks {
                     let start = line.len();
                     let active_len = splits.len();
@@ -1671,6 +1667,7 @@ impl<'a> Layout<'a> {
         };
         let inner = self.settle(&mut fragment, &edges, inner)?;
         let inner = inner.into_iter().map(|one| one.from(rect.x, rect.y));
+        fragment = self.wrap_inline_effects(node, fragment);
         Ok((fragment, inner.collect()))
     }
 
@@ -2112,11 +2109,12 @@ impl<'a> Layout<'a> {
     fn float(
         &mut self,
         node: usize,
-        placed: Placed,
+        mut placed: Placed,
         mut y: f64,
         (x, width): (f64, f64),
         out: &mut Content,
     ) {
+        placed.fragment = self.wrap_inline_effects(node, placed.fragment);
         let style = self.style(node);
         let is_left = style.float == Float::Left;
         let (wide, high) = (self.atom_width(node, &placed, width), placed.bottom.sum());
@@ -2507,6 +2505,9 @@ impl<'a> Layout<'a> {
             at.below = placed.notes.below;
             // Not from `rect`, which `position: relative` moves.
             at.y += rect.height;
+        }
+        if let Some(node) = placed.fragment.node {
+            placed.fragment = self.wrap_inline_effects(node, placed.fragment);
         }
         out.pieces.push(Piece::Block(placed.fragment));
     }
@@ -4342,7 +4343,6 @@ impl<'a> Layout<'a> {
                 });
                 if let Some((at, node)) = next {
                     floated = at + 1;
-                    self.is_plain(container, node)?;
                     if let Some(atom) = atoms.remove(&node) {
                         let used = used(at);
                         let wide = self.atom_width(node, &atom, width);
@@ -5049,7 +5049,6 @@ impl<'a> Layout<'a> {
                         at = end_at;
                     }
                     Unit::Free(node) => {
-                        self.is_plain(row.container, *node)?;
                         free_nodes.push((*node, cur_open.clone()));
                         at += 1;
                     }
@@ -5723,7 +5722,6 @@ impl<'a> Layout<'a> {
                     }
                 }
                 Unit::Free(node) => {
-                    self.is_plain(row.container, *node)?;
                     let free = Free {
                         node: *node,
                         share: (0.0, 0.0),
@@ -6177,13 +6175,41 @@ impl<'a> Layout<'a> {
         Ok(Some(Piece::Inline(style, rect, border, bg_offset)))
     }
 
-    /// An error if an element around one that has its own place has a look for all that is in it.
-    fn is_plain(&self, container: usize, node: usize) -> Result<(), PaintError> {
-        let parent = self.document.nodes[node].parent;
-        match parent.is_none_or(|parent| self.effects(container, parent).is_empty()) {
-            true => Ok(()),
-            false => Err(self.unsupported(node, "`opacity`, `filter` or such of a line around")),
+    /// Wraps a fragment in the effect styles of the inline elements around its node.
+    fn wrap_inline_effects(&self, node: usize, mut fragment: Fragment) -> Fragment {
+        let mut around = Vec::new();
+        let mut cur = self.document.nodes[node].parent;
+        while let Some(ancestor) = cur {
+            let style = self.style(ancestor);
+            if self.is_block(ancestor) || self.is_atom(ancestor) || style.is_out() {
+                break;
+            }
+            if style.has_effects() {
+                around.push(ancestor);
+            }
+            cur = self.document.nodes[ancestor].parent;
         }
+        if around.is_empty() {
+            return fragment;
+        }
+        let rect = fragment.rect;
+        for ancestor in around {
+            let mut inner = fragment;
+            inner.rect = Rect {
+                x: 0.0,
+                y: 0.0,
+                width: rect.width,
+                height: rect.height,
+            };
+            fragment = Fragment {
+                node: Some(ancestor),
+                style: effect_style(&self.style(ancestor)),
+                rect,
+                look: Look::default(),
+                pieces: vec![Piece::Block(inner)],
+            };
+        }
+        fragment
     }
 
     /// The elements around `node` in the same line that have a look for all that is in them, with itself. The
@@ -6230,9 +6256,7 @@ impl<'a> Layout<'a> {
         for (node, at, pieces) in inside.into_iter().rev() {
             let style = self.style(node);
             let place = places.get(&node).copied();
-            if let Some(clip) = &style.clip_path
-                && (place.is_none() || clip.area != BgBox::Border)
-            {
+            if style.clip_path.is_some() && place.is_none() {
                 return Err(self.unsupported(node, "such a `clip-path` in a line"));
             }
             let rect = place.unwrap_or(Rect {
@@ -7248,6 +7272,26 @@ fn effect_style(style: &Style) -> Rc<Style> {
         mask_origin: style.mask_origin,
         mask_clip: style.mask_clip,
         box_reflect: style.box_reflect.clone(),
+        padding_top: style.padding_top,
+        padding_right: style.padding_right,
+        padding_bottom: style.padding_bottom,
+        padding_left: style.padding_left,
+        border_top_width: style.border_top_width,
+        border_right_width: style.border_right_width,
+        border_bottom_width: style.border_bottom_width,
+        border_left_width: style.border_left_width,
+        border_top_style: style.border_top_style,
+        border_right_style: style.border_right_style,
+        border_bottom_style: style.border_bottom_style,
+        border_left_style: style.border_left_style,
+        border_top_color: Color::Rgba([0; 4]),
+        border_right_color: Color::Rgba([0; 4]),
+        border_bottom_color: Color::Rgba([0; 4]),
+        border_left_color: Color::Rgba([0; 4]),
+        top_left: style.top_left,
+        top_right: style.top_right,
+        bottom_right: style.bottom_right,
+        bottom_left: style.bottom_left,
         color: style.color,
         writing_mode: style.writing_mode,
         ..Style::default()
@@ -7323,7 +7367,10 @@ fn shape_span(shape: &BasicShape, rect: Rect, y0: f64, y1: f64) -> Option<(f64, 
     };
     let ref_len = ((rect.width * rect.width + rect.height * rect.height) / 2.0).sqrt();
     match shape {
-        BasicShape::None | BasicShape::Path(..) => Some((rect.x, rect.x + rect.width)),
+        BasicShape::None
+        | BasicShape::Path(..)
+        | BasicShape::PathIn(..)
+        | BasicShape::Reference { .. } => Some((rect.x, rect.x + rect.width)),
         BasicShape::Circle { radius, center } => {
             let cx = rect.x + center[0].of(rect.width);
             let cy = rect.y + center[1].of(rect.height);

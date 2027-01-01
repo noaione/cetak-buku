@@ -141,8 +141,8 @@ off), and the rest differ mostly where Chromium deviates from MathML Core, or ha
 
 ## what it found
 
-Updated on 2027-01-01, after looking for what was ignored or drawn wrong without a message, and with columns. Of 390
-pages, **308** match Chrome Headless Shell, **0** hang, **0** crash, and **1** is refused (`wm-table`). Of the 40 `extreme` pages, 36 are drawn, and
+Updated on 2027-01-01, after looking for what was ignored or drawn wrong without a message, and with columns. Of 396
+pages, **312** match Chrome Headless Shell, **0** hang, **0** crash, and **1** is refused (`wm-table`). Of the 40 `extreme` pages, 36 are drawn, and
 `tile-tiny`, `border-image-thin`, `columns-in-columns` and `columns-low-empty` are refused. No page and no word of the
 readable sample books changed (every third document of them; one duplicated copy stays undrawn with the same refusal
 before and after), and the W3C book results are unchanged.
@@ -171,6 +171,9 @@ before and after), and the W3C book results are unchanged.
   - An `<hr>`, and each border with `inset`, `outset`, `groove` or `ridge` without a color, had the color of the text
     (`hr`, `border-3d`).
   - The words of a page are in the order of the text, and not in the one in which they are drawn.
+  - CSS masks (alpha/luminance modes and composites), `background-blend-mode`, `-webkit-box-reflect`, all CSS
+    color-matrix filter functions, SVG `clip-path: url(#id)` and effects on inline boxes around blocks, floats and
+    absolute boxes (`mask-basic`, `bg-blend`, `reflect-basic`, `fx-color`, `clip-url`, `inline-effects`).
 - **Hangs and crashes:** `tab-in-code`, `tabs-past`, `tab-1000`, `nth-of`, `nesting-lists`, and `shadow-inset`
   (`vello_common` blur/pad clamp). `vertical-tall` and `vertical-wide` now refuse with an error instead of silently
   cutting text off.

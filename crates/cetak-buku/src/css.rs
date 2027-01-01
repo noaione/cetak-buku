@@ -2216,14 +2216,14 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
                         return Err(input.new_error_for_next_token());
                     }
                 }
-                Set::BoxReflect(Some(BoxReflect {
+                Set::BoxReflect(Some(Box::new(BoxReflect {
                     side,
                     offset: offset.unwrap_or(px(0.0)),
                     mask,
-                }))
+                })))
             }
         }
-        "clip-path" => Set::ClipPath(clip_path(input)?),
+        "clip-path" => Set::ClipPath(clip_path(input, base)?),
         "isolation" => Set::Isolation(word(input, |word| match word {
             "auto" => Some(false),
             "isolate" => Some(true),
@@ -3956,7 +3956,9 @@ fn shape_outside(input: &mut Parser) -> Parsed<BasicShape> {
     }
     match basic_shape(input)? {
         // Text only knows how to go around the others.
-        BasicShape::Path(..) => Err(input.new_error_for_next_token()),
+        BasicShape::Path(..) | BasicShape::PathIn(..) | BasicShape::Reference { .. } => {
+            Err(input.new_error_for_next_token())
+        }
         shape => Ok(shape),
     }
 }
@@ -3970,7 +3972,7 @@ fn mask_box(input: &mut Parser) -> Parsed<BgBox> {
     })
 }
 
-fn clip_path(input: &mut Parser) -> Parsed<Option<ClipPath>> {
+fn clip_path(input: &mut Parser, _base: &str) -> Parsed<Option<ClipPath>> {
     if is_none(input) {
         return Ok(None);
     }
@@ -3986,6 +3988,9 @@ fn clip_path(input: &mut Parser) -> Parsed<Option<ClipPath>> {
     let first = input.try_parse(area).ok();
     let shape = match (first, input.is_exhausted()) {
         (Some(_), true) => BasicShape::None,
+        _ if let Ok(url) = input.try_parse(|input| input.expect_url()) => BasicShape::Reference {
+            link: Rc::from(url.as_ref()),
+        },
         _ => basic_shape(input)?,
     };
     let area = first.or_else(|| input.try_parse(area).ok());

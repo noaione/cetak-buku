@@ -9,7 +9,7 @@ use icu_properties::props::GeneralCategory;
 use icu_segmenter::GraphemeClusterSegmenter;
 
 use taffy::{AlignContent, AlignItems, FlexDirection, FlexWrap, GridAutoFlow, GridPlacement};
-use vello_cpu::kurbo::BezPath;
+use vello_cpu::kurbo::{BezPath, Circle, Ellipse, Point, Shape as KurboShape};
 
 use crate::PaintError;
 use crate::boxes::{Areas, Track, Tracks};
@@ -609,12 +609,18 @@ pub enum BasicShape {
     Polygon(bool, Vec<[Length; 2]>),
     /// The same for a path in pixels.
     Path(bool, BezPath),
+    /// A path in a box of 0 to 1 along each side.
+    PathIn(bool, BezPath),
+    /// A `clip-path: url(#id)` still to be resolved against the document.
+    Reference {
+        link: Rc<str>,
+    },
 }
 
 impl Compute for BasicShape {
     fn compute(&mut self, units: &Units) {
         match self {
-            Self::None | Self::Path(..) => {}
+            Self::None | Self::Path(..) | Self::PathIn(..) | Self::Reference { .. } => {}
             Self::Circle { radius, center } => {
                 radius.compute(units);
                 center.compute(units);
@@ -1509,7 +1515,7 @@ properties! {
     "mask-repeat" MaskRepeat mask_repeat: Layers<[Repeat; 2]> = Rc::default(), false;
     "mask-origin" MaskOrigin mask_origin: BgBox = BgBox::Border, false;
     "mask-clip" MaskClip mask_clip: BgBox = BgBox::Border, false;
-    "box-reflect" BoxReflect box_reflect: Option<BoxReflect> = None, false;
+    "box-reflect" BoxReflect box_reflect: Option<Box<BoxReflect>> = None, false;
     "visibility" Visibility visibility: Visibility = Visibility::Visible, true;
     "math-style" MathStyle math_style: Option<MathStyle> = None, false;
     "math-shift" MathShift math_shift: Option<MathShift> = None, false;
@@ -2523,6 +2529,7 @@ pub fn styles(
         };
         all.push(Some(Rc::new(style)));
     }
+    resolve_clip_paths(document, &mut all)?;
     Ok(all)
 }
 
@@ -3413,6 +3420,189 @@ fn sizes(document: &Document, at: usize, element: &Element) -> Vec<Declaration> 
         }
     }
     crate::css::declarations(&css)
+}
+
+fn svg_number(element: &Element, name: &str, default: f64) -> Result<f64, PaintError> {
+    let Some(text) = element.get(name) else {
+        return Ok(default);
+    };
+    let text = text.trim();
+    let text = text.strip_suffix("px").unwrap_or(text);
+    text.parse::<f64>()
+        .ok()
+        .filter(|one| one.is_finite())
+        .ok_or_else(|| PaintError::Unsupported {
+            what: format!("the `{name}` of a clip-path, `{text}`"),
+            element: format!("<{}>", element.name),
+        })
+}
+
+fn clip_shape(element: &Element) -> Result<Option<(BezPath, bool)>, PaintError> {
+    let even_odd = element
+        .get("clip-rule")
+        .is_some_and(|rule| rule.trim().eq_ignore_ascii_case("evenodd"));
+    let path = match element.name.as_str() {
+        "path" => {
+            let data = element.get("d").unwrap_or_default();
+            BezPath::from_svg(data).ok().filter(BezPath::is_finite)
+        }
+        "rect" => {
+            let x = svg_number(element, "x", 0.0)?;
+            let y = svg_number(element, "y", 0.0)?;
+            let width = svg_number(element, "width", 0.0)?;
+            let height = svg_number(element, "height", 0.0)?;
+            let rx = svg_number(element, "rx", 0.0)?.max(0.0);
+            let ry = svg_number(element, "ry", 0.0)?.max(0.0);
+            let rx = if rx == 0.0 { ry } else { rx };
+            let ry = if ry == 0.0 { rx } else { ry };
+            if rx > 0.0 || ry > 0.0 {
+                let path = format!(
+                    "M {} {} H {} A {} {} 0 0 1 {} {} V {} A {} {} 0 0 1 {} {} H {} A {} {} 0 0 1 {} {} V {} A {} {} 0 0 1 {} {} Z",
+                    x + rx,
+                    y,
+                    x + width - rx,
+                    rx,
+                    ry,
+                    x + width,
+                    y + ry,
+                    y + height - ry,
+                    rx,
+                    ry,
+                    x + width - rx,
+                    y + height,
+                    x + rx,
+                    rx,
+                    ry,
+                    x,
+                    y + height - ry,
+                    y + ry,
+                    rx,
+                    ry,
+                    x + rx,
+                    y
+                );
+                BezPath::from_svg(&path).ok().filter(BezPath::is_finite)
+            } else {
+                Some(vello_cpu::kurbo::Rect::new(x, y, x + width, y + height).to_path(0.01))
+            }
+        }
+        "circle" => {
+            let cx = svg_number(element, "cx", 0.0)?;
+            let cy = svg_number(element, "cy", 0.0)?;
+            let r = svg_number(element, "r", 0.0)?.max(0.0);
+            Some(Circle::new(Point::new(cx, cy), r).to_path(0.01))
+        }
+        "ellipse" => {
+            let cx = svg_number(element, "cx", 0.0)?;
+            let cy = svg_number(element, "cy", 0.0)?;
+            let rx = svg_number(element, "rx", 0.0)?.max(0.0);
+            let ry = svg_number(element, "ry", 0.0)?.max(0.0);
+            Some(Ellipse::new(Point::new(cx, cy), (rx, ry), 0.0).to_path(0.01))
+        }
+        "polygon" | "polyline" => {
+            let numbers: Vec<f64> = element
+                .get("points")
+                .unwrap_or_default()
+                .split(|ch: char| ch.is_whitespace() || ch == ',')
+                .filter(|part| !part.is_empty())
+                .filter_map(|part| part.parse().ok())
+                .filter(|one: &f64| one.is_finite())
+                .collect();
+            let mut path = BezPath::new();
+            for pair in numbers.as_chunks::<2>().0 {
+                let point = Point::new(pair[0], pair[1]);
+                if path.elements().is_empty() {
+                    path.move_to(point);
+                } else {
+                    path.line_to(point);
+                }
+            }
+            if !path.elements().is_empty() {
+                path.close_path();
+                Some(path)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    Ok(path.map(|path| (path, even_odd)))
+}
+
+fn resolve_clip_paths(document: &Document, all: &mut Styles) -> Result<(), PaintError> {
+    let mut ids: HashMap<&str, usize> = HashMap::new();
+    for at in 0..document.nodes.len() {
+        if let Some(element) = document.element(at)
+            && let Some(id) = element.get("id")
+        {
+            ids.entry(id).or_insert(at);
+        }
+    }
+    for (at, slot) in all.iter_mut().enumerate() {
+        let Some(style) = slot.as_mut() else {
+            continue;
+        };
+        let Some(clip) = &style.clip_path else {
+            continue;
+        };
+        let BasicShape::Reference { link } = &clip.shape else {
+            continue;
+        };
+        let link = Rc::clone(link);
+        let area = clip.area;
+        let unresolved = || PaintError::Unsupported {
+            what: format!("`clip-path: url({link})`"),
+            element: document.tag(at),
+        };
+        let id = link.strip_prefix('#').ok_or_else(unresolved)?;
+        let target_at = *ids.get(id).ok_or_else(unresolved)?;
+        let target = document.element(target_at).ok_or_else(unresolved)?;
+        if !target.name.eq_ignore_ascii_case("clipPath") {
+            return Err(unresolved());
+        }
+        if target.get("transform").is_some() {
+            return Err(PaintError::Unsupported {
+                what: "a `clipPath` with a `transform`".to_owned(),
+                element: document.tag(at),
+            });
+        }
+        let units = target.get("clipPathUnits").unwrap_or("userSpaceOnUse");
+        let bounds = units.eq_ignore_ascii_case("objectBoundingBox");
+        if !bounds && !units.eq_ignore_ascii_case("userSpaceOnUse") {
+            return Err(PaintError::Unsupported {
+                what: format!("a `clipPathUnits` of `{units}`"),
+                element: document.tag(at),
+            });
+        }
+        let mut path = BezPath::new();
+        let mut even_odd = false;
+        for &child in &document.nodes[target_at].children {
+            let Some(shape) = document.element(child) else {
+                continue;
+            };
+            if shape.get("transform").is_some() {
+                return Err(PaintError::Unsupported {
+                    what: "a `transform` in a `clipPath`".to_owned(),
+                    element: document.tag(at),
+                });
+            }
+            if let Some((one, rule)) = clip_shape(shape)? {
+                even_odd |= rule;
+                if path.elements().is_empty() {
+                    path = one;
+                } else {
+                    path.extend(one);
+                }
+            }
+        }
+        let shape = if bounds {
+            BasicShape::PathIn(even_odd, path)
+        } else {
+            BasicShape::Path(even_odd, path)
+        };
+        Rc::make_mut(style).clip_path = Some(ClipPath { shape, area });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

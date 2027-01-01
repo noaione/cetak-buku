@@ -19,6 +19,10 @@ The first version.
 - **Forms:** static `progress`/`meter`, buttons, closed `select`s, common `input`s (text-like, `password`, checkbox,
   radio, submit/reset/button, image and hidden) and `textarea`, with native-like state colors and CSS box styling.
   List-box selects, native picker inputs, scripts and form submission are refused.
+- **Effects:** CSS masks with gradients/images, alpha or luminance modes and mask composites; `background-blend-mode`;
+  `-webkit-box-reflect`; the full set of CSS color filters (brightness, contrast, grayscale, hue-rotate, invert,
+  saturate and sepia); SVG `clip-path: url(#id)` references; and effects on inline boxes around blocks, floats and
+  absolute boxes. `clip-path: shape()` and SVG filter references are still refused.
 - **MathML:** presentation MathML with fractions, radicals, scripts, limits, tables, stretchy operators, colors and
   backgrounds, legacy `mfenced` and `ms`, and MathML Core error recovery. It uses a vendored `formulary` and the same
   fonts as the page, including CSS fonts without a MATH table, per-element `font-family` faces and per-glyph fallback;

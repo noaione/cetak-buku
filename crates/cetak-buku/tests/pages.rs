@@ -3905,15 +3905,14 @@ fn a_part_of_a_line_has_a_look_of_its_own() {
         "a <i><b>b</b></i> c",
     );
     assert!(color(&image, x + 1, 2)[1].abs_diff(191) <= 1);
-    // They do not go around a block, a float, or what has its own place.
+    // They go around a block, a float, and what has its own place too.
     for body in [
         "<b><div>a</div></b>",
         "<b>a <i style=\"float: left\">b</i></b>",
         "<b>a <i style=\"position: absolute\">b</i></b>",
     ] {
-        let found = draw(&format!("{css} opacity: 0.5 }}"), body);
         assert!(
-            matches!(found, Err(PaintError::Unsupported { .. })),
+            draw(&format!("{css} opacity: 0.5 }}"), body).is_ok(),
             "{body}"
         );
     }
@@ -4911,5 +4910,58 @@ fn a_box_can_reflect_below_and_above() {
          -webkit-box-reflect: left 3px }",
         "<div/>",
         &[(10, 5, RED), (28, 5, WHITE), (40, 5, RED)],
+    );
+}
+
+#[test]
+fn clip_path_can_reference_an_svg_clip_path() {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"0\" height=\"0\">\
+        <defs>\
+        <clipPath id=\"circle\"><circle cx=\"20\" cy=\"20\" r=\"10\"/></clipPath>\
+        <clipPath id=\"half\" clipPathUnits=\"objectBoundingBox\"><rect x=\"0\" y=\"0\" width=\"0.5\" height=\"1\"/></clipPath>\
+        <clipPath id=\"hole\"><path clip-rule=\"evenodd\" d=\"M0 0H40V40H0Z M10 10H30V30H10Z\"/></clipPath>\
+        </defs>\
+    </svg>";
+    let css = "body { margin: 0 } div { width: 40px; height: 40px; background: red; clip-path: ";
+    let body = format!("<div/>{svg}");
+    check(
+        &format!("{css} url(#circle) }}"),
+        &body,
+        &[(20, 20, RED), (1, 1, WHITE), (38, 38, WHITE)],
+    );
+    check(
+        &format!("{css} url(#half) }}"),
+        &body,
+        &[(10, 20, RED), (30, 20, WHITE)],
+    );
+    check(
+        &format!("{css} url(#hole) }}"),
+        &body,
+        &[(2, 2, RED), (20, 20, WHITE), (38, 38, RED)],
+    );
+    let error = draw(&format!("{css} url(#missing) }}"), &body)
+        .err()
+        .unwrap();
+    assert!(matches!(error, PaintError::Unsupported { .. }), "{error}");
+}
+
+#[test]
+fn clip_path_boxes_work_for_a_part_of_a_line() {
+    let css = "body { margin: 0 } b { background: red; padding: 4px; border: 4px solid blue; \
+         clip-path: padding-box }";
+    let page = draw(css, "x <b>y</b> z").unwrap();
+    let word = page.words.iter().find(|word| word.text == "y").unwrap();
+    let image = page.image().unwrap();
+    assert_eq!(color(&image, word.x.round() as usize + 2, 5), RED);
+    // The content box is clipped out by `content-box`.
+    let css = "body { margin: 0 } b { background: red; padding: 4px; border: 4px solid blue; \
+         clip-path: content-box }";
+    let page = draw(css, "x <b>y</b> z").unwrap();
+    let image = page.image().unwrap();
+    let word = page.words.iter().find(|word| word.text == "y").unwrap();
+    assert_eq!(
+        color(&image, (word.x - 2.0).round() as usize, 5),
+        WHITE,
+        "padding is outside content-box"
     );
 }

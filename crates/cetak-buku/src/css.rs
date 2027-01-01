@@ -38,7 +38,6 @@ const UNSUPPORTED: &[(&str, &[&str])] = &[
     ("animation", &["none"]),
     ("animation-name", &["none"]),
     ("backdrop-filter", &["none"]),
-    ("background-blend-mode", &["normal"]),
     ("clip", &["auto"]),
     ("box-reflect", &["none"]),
     ("empty-cells", &["show"]),
@@ -2061,6 +2060,9 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
         })?),
         "paint-order" => Set::PaintOrder(paint_order(input)?),
         "background-origin" => Set::BackgroundOrigin(word(input, BgBox::parse)?),
+        "background-blend-mode" => {
+            Set::BackgroundBlendMode(layers(input, |input| word(input, BlendMode::parse))?)
+        }
         "box-shadow" => {
             let none = input.try_parse(|input| input.expect_ident_matching("none"));
             Set::BoxShadow(match none {

@@ -4791,3 +4791,21 @@ fn form_controls_that_need_interaction_or_native_widgets_are_refused() {
         assert!(error.contains("input") && error.contains(kind), "{error}");
     }
 }
+
+#[test]
+fn background_layers_blend_with_each_other() {
+    check(
+        "body { margin: 0 } div { width: 40px; height: 40px; \
+         background: red linear-gradient(blue, blue); background-blend-mode: multiply }",
+        "<div/>",
+        &[(20, 20, [0, 0, 0])],
+    );
+    // The list starts with the image nearest the background color.
+    check(
+        "body { margin: 0 } div { width: 40px; height: 40px; \
+         background: #fff linear-gradient(#ff0, #ff0), linear-gradient(#00f, #00f); \
+         background-blend-mode: multiply, screen }",
+        "<div/>",
+        &[(20, 20, WHITE)],
+    );
+}

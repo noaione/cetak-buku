@@ -472,11 +472,11 @@ fn ops<'a>(page: &'a Fragment, bg_images: &'a BgMap) -> Vec<Op<'a>> {
         .find(|one| one.style.has_background());
     let mut all = Vec::new();
     if let Some(canvas) = canvas {
-        all.push(Op {
+        let color = Op {
             place: state.place,
             clips: Rc::clone(&state.clips),
             what: What::Fill(area(page.rect), background(&canvas.style)),
-        });
+        };
         let shape = area(page.rect).to_path(0.1);
         let place = area(root.map_or(page.rect, |root| root.rect));
         // Each page has all of it, but what is only there once is on the first one.
@@ -491,12 +491,20 @@ fn ops<'a>(page: &'a Fragment, bg_images: &'a BgMap) -> Vec<Op<'a>> {
             }
             _ => true,
         };
-        let there = tiles(&canvas.style, place, &shape, bg_images).filter(is_there);
-        all.extend(there.map(|what| Op {
-            place: state.place,
-            clips: Rc::clone(&state.clips),
-            what,
-        }));
+        let images = tiles_indexed(&canvas.style, place, &shape, bg_images)
+            .filter(|(_, what)| is_there(what))
+            .map(|(at, what)| {
+                (
+                    at,
+                    Op {
+                        place: state.place,
+                        clips: Rc::clone(&state.clips),
+                        what,
+                    },
+                )
+            })
+            .collect();
+        push_background(&canvas.style, Some(color), images, &mut all);
     }
     let mut collect = Collect {
         canvas: canvas.map(std::ptr::from_ref),
@@ -526,13 +534,14 @@ fn as_block(piece: &Piece) -> Option<&Fragment> {
     }
 }
 
-/// The gradients and images behind an element from the back to the front. The first one of each is in `place`.
-fn tiles<'a, 'b>(
+/// The gradients and images behind an element from the back to the front, with the layer that each one is.
+/// The first one of each is in `place`.
+fn tiles_indexed<'a, 'b>(
     style: &'b Style,
     place: Area,
     shape: &'b BezPath,
     bg_images: &'b BgMap,
-) -> impl Iterator<Item = What<'a>> + 'b {
+) -> impl Iterator<Item = (usize, What<'a>)> + 'b {
     let images = style.background_image.iter().enumerate().rev();
     images.filter_map(move |(at, image)| {
         // They start again if there are more images.
@@ -629,26 +638,29 @@ fn tiles<'a, 'b>(
                 if image.repeat {
                     gradient = gradient.with_extend(Extend::Repeat);
                 }
-                Some(What::Tiles(
-                    shape.clone(),
-                    tile,
-                    [step_x, step_y],
-                    gradient,
-                    xform,
+                Some((
+                    at,
+                    What::Tiles(shape.clone(), tile, [step_x, step_y], gradient, xform),
                 ))
             }
             BgImage::Url { .. } => {
                 let (idx, _, _, _) = natural?;
-                Some(What::BgPicture(
-                    shape.clone(),
-                    tile,
-                    [step_x, step_y],
-                    idx,
-                    None,
+                Some((
+                    at,
+                    What::BgPicture(shape.clone(), tile, [step_x, step_y], idx, None),
                 ))
             }
         }
     })
+}
+
+fn tiles<'a, 'b>(
+    style: &'b Style,
+    place: Area,
+    shape: &'b BezPath,
+    bg_images: &'b BgMap,
+) -> impl Iterator<Item = What<'a>> + 'b {
+    tiles_indexed(style, place, shape, bg_images).map(|(_, what)| what)
 }
 
 fn resolve_bg_size(
@@ -1376,6 +1388,56 @@ fn look_sliced<'a>(
     }
 }
 
+fn background_blend(style: &Style, at: usize) -> BlendMode {
+    // The list starts with the layer nearest the background color, which is the last image.
+    let count = style.background_image.len();
+    let rank = count.saturating_sub(1 + at);
+    style
+        .background_blend_mode
+        .iter()
+        .cycle()
+        .nth(rank)
+        .copied()
+        .unwrap_or(BlendMode::Normal)
+}
+
+/// The background color and images of a box, blended among themselves if it says how.
+fn push_background<'a>(
+    style: &Style,
+    color: Option<Op<'a>>,
+    images: Vec<(usize, Op<'a>)>,
+    out: &mut Vec<Op<'a>>,
+) {
+    let any = images
+        .iter()
+        .any(|(at, _)| background_blend(style, *at) != BlendMode::Normal);
+    let mut all = Vec::new();
+    if let Some(color) = color {
+        all.push(color);
+    }
+    for (at, op) in images {
+        let mode = background_blend(style, at);
+        if mode == BlendMode::Normal {
+            all.push(op);
+        } else {
+            all.push(Op {
+                place: Affine::IDENTITY,
+                clips: Rc::default(),
+                what: What::Blend(mode, vec![op]),
+            });
+        }
+    }
+    if any {
+        out.push(Op {
+            place: Affine::IDENTITY,
+            clips: Rc::default(),
+            what: What::Together(1.0, all),
+        });
+    } else {
+        out.extend(all);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn look_inner<'a>(
     style: &Style,
@@ -1438,14 +1500,20 @@ fn look_inner<'a>(
             });
         }
     }
-    if fill && color[3] > 0 {
+    drop(add);
+    let bg_color = (fill && color[3] > 0).then(|| {
         let (clip_area, clip_round) = bg_box(style.background_clip, whole, border, round, style);
-        match is_round {
-            true => add(What::Shape(rounded(clip_area, clip_round), color)),
-            false => add(What::Fill(clip_area, color)),
+        let what = match is_round {
+            true => What::Shape(rounded(clip_area, clip_round), color),
+            false => What::Fill(clip_area, color),
+        };
+        Op {
+            place: state.place,
+            clips: Rc::clone(&state.clips),
+            what,
         }
-    }
-    let mut vbg_ops: Vec<(Affine, What<'a>)> = Vec::new();
+    });
+    let mut bg_layers: Vec<(usize, Op<'a>)> = Vec::new();
     if fill && !style.background_image.is_empty() {
         let (mut origin_area, _) = bg_box(style.background_origin, uncut.0, uncut.1, round, style);
         let (clip_area, clip_round) = bg_box(style.background_clip, whole, border, round, style);
@@ -1482,19 +1550,30 @@ fn look_inner<'a>(
             let mut phys_shape = shape.clone();
             phys_shape.apply_affine(inv);
             let place = state.place * own;
-            vbg_ops.extend(tiles(style, phys_origin, &phys_shape, bg_images).map(|w| (place, w)));
+            for (at, what) in tiles_indexed(style, phys_origin, &phys_shape, bg_images) {
+                bg_layers.push((
+                    at,
+                    Op {
+                        place,
+                        clips: Rc::clone(&state.clips),
+                        what,
+                    },
+                ));
+            }
         } else {
-            tiles(style, origin_area, &shape, bg_images).for_each(&mut add);
+            for (at, what) in tiles_indexed(style, origin_area, &shape, bg_images) {
+                bg_layers.push((
+                    at,
+                    Op {
+                        place: state.place,
+                        clips: Rc::clone(&state.clips),
+                        what,
+                    },
+                ));
+            }
         }
     }
-    drop(add);
-    for (place, what) in vbg_ops {
-        out.push(Op {
-            place,
-            clips: Rc::clone(&state.clips),
-            what,
-        });
-    }
+    push_background(style, bg_color, bg_layers, out);
     let mut add = |what| {
         out.push(Op {
             place: state.place,

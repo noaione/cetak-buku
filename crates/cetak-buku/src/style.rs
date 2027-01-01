@@ -1447,6 +1447,7 @@ properties! {
     "text-fill-color" TextFillColor text_fill_color: Option<Color> = None, true;
     "paint-order" PaintOrder paint_order_stroke: bool = false, true;
     "background-attachment" BackgroundAttachment background_fixed: bool = false, false;
+    "background-blend-mode" BackgroundBlendMode background_blend_mode: Layers<BlendMode> = Rc::default(), false;
     "overflow" Overflow overflow: Overflow = Overflow::Visible, false;
     "text-overflow" TextOverflow text_ellipsis: bool = false, false;
     "opacity" Opacity opacity: f64 = 1.0, false;

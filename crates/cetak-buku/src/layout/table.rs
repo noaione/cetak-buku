@@ -958,11 +958,7 @@ impl Layout<'_> {
                     found.0.push(Piece::Block(one));
                     found.1.extend(more);
                 }
-                let plain = Rc::new(Style {
-                    display: Display::Row,
-                    writing_mode: mode,
-                    ..Style::default()
-                });
+                let plain = Style::plain(mode, Some(Display::Row));
                 let (mut one, more) = self.part(table.rows[row], rect, found, &plain)?;
                 free.extend(more);
                 // Rows with a cell in more than one of them stay together.
@@ -992,10 +988,7 @@ impl Layout<'_> {
                     pieces.push(Piece::Block(one));
                 }
             }
-            let plain = Rc::new(Style {
-                writing_mode: mode,
-                ..Style::default()
-            });
+            let plain = Style::plain(mode, None);
             let (one, more) = self.part(group.node, place, (pieces, free), &plain)?;
             out.free.extend(more);
             out.pieces.push(Piece::Block(one));

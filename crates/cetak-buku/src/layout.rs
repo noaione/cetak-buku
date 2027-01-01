@@ -1544,17 +1544,17 @@ impl<'a> Layout<'a> {
                 },
                 ..inside
             };
-            let wrapper = Style {
-                writing_mode: match mode {
+            let wrapper = Style::plain(
+                match mode {
                     WritingMode::VerticalLeft => WritingMode::Vertical,
                     mode => mode,
                 },
-                ..Style::default()
-            };
+                None,
+            );
             return Ok((
                 Fragment {
                     node: None,
-                    style: Rc::new(wrapper),
+                    style: wrapper,
                     rect,
                     look: Look::default(),
                     pieces: vec![Piece::Turned(local, inside)],
@@ -1836,13 +1836,13 @@ impl<'a> Layout<'a> {
             width: found.bottom.sum().max(width.min(found.bottom.sum())),
             height: inside.rect.x + inside.rect.width + found.top.sum(),
         };
-        let style = Style {
-            writing_mode: match mode {
+        let style = Style::plain(
+            match mode {
                 WritingMode::VerticalLeft => WritingMode::Vertical,
                 mode => mode,
             },
-            ..Style::default()
-        };
+            None,
+        );
         let (top, bottom) = (Margin::of(inside.rect.x), Margin::of(found.top.sum()));
         let inside_box = Rect {
             x: 0.0,
@@ -1868,7 +1868,7 @@ impl<'a> Layout<'a> {
         Ok(Placed {
             fragment: Fragment {
                 node: None,
-                style: Rc::new(style),
+                style,
                 rect: inside_box,
                 look: Look::default(),
                 pieces: vec![Piece::Turned(inside_box, inside)],
@@ -1913,18 +1913,18 @@ impl<'a> Layout<'a> {
             width: found.bottom.sum(),
             height: inside.rect.x + inside.rect.width + found.top.sum(),
         };
-        let style = Style {
-            writing_mode: match mode {
+        let style = Style::plain(
+            match mode {
                 // Its lines are only put in the other order at the end.
                 WritingMode::VerticalLeft => WritingMode::Vertical,
                 mode => mode,
             },
-            ..Style::default()
-        };
+            None,
+        );
         Ok(Placed {
             fragment: Fragment {
                 node: None,
-                style: Rc::new(style),
+                style,
                 rect,
                 look: Look::default(),
                 pieces: vec![Piece::Turned(rect, inside)],
@@ -6198,15 +6198,7 @@ impl<'a> Layout<'a> {
             let pieces = self.grouped(pieces, depth + 1, places)?.into_iter();
             let group = Piece::Atom(Fragment {
                 node: Some(node),
-                style: Rc::new(Style {
-                    opacity: style.opacity,
-                    clip_path: style.clip_path.clone(),
-                    mix_blend_mode: style.mix_blend_mode,
-                    filter: Rc::clone(&style.filter),
-                    color: style.color,
-                    writing_mode: style.writing_mode,
-                    ..Style::default()
-                }),
+                style: effect_style(&style),
                 rect,
                 look: Look::default(),
                 pieces: pieces
@@ -7153,6 +7145,19 @@ fn number(text: &str, whole: f64) -> Option<f64> {
         None => text.trim_end_matches("px").trim().parse().ok()?,
     };
     Some(found).filter(|found: &f64| found.is_finite())
+}
+
+/// The look of a box around pieces of a line that its element gives them.
+fn effect_style(style: &Style) -> Rc<Style> {
+    Rc::new(Style {
+        opacity: style.opacity,
+        clip_path: style.clip_path.clone(),
+        mix_blend_mode: style.mix_blend_mode,
+        filter: Rc::clone(&style.filter),
+        color: style.color,
+        writing_mode: style.writing_mode,
+        ..Style::default()
+    })
 }
 
 /// `inside` is how wide its content is at least and at most, for one that is not an image. What has no size is

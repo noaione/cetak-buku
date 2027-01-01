@@ -486,6 +486,12 @@ fn a_page_says_what_it_cannot_draw() {
             "<svg viewBox=\"0 0 9 9\"><text>一</text></svg>",
             "bold or slanted text with a font that has no such letters in an SVG",
         ),
+        (
+            "",
+            "<svg viewBox=\"0 0 9 9\"><filter id=\"f\"><feTurbulence/></filter>\
+             <rect width=\"9\" height=\"9\" filter=\"url(#f)\"/></svg>",
+            "`feTurbulence` filter primitive in an SVG",
+        ),
         ("", "<video/>", "the element in <video>"),
         ("", "<img src=\"none.png\"/>", "the image none.png"),
         ("@import 'none.css';", "", "the style sheet none.css"),
@@ -723,6 +729,36 @@ fn an_svg_switch_takes_the_first_child_whose_needs_are_met() {
                 <rect width=\"20\" height=\"20\" fill=\"lime\" requiredExtensions=\"http://www.w3.org/1998/Math/MathML\"/>",
         GREEN,
     );
+}
+
+#[test]
+fn an_svg_filter_changes_what_its_group_draws() {
+    let css = "svg { display: block }";
+    let body = "<svg viewBox=\"0 0 100 100\"><defs>\
+        <filter id=\"swap\"><feColorMatrix type=\"matrix\" values=\"0 0 1 0 0 0 1 0 0 0 1 0 0 0 0 0 0 0 1 0\"/></filter>\
+        <filter id=\"green\"><feFlood flood-color=\"#0f0\"/><feComposite in2=\"SourceAlpha\" operator=\"in\"/></filter>\
+        <filter id=\"shadow\" x=\"0\" y=\"0\" width=\"200%\" height=\"200%\"><feDropShadow dx=\"10\" dy=\"5\" stdDeviation=\"0\" flood-color=\"#c00\"/></filter>\
+        <filter id=\"blur\" x=\"-50%\" y=\"-50%\" width=\"200%\" height=\"200%\"><feGaussianBlur stdDeviation=\"3\"/></filter>\
+        </defs>\
+        <rect x=\"5\" y=\"5\" width=\"20\" height=\"20\" fill=\"#c00\" filter=\"url(#swap)\"/>\
+        <rect x=\"40\" y=\"5\" width=\"20\" height=\"20\" fill=\"#c00\" filter=\"url(#green)\"/>\
+        <rect x=\"5\" y=\"50\" width=\"20\" height=\"20\" fill=\"#36c\" filter=\"url(#shadow)\"/>\
+        <rect x=\"60\" y=\"50\" width=\"20\" height=\"20\" fill=\"#000\" filter=\"url(#blur)\"/>\
+        </svg>";
+    check(
+        css,
+        body,
+        &[
+            (10, 10, [0, 0, 204]),
+            (45, 10, GREEN),
+            (10, 55, [0x33, 0x66, 0xcc]),
+            (30, 65, [204, 0, 0]),
+            (10, 72, WHITE),
+        ],
+    );
+    let image = draw(css, body).unwrap().image().unwrap();
+    let [r, g, b] = color(&image, 55, 60);
+    assert!(r > 0 && r < 255 && r == g && g == b, "{r} {g} {b}");
 }
 
 #[test]

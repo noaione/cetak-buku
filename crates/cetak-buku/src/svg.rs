@@ -1,5 +1,7 @@
 //! Draws an SVG: `usvg` makes it simple, and this puts the paths and images that are left on a page.
 
+mod filter;
+
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -790,13 +792,10 @@ fn group(
     found: &Group,
     place: Affine,
 ) -> Result<(), PaintError> {
-    if !found.filters().is_empty() {
-        return Err(PaintError::Unsupported {
-            what: "a `filter`".into(),
-            element: "an SVG".into(),
-        });
-    }
     let place = place * affine(found.transform());
+    if !found.filters().is_empty() {
+        return filtered(context, library, found, place);
+    }
     let mut layers = 0;
     if let Some(clip) = found.clip_path() {
         context.push_mask_layer(clip_mask(context, library, clip, place)?);
@@ -813,6 +812,19 @@ fn group(
         context.push_layer(None, blend, opacity, None, None);
         layers += 1;
     }
+    render_children(context, library, found, place)?;
+    for _ in 0..layers {
+        context.pop_layer();
+    }
+    Ok(())
+}
+
+fn render_children(
+    context: &mut RenderContext,
+    library: &dyn Images,
+    found: &Group,
+    place: Affine,
+) -> Result<(), PaintError> {
     for child in found.children() {
         match child {
             Node::Group(child) => group(context, library, child, place)?,
@@ -826,6 +838,47 @@ fn group(
             }
         }
     }
+    Ok(())
+}
+
+/// Draws a group that has filters around its shapes, in a buffer the size of the part of the page
+/// that the filters need.
+fn filtered(
+    context: &mut RenderContext,
+    library: &dyn Images,
+    found: &Group,
+    place: Affine,
+) -> Result<(), PaintError> {
+    let filters = found.filters();
+    let page = (context.width(), context.height());
+    let Some((x0, y0, width, height)) = filter::bounds(filters, place, page) else {
+        return Ok(());
+    };
+    let mut inner = RenderContext::new(width, height);
+    let offset = Affine::translate((-x0 as f64, -y0 as f64));
+    render_children(&mut inner, library, found, offset * place)?;
+    inner.flush();
+    let mut pixels = Pixmap::new(width, height);
+    inner.render(&mut pixels, &mut Resources::default());
+    let source = filter::Raster::from_pixmap(pixels);
+    let result = filter::apply(source, filters, place, (x0 as f64, y0 as f64))?;
+    let mut layers = 0;
+    if let Some(clip) = found.clip_path() {
+        context.push_mask_layer(clip_mask(context, library, clip, place)?);
+        layers += 1;
+    }
+    if let Some(found) = found.mask() {
+        context.push_mask_layer(mask(context, library, found, place)?);
+        layers += 1;
+    }
+    let opacity = found.opacity().get();
+    let blend = blend(found.blend_mode());
+    if found.should_isolate() {
+        let opacity = (opacity < 1.0).then_some(opacity);
+        context.push_layer(None, blend, opacity, None, None);
+        layers += 1;
+    }
+    filter::draw(context, &result, (x0, y0));
     for _ in 0..layers {
         context.pop_layer();
     }

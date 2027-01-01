@@ -16,6 +16,11 @@ const MARGIN: f32 = 2.0;
 ///
 /// The layout's baseline is placed at `y = MARGIN + ascent` in SVG space.
 pub fn to_svg(layout: &Layout, font: &MathFont) -> String {
+    to_svg_with_fonts(layout, std::slice::from_ref(font))
+}
+
+/// Like [`to_svg`], with the font list that [`crate::layout_with_fonts`] used.
+pub fn to_svg_with_fonts(layout: &Layout, fonts: &[MathFont]) -> String {
     let width = layout.width + 2.0 * MARGIN;
     let height = layout.ascent + layout.descent + 2.0 * MARGIN;
     let mut svg = String::new();
@@ -48,6 +53,9 @@ pub fn to_svg(layout: &Layout, font: &MathFont) -> String {
                 color,
                 mirrored,
             } => {
+                let Some(font) = fonts.iter().find(|one| one.owns(id)) else {
+                    continue;
+                };
                 let d = outlined.entry(id).or_insert_with(|| {
                     let mut builder = PathBuilder::default();
                     (font.outline(id, &mut builder) && !builder.d.is_empty()).then_some(builder.d)

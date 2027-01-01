@@ -862,6 +862,7 @@ pub fn moved(mut piece: Piece, by: f64) -> Piece {
         Piece::Inline(_, rect, _, _)
         | Piece::Edge(_, rect, _)
         | Piece::Dot(_, _, rect)
+        | Piece::Check(rect, _)
         | Piece::Triangle(_, rect, _) => {
             *rect = down(*rect);
         }

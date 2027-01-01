@@ -1156,10 +1156,32 @@ impl Collect<'_> {
                     path.close_path();
                     group.front.push(op(What::Shape(path, color)));
                 }
+                Piece::Check(rect, color) if is_shown => {
+                    let points = [
+                        (0.17, 0.52),
+                        (0.40, 0.75),
+                        (0.82, 0.24),
+                        (0.89, 0.31),
+                        (0.42, 0.86),
+                        (0.10, 0.57),
+                    ];
+                    let mut path = BezPath::new();
+                    for (at, (x, y)) in points.iter().enumerate() {
+                        let point = Point::new(rect.x + x * rect.width, rect.y + y * rect.height);
+                        if at == 0 {
+                            path.move_to(point);
+                        } else {
+                            path.line_to(point);
+                        }
+                    }
+                    path.close_path();
+                    group.front.push(op(What::Shape(path, *color)));
+                }
                 Piece::Picture(_)
                 | Piece::Svg(..)
                 | Piece::Math(..)
                 | Piece::Dot(..)
+                | Piece::Check(..)
                 | Piece::Triangle(..)
                 | Piece::Line(..) => {}
             }

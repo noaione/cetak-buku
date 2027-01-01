@@ -3,6 +3,7 @@
 //! All sizes are in CSS pixels, and each place is from the corner of the box around it.
 
 mod columns;
+mod controls;
 mod flex;
 mod sticky;
 pub mod table;
@@ -39,10 +40,7 @@ use crate::{Files, PaintError, open};
 use table::{Tables, is_table};
 
 /// Elements that show something which is not drawn yet, or never.
-const UNDRAWN: &[&str] = &[
-    "button", "canvas", "embed", "input", "meter", "object", "progress", "select", "textarea",
-    "video",
-];
+const UNDRAWN: &[&str] = &["canvas", "embed", "object", "video"];
 
 /// Less than what can be seen, for sums that are not quite the same.
 const TINY: f64 = 0.01;
@@ -120,6 +118,8 @@ pub enum Piece {
     Turned(Rect, Fragment),
     /// What is in front of a part of a list.
     Dot(Rc<Style>, ListStyle, Rect),
+    /// A tick inside a checkbox.
+    Check(Rect, [u8; 4]),
     /// Disclosure triangle for `<summary>` inside `<details>` (`true` = open/down, `false` = closed/right).
     Triangle(Rc<Style>, Rect, bool),
     /// The next pieces up to another one of these or a block are in a line, from its top to its bottom. Its
@@ -762,6 +762,7 @@ impl<'a> Layout<'a> {
 
     fn is_replaced(&self, node: usize) -> bool {
         matches!(self.name(node), "img" | "svg" | "math" | "iframe")
+            || controls::is_control(self.name(node))
             || self.content_image(node).is_some()
     }
 
@@ -6655,6 +6656,10 @@ impl<'a> Layout<'a> {
         let Some(element) = self.document.element(node) else {
             return Ok((None, None, None));
         };
+        if controls::is_control(&element.name) {
+            let (width, height) = self.control_natural(node)?;
+            return Ok((Some(width), Some(height), None));
+        }
         if element.name == "iframe" {
             let side = |name: &str, fallback: f64| {
                 element
@@ -6856,7 +6861,12 @@ impl<'a> Layout<'a> {
                 }
             }
         } else if let Some(element) = self.document.element(node) {
-            if element.name == "iframe" {
+            if controls::is_control(&element.name) {
+                if let Some((made, line)) = self.control_picture(node, area)? {
+                    pieces.extend(made);
+                    baseline = line;
+                }
+            } else if element.name == "iframe" {
                 let src = element.get("src").unwrap_or_default();
                 let pixels =
                     self.book.frames.get(src).cloned().ok_or_else(|| {
@@ -7439,6 +7449,7 @@ fn shift_piece(mut piece: Piece, dx: f64, dy: f64) -> Piece {
         Piece::Inline(_, rect, _, _)
         | Piece::Edge(_, rect, _)
         | Piece::Dot(_, _, rect)
+        | Piece::Check(rect, _)
         | Piece::Triangle(_, rect, _) => {
             *rect = shift(*rect);
         }

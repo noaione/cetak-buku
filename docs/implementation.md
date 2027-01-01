@@ -292,6 +292,23 @@ may hang below it.
   in a flowing book it is scaled down to fit. Not supported: Arabic-script token content, line breaks inside a
   formula (`<br>` becomes a space in `mtext`), and the rest of CSS on elements inside the formula.
 
+## forms
+
+Static form controls are drawn with native-like defaults, the CSS box model and state selectors (`:disabled`,
+`:enabled`, `:checked`, `:placeholder-shown`, `:required` and `:optional`):
+
+- `progress` and `meter` draw a rounded track and value fill. Values and bounds are clamped, and a meter picks its
+  good, warning or bad color from `low`, `high` and `optimum`.
+- Buttons, submit/reset/button inputs draw their label centered. A closed `select` draws the selected option (or the
+  first) and an arrow; its width fits the widest option.
+- Text-like inputs (`text`, `search`, `email`, `url`, `tel`, `number`), `password`, checkboxes, radios, image inputs
+  and hidden inputs draw their value, placeholder or check mark. `textarea` wraps text to its content width and uses
+  `cols`/`rows` for its default size.
+- A `select` with `multiple` or `size` above 1, and `input` types that need a native picker (`file`, `date`, `month`,
+  `week`, `time`, `datetime-local`, `range`, `color`) are refused with an error. Scripts, events and form submission
+  never run. The native-looking chrome is an approximation; `form-basic` in the comparison suite tracks the remaining
+  differences.
+
 ## later
 
 What a book may have and we do not draw, sorted by how likely manga and novels are to need it. EPUB 3.4 says that a
@@ -363,8 +380,9 @@ Each item is either drawn, partial, or refused. `done` means that it is drawn, a
    RTL shaping; supports `direction`, `unicode-bidi`, `dir` attribute, `<bdi>`, `<bdo>`, logical properties,
    `text-align`/`text-indent`, wrapped inline start/end borders, `::first-line` backgrounds, outside/inside list
    markers, RTL `table` columns, and RTL `flex`/`grid` via `taffy`).
-2. `<object>`, `<embed>` and forms. `<iframe>` is partial: a local HTML frame is drawn at its size and an `#id` fragment
-   scrolls it, but scripts and events never run.
+2. `<object>` and `<embed>`. Static form controls are drawn, see [forms](#forms), but list-box selects, native picker
+   inputs and form interaction are refused. `<iframe>` is partial: a local HTML frame is drawn at its size and an `#id`
+   fragment scrolls it, but scripts and events never run.
 
 ### 6. never
 

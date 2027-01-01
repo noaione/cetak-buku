@@ -16,6 +16,9 @@ The first version.
   `shape-outside`, columns, flex, grid and large first letters work, and so do `orphans`, `widows` and breaks.
 - **Japanese:** vertical text in both directions, furigana, emphasis marks, upright numbers, and the spacing of brackets
   and stops.
+- **Forms:** static `progress`/`meter`, buttons, closed `select`s, common `input`s (text-like, `password`, checkbox,
+  radio, submit/reset/button, image and hidden) and `textarea`, with native-like state colors and CSS box styling.
+  List-box selects, native picker inputs, scripts and form submission are refused.
 - **MathML:** presentation MathML with fractions, radicals, scripts, limits, tables, stretchy operators, colors and
   backgrounds, legacy `mfenced` and `ms`, and MathML Core error recovery. It uses a vendored `formulary` and the same
   fonts as the page, including CSS fonts without a MATH table, per-element `font-family` faces and per-glyph fallback;

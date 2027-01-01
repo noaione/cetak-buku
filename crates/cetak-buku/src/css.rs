@@ -4317,6 +4317,12 @@ enum Simple {
     Scope,
     Nest,
     Link,
+    Checked,
+    Disabled,
+    Enabled,
+    PlaceholderShown,
+    Required,
+    Optional,
     Lang(Vec<String>),
     /// `::before`, `::after` or `::first-letter`, as a child of the element that it is for.
     Generated(&'static str),
@@ -4577,6 +4583,39 @@ impl Simple {
             Self::Scope => scope.map_or(document.nodes[at].parent.is_none(), |scope| at == scope),
             Self::Nest => false,
             Self::Link => element.name == "a" && get("href").is_some(),
+            Self::Disabled => control_disabled(document, at),
+            Self::Enabled => {
+                matches!(
+                    element.name.as_str(),
+                    "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset"
+                ) && !control_disabled(document, at)
+            }
+            Self::Checked => {
+                (element.name == "input"
+                    && get("type").is_some_and(|one| {
+                        one.eq_ignore_ascii_case("checkbox") || one.eq_ignore_ascii_case("radio")
+                    })
+                    && get("checked").is_some())
+                    || (element.name == "option" && get("selected").is_some())
+            }
+            Self::PlaceholderShown => {
+                let empty_value = match element.name.as_str() {
+                    "input" => get("value").is_none_or(str::is_empty),
+                    "textarea" => document.text(at).is_empty(),
+                    _ => false,
+                };
+                matches!(element.name.as_str(), "input" | "textarea")
+                    && get("placeholder").is_some()
+                    && empty_value
+            }
+            Self::Required => {
+                matches!(element.name.as_str(), "input" | "select" | "textarea")
+                    && get("required").is_some()
+            }
+            Self::Optional => {
+                matches!(element.name.as_str(), "input" | "select" | "textarea")
+                    && get("required").is_none()
+            }
             Self::Lang(ranges) => document
                 .language(at)
                 .is_some_and(|lang| ranges.iter().any(|range| matches_lang(lang, range))),
@@ -5007,11 +5046,42 @@ fn pseudo(
             "active" | "focus" | "focus-visible" | "focus-within" | "hover" | "target" | "visited",
             false,
         ) => Some(Simple::Never),
-        ("checked" | "disabled" | "enabled", false) => None,
+        ("checked", false) => Some(Simple::Checked),
+        ("disabled", false) => Some(Simple::Disabled),
+        ("enabled", false) => Some(Simple::Enabled),
+        ("placeholder-shown", false) => Some(Simple::PlaceholderShown),
+        ("required", false) => Some(Simple::Required),
+        ("optional", false) => Some(Simple::Optional),
         // Such as `::selection`.
         (_, true) => Some(Simple::Never),
         _ => return Err(input.new_error_for_next_token()),
     })
+}
+
+fn control_disabled(document: &Document, at: usize) -> bool {
+    let Some(element) = document.element(at) else {
+        return false;
+    };
+    if !matches!(
+        element.name.as_str(),
+        "button" | "input" | "select" | "textarea" | "option" | "optgroup" | "fieldset"
+    ) {
+        return false;
+    }
+    if element.get("disabled").is_some() {
+        return true;
+    }
+    let mut parent = document.nodes[at].parent;
+    while let Some(cur) = parent {
+        if let Some(ancestor) = document.element(cur)
+            && matches!(ancestor.name.as_str(), "optgroup" | "fieldset")
+            && ancestor.get("disabled").is_some()
+        {
+            return true;
+        }
+        parent = document.nodes[cur].parent;
+    }
+    false
 }
 
 fn attribute(input: &mut Parser) -> Parsed<Simple> {

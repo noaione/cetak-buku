@@ -4695,3 +4695,99 @@ fn mathml_goes_on_across_pages_as_one_box() {
     assert!(all.contains(&"b".to_owned()));
     assert_eq!(all.iter().filter(|word| *word == "x").count(), 1);
 }
+
+#[test]
+fn form_controls_draw_static_parts() {
+    let page = draw_as(
+        "width=200, height=100",
+        "body { margin: 0 } progress, meter { display: block; width: 80px; height: 16px } \
+         progress { width: 100px }",
+        "<progress value=\"50\" max=\"100\"></progress>\
+         <meter value=\"0.9\" low=\"0.2\" high=\"0.8\" optimum=\"0.9\"></meter>\
+         <meter value=\"0.3\" low=\"0.2\" high=\"0.8\" optimum=\"0.9\"></meter>\
+         <meter value=\"0.9\" low=\"0.2\" high=\"0.8\" optimum=\"0.1\"></meter>",
+    )
+    .unwrap();
+    let image = page.image().unwrap();
+    assert_eq!(color(&image, 10, 8), [0, 117, 255], "progress fill");
+    assert_eq!(color(&image, 80, 8), [239, 239, 239], "progress track");
+    assert_eq!(color(&image, 10, 24), [16, 124, 16], "good meter");
+    assert_eq!(color(&image, 75, 24), [203, 203, 203], "meter track");
+    assert_eq!(color(&image, 10, 40), [255, 185, 0], "warning meter");
+    assert_eq!(color(&image, 10, 56), [209, 52, 56], "bad meter");
+}
+
+#[test]
+fn form_controls_show_their_text_and_state() {
+    let page = draw_as(
+        "width=300, height=220",
+        "@font-face { font-family: T; src: url(font.ttf) } \
+         button, input, select, textarea { font-family: T } body { margin: 0 }",
+        "<button>Push</button>\
+         <select size=\"1\"><option>NotChosen</option><option selected=\"selected\">Two</option></select>\
+         <input value=\"hello\" />\
+         <input placeholder=\"Search\" type=\"search\" />\
+         <input type=\"password\" value=\"abc\" />\
+         <input type=\"checkbox\" checked=\"checked\" />\
+         <input type=\"radio\" checked=\"checked\" />\
+         <input type=\"submit\" value=\"Go\" />\
+         <input type=\"hidden\" value=\"secret\" />\
+         <textarea>line one\nline two</textarea>",
+    )
+    .unwrap();
+    let words: Vec<&str> = page.words.iter().map(|word| word.text.as_str()).collect();
+    for want in ["Push", "Two", "hello", "Search", "Go", "line", "one", "two"] {
+        assert!(words.contains(&want), "no `{want}` in {words:?}");
+    }
+    for absent in ["NotChosen", "abc", "secret"] {
+        assert!(
+            !words.contains(&absent),
+            "unexpected `{absent}` in {words:?}"
+        );
+    }
+}
+
+#[test]
+fn form_control_state_selectors_apply() {
+    let page = draw(
+        "body { margin: 0 } button { padding: 0; border: 0 none; background-color: transparent } \
+         button:disabled { color: #ff0000 }",
+        "<button disabled=\"disabled\">Off</button>",
+    )
+    .unwrap();
+    let (pixels, _) = rgb8(&page.image().unwrap());
+    assert!(
+        pixels
+            .chunks(3)
+            .any(|rgb| rgb[0] > 200 && rgb[1] < 80 && rgb[2] < 80),
+        "disabled text is not red"
+    );
+}
+
+#[test]
+fn form_controls_that_need_interaction_or_native_widgets_are_refused() {
+    let message = |body: &str| draw("", body).err().unwrap().to_string();
+    let error = message("<select multiple=\"\"><option>x</option></select>");
+    assert!(
+        error.contains("select") && error.contains("multiple"),
+        "{error}"
+    );
+    let error = message("<select size=\"2\"><option>x</option></select>");
+    assert!(
+        error.contains("select") && error.contains("size"),
+        "{error}"
+    );
+    for kind in [
+        "file",
+        "date",
+        "month",
+        "week",
+        "time",
+        "datetime-local",
+        "range",
+        "color",
+    ] {
+        let error = message(&format!("<input type=\"{kind}\" />"));
+        assert!(error.contains("input") && error.contains(kind), "{error}");
+    }
+}

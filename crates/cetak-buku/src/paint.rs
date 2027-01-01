@@ -25,9 +25,8 @@ use crate::math::{self, Item as MathItem};
 use crate::pixels::{self, Drawn as Made, Images, Loaded, Pixels};
 use crate::style::{
     BasicShape, BgBox, BgImage, BgSize, BlendMode, BorderStyle, BoxReflect, ClipPath, Color,
-    ShapeBase, ShapeCommand,
     FilterOp, GradientKind, ImageSide, Length, LineStyle, ListStyle, MaskComposite, MaskMode,
-    ReflectSide, Repeat, Style, Visibility, WritingMode, fitting, px,
+    ReflectSide, Repeat, ShapeBase, ShapeCommand, Style, Visibility, WritingMode, fitting, px,
 };
 use crate::svg::Svg;
 use crate::{PaintError, Word};
@@ -159,6 +158,7 @@ pub fn words(page: &Fragment) -> Vec<Word> {
 pub(crate) fn svg_fragment(
     page: &Fragment,
     bg_images: &BgMap,
+    images: &[Loaded],
     prefix: &str,
     element: &str,
 ) -> Result<String, PaintError> {
@@ -166,6 +166,7 @@ pub(crate) fn svg_fragment(
     let mut out = AsSvg {
         prefix,
         element,
+        images,
         next: 0,
         defs: String::new(),
         body: String::new(),
@@ -178,12 +179,16 @@ pub(crate) fn svg_fragment(
         text.push_str("</defs>");
     }
     text.push_str(&out.body);
+    if std::env::var_os("CETAK_DEBUG_SVG").is_some() {
+        eprintln!("{text}");
+    }
     Ok(text)
 }
 
 struct AsSvg<'a> {
     prefix: &'a str,
     element: &'a str,
+    images: &'a [Loaded],
     next: usize,
     defs: String,
     body: String,
@@ -201,6 +206,118 @@ fn color_attr(name: &str, color: [u8; 4]) -> String {
         let _ = write!(out, " {name}-opacity=\"{}\"", f64::from(color[3]) / 255.0);
     }
     out
+}
+
+fn blend_keyword(mode: BlendMode) -> &'static str {
+    match mode {
+        BlendMode::Normal => "normal",
+        BlendMode::Multiply => "multiply",
+        BlendMode::Screen => "screen",
+        BlendMode::Overlay => "overlay",
+        BlendMode::Darken => "darken",
+        BlendMode::Lighten => "lighten",
+        BlendMode::ColorDodge => "color-dodge",
+        BlendMode::ColorBurn => "color-burn",
+        BlendMode::HardLight => "hard-light",
+        BlendMode::SoftLight => "soft-light",
+        BlendMode::Difference => "difference",
+        BlendMode::Exclusion => "exclusion",
+        BlendMode::Hue => "hue",
+        BlendMode::Saturation => "saturation",
+        BlendMode::Color => "color",
+        BlendMode::Luminosity => "luminosity",
+    }
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for at in 0..256u32 {
+        let mut value = at;
+        for _ in 0..8 {
+            value = if value & 1 != 0 {
+                0xedb8_8320 ^ (value >> 1)
+            } else {
+                value >> 1
+            };
+        }
+        table[at as usize] = value;
+    }
+    data.iter().fold(u32::MAX, |crc, &byte| {
+        table[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8)
+    }) ^ u32::MAX
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &byte in data {
+        a = (a + u32::from(byte)) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+
+fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = chunk.get(1).map_or(0, |&b| u32::from(b));
+        let b2 = chunk.get(2).map_or(0, |&b| u32::from(b));
+        let value = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((value >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((value >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[((value >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(value & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&out[start..]).to_be_bytes());
+}
+
+fn png_data_url(pixels: Pixels) -> String {
+    let (width, height) = pixels.size;
+    let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0);
+        let start = y * width as usize * 4;
+        raw.extend_from_slice(&pixels.data[start..start + width as usize * 4]);
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + raw.len() / 65_535 * 5 + 6);
+    zlib.extend_from_slice(&[0x78, 0x01]);
+    let chunks = raw.chunks(65_535);
+    let count = chunks.len();
+    for (at, chunk) in chunks.enumerate() {
+        zlib.push(if at + 1 == count { 1 } else { 0 });
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let mut png = Vec::with_capacity(zlib.len() + 128);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut header = Vec::with_capacity(13);
+    header.extend_from_slice(&width.to_be_bytes());
+    header.extend_from_slice(&height.to_be_bytes());
+    header.extend_from_slice(&[8, 6, 0, 0, 0]);
+    png_chunk(&mut png, b"IHDR", &header);
+    png_chunk(&mut png, b"IDAT", &zlib);
+    png_chunk(&mut png, b"IEND", &[]);
+    format!("data:image/png;base64,{}", base64(&png))
 }
 
 impl AsSvg<'_> {
@@ -253,7 +370,16 @@ impl AsSvg<'_> {
             && coeffs[3] == 1.0
             && coeffs[4] == 0.0
             && coeffs[5] == 0.0;
-        if !is_identity {
+        // Their children already carry their own place; only the effect belongs around them.
+        let wraps = matches!(
+            op.what,
+            What::Together(..)
+                | What::Blend(..)
+                | What::Filtered(..)
+                | What::Masked { .. }
+                | What::Reflected { .. }
+        );
+        if !is_identity && !wraps {
             let _ = write!(
                 self.body,
                 "<g transform=\"matrix({} {} {} {} {} {})\">",
@@ -310,16 +436,63 @@ impl AsSvg<'_> {
                     }
                     self.emit_ops(ops)?;
                 }
-                What::Tiles(..) => return Err(self.unsupported("a gradient or tiled background")),
-                What::BgPicture(..) => return Err(self.unsupported("a background image")),
-                What::Picture(_) => return Err(self.unsupported("an image")),
+                What::BoxShadow {
+                    outer,
+                    outer_round,
+                    inner,
+                    inner_round,
+                    blur,
+                    color,
+                    inset,
+                } => self.emit_box_shadow(
+                    *outer,
+                    *outer_round,
+                    *inner,
+                    *inner_round,
+                    *blur,
+                    *color,
+                    *inset,
+                ),
+                What::Filtered(ops_list, style, ops) => {
+                    let id = self.filter_from_ops(ops_list, style);
+                    let _ = write!(self.body, "<g filter=\"url(#{id})\">");
+                    opened += 1;
+                    self.emit_ops(ops)?;
+                }
+                What::Blend(mode, ops) => {
+                    let _ = write!(
+                        self.body,
+                        "<g style=\"mix-blend-mode:{}\">",
+                        blend_keyword(*mode)
+                    );
+                    opened += 1;
+                    self.emit_ops(ops)?;
+                }
+                What::Tiles(shape, tile, steps, gradient, xform) => {
+                    self.emit_gradient(shape, *tile, *steps, gradient, *xform)?;
+                }
+                What::BgPicture(shape, tile, steps, idx, part) => {
+                    self.emit_bg_picture(shape, *tile, *steps, *idx, *part)?;
+                }
+                What::Picture(picture) => self.emit_picture(picture)?,
                 What::Svg(..) => return Err(self.unsupported("an SVG inside HTML")),
                 What::Math(..) => return Err(self.unsupported("a formula")),
-                What::BoxShadow { .. } => return Err(self.unsupported("a box shadow")),
-                What::Filtered(..) => return Err(self.unsupported("a filter")),
-                What::Masked { .. } => return Err(self.unsupported("a mask")),
-                What::Reflected { .. } => return Err(self.unsupported("a reflection")),
-                What::Blend(..) => return Err(self.unsupported("a blend mode")),
+                What::Masked {
+                    layers,
+                    composites,
+                    body,
+                } => {
+                    self.emit_masked(layers, composites, body)?;
+                }
+                What::Reflected {
+                    reflect,
+                    width,
+                    height,
+                    mask_ops,
+                    body,
+                } => {
+                    self.emit_reflected(op.place, reflect, *width, *height, mask_ops, body)?;
+                }
             }
             Ok(())
         })();
@@ -332,15 +505,341 @@ impl AsSvg<'_> {
         result
     }
 
+    fn capture_ops(&mut self, ops: &[Op<'_>]) -> Result<String, PaintError> {
+        let saved = std::mem::take(&mut self.body);
+        let result = self.emit_ops(ops);
+        let captured = std::mem::replace(&mut self.body, saved);
+        result.map(|()| captured)
+    }
+
+    fn emit_masked(
+        &mut self,
+        layers: &[MaskLayer<'_>],
+        composites: &[MaskComposite],
+        body: &[Op<'_>],
+    ) -> Result<(), PaintError> {
+        let alpha_only = layers
+            .iter()
+            .all(|layer| !matches!(layer.mode, MaskMode::Luminance));
+        let adds_only = composites
+            .iter()
+            .all(|mode| matches!(mode, MaskComposite::Add))
+            || layers.len() <= 1;
+        if !(alpha_only || layers.len() == 1) || !adds_only {
+            return Err(self.unsupported("a CSS mask with composites in HTML"));
+        }
+        let alpha = alpha_only;
+        let mut content = String::new();
+        for layer in layers {
+            content.push_str(&self.capture_ops(&layer.ops)?);
+        }
+        let id = self.next_id();
+        let kind = if alpha { "alpha" } else { "luminance" };
+        let _ = write!(
+            self.defs,
+            "<mask id=\"{id}\" maskUnits=\"userSpaceOnUse\" x=\"-100000\" y=\"-100000\" width=\"200000\" height=\"200000\" maskContentUnits=\"userSpaceOnUse\" mask-type=\"{kind}\">{content}</mask>"
+        );
+        let _ = write!(self.body, "<g mask=\"url(#{id})\">");
+        self.emit_ops(body)?;
+        self.body.push_str("</g>");
+        Ok(())
+    }
+
+    fn emit_reflected(
+        &mut self,
+        place: Affine,
+        reflect: &BoxReflect,
+        width: f64,
+        height: f64,
+        mask_ops: &[Op<'_>],
+        body: &[Op<'_>],
+    ) -> Result<(), PaintError> {
+        let mirror = place * reflection_transform(reflect, width, height) * place.inverse();
+        let body_markup = self.capture_ops(body)?;
+        let mask = if mask_ops.is_empty() {
+            None
+        } else {
+            let content = self.capture_ops(mask_ops)?;
+            let id = self.next_id();
+            let _ = write!(
+                self.defs,
+                "<mask id=\"{id}\" maskUnits=\"userSpaceOnUse\" x=\"-100000\" y=\"-100000\" width=\"200000\" height=\"200000\" maskContentUnits=\"userSpaceOnUse\" mask-type=\"alpha\">{content}</mask>"
+            );
+            Some(id)
+        };
+        if let Some(id) = &mask {
+            let _ = write!(self.body, "<g mask=\"url(#{id})\">");
+        }
+        let coeffs = mirror.as_coeffs();
+        let _ = write!(
+            self.body,
+            "<g transform=\"matrix({} {} {} {} {} {})\">",
+            coeffs[0], coeffs[1], coeffs[2], coeffs[3], coeffs[4], coeffs[5]
+        );
+        self.body.push_str(&body_markup);
+        self.body.push_str("</g>");
+        if mask.is_some() {
+            self.body.push_str("</g>");
+        }
+        self.body.push_str(&body_markup);
+        Ok(())
+    }
+
+    fn next_id(&mut self) -> String {
+        let id = format!("{}-{}", self.prefix, self.next);
+        self.next += 1;
+        id
+    }
+
+    fn add_clip(&mut self, path: &BezPath, even_odd: bool) -> String {
+        let id = self.next_id();
+        let rule = if even_odd {
+            " fill-rule=\"evenodd\""
+        } else {
+            ""
+        };
+        let _ = write!(
+            self.defs,
+            "<clipPath id=\"{id}\" clipPathUnits=\"userSpaceOnUse\"><path d=\"{}\"{rule}/></clipPath>",
+            path.to_svg()
+        );
+        id
+    }
+
+    fn add_rect_clip(&mut self, area: Area) -> String {
+        let id = self.next_id();
+        let _ = write!(
+            self.defs,
+            "<clipPath id=\"{id}\" clipPathUnits=\"userSpaceOnUse\"><rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/></clipPath>",
+            area.x0,
+            area.y0,
+            area.width(),
+            area.height()
+        );
+        id
+    }
+
+    fn add_blur_filter(&mut self, std_dev: f64, area: Area) -> String {
+        let id = self.next_id();
+        let pad = (std_dev * 3.0 + 2.0).max(2.0);
+        let region = area.inflate(pad, pad);
+        let _ = write!(
+            self.defs,
+            "<filter id=\"{id}\" filterUnits=\"userSpaceOnUse\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"><feGaussianBlur stdDeviation=\"{std_dev}\" color-interpolation-filters=\"sRGB\"/></filter>",
+            region.x0,
+            region.y0,
+            region.width(),
+            region.height()
+        );
+        id
+    }
+
+    fn add_gradient(&mut self, gradient: &Gradient, xform: Affine) -> Result<String, PaintError> {
+        let mut stops = String::new();
+        for stop in gradient.stops.iter() {
+            let color = stop.color.to_alpha_color::<Srgb>().to_rgba8();
+            let _ = write!(
+                stops,
+                "<stop offset=\"{}\" stop-color=\"#{:02x}{:02x}{:02x}\" stop-opacity=\"{}\"/>",
+                stop.offset,
+                color.r,
+                color.g,
+                color.b,
+                f64::from(color.a) / 255.0
+            );
+        }
+        let id = self.next_id();
+        let spread = match gradient.extend {
+            Extend::Pad => "pad",
+            Extend::Repeat => "repeat",
+            Extend::Reflect => "reflect",
+        };
+        let coeffs = xform.as_coeffs();
+        let is_identity = coeffs[0] == 1.0
+            && coeffs[1] == 0.0
+            && coeffs[2] == 0.0
+            && coeffs[3] == 1.0
+            && coeffs[4] == 0.0
+            && coeffs[5] == 0.0;
+        let transform = if is_identity {
+            String::new()
+        } else {
+            format!(
+                " gradientTransform=\"matrix({} {} {} {} {} {})\"",
+                coeffs[0], coeffs[1], coeffs[2], coeffs[3], coeffs[4], coeffs[5]
+            )
+        };
+        match gradient.kind {
+            vello_cpu::peniko::GradientKind::Linear(position) => {
+                let _ = write!(
+                    self.defs,
+                    "<linearGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" x1=\"{}\" y1=\"{}\" x2=\"{}\" y2=\"{}\" spreadMethod=\"{spread}\"{transform}>{stops}</linearGradient>",
+                    position.start.x, position.start.y, position.end.x, position.end.y
+                );
+            }
+            vello_cpu::peniko::GradientKind::Radial(position) => {
+                let _ = write!(
+                    self.defs,
+                    "<radialGradient id=\"{id}\" gradientUnits=\"userSpaceOnUse\" cx=\"{}\" cy=\"{}\" r=\"{}\" fx=\"{}\" fy=\"{}\" fr=\"{}\" spreadMethod=\"{spread}\"{transform}>{stops}</radialGradient>",
+                    position.end_center.x,
+                    position.end_center.y,
+                    position.end_radius,
+                    position.start_center.x,
+                    position.start_center.y,
+                    position.start_radius
+                );
+            }
+            vello_cpu::peniko::GradientKind::Sweep(_) => {
+                return Err(self.unsupported("a conic gradient in HTML"));
+            }
+        }
+        Ok(id)
+    }
+
+    fn emit_tiled<F>(
+        &mut self,
+        shape: &BezPath,
+        tile: Area,
+        steps: [Option<f64>; 2],
+        mut tile_at: F,
+    ) -> Result<(), PaintError>
+    where
+        F: FnMut(&mut Self, f64, f64, &mut String) -> Result<(), PaintError>,
+    {
+        if shape.elements().is_empty() || tile.width() <= 0.0 || tile.height() <= 0.0 {
+            return Ok(());
+        }
+        let inside = shape.bounding_box();
+        let range = |step: Option<f64>, first: f64, from: f64, to: f64| match step {
+            Some(step) if step > 0.0 => (
+                ((from - first) / step).floor() as i64,
+                ((to - first) / step).ceil() as i64,
+            ),
+            _ => (0, 1),
+        };
+        let (left, right) = range(steps[0], tile.x0, inside.x0, inside.x1);
+        let (top, bottom) = range(steps[1], tile.y0, inside.y0, inside.y1);
+        if (right - left).saturating_mul(bottom - top) > MAX_TILES as i64 {
+            return Err(PaintError::Unsupported {
+                what: "a background that is there so often".into(),
+                element: self.element.to_owned(),
+            });
+        }
+        let clip = self.add_clip(shape, false);
+        let _ = write!(self.body, "<g clip-path=\"url(#{clip})\">");
+        let mut tiles = String::new();
+        for y in top..bottom {
+            for x in left..right {
+                let ox = tile.x0 + x as f64 * steps[0].unwrap_or(0.0);
+                let oy = tile.y0 + y as f64 * steps[1].unwrap_or(0.0);
+                tile_at(self, ox, oy, &mut tiles)?;
+            }
+        }
+        self.body.push_str(&tiles);
+        self.body.push_str("</g>");
+        Ok(())
+    }
+
+    fn emit_gradient(
+        &mut self,
+        shape: &BezPath,
+        tile: Area,
+        steps: [Option<f64>; 2],
+        gradient: &Gradient,
+        xform: Affine,
+    ) -> Result<(), PaintError> {
+        // The gradient is in user space of the original tile; every tile shifts it as a whole.
+        let relative =
+            Affine::translate((-tile.x0, -tile.y0)) * xform * Affine::translate((tile.x0, tile.y0));
+        let mut moved = gradient.clone();
+        match &mut moved.kind {
+            vello_cpu::peniko::GradientKind::Linear(position) => {
+                position.start = Point::new(position.start.x - tile.x0, position.start.y - tile.y0);
+                position.end = Point::new(position.end.x - tile.x0, position.end.y - tile.y0);
+            }
+            vello_cpu::peniko::GradientKind::Radial(position) => {
+                position.start_center = Point::new(
+                    position.start_center.x - tile.x0,
+                    position.start_center.y - tile.y0,
+                );
+                position.end_center = Point::new(
+                    position.end_center.x - tile.x0,
+                    position.end_center.y - tile.y0,
+                );
+            }
+            vello_cpu::peniko::GradientKind::Sweep(_) => {}
+        }
+        let id = self.add_gradient(&moved, relative)?;
+        self.emit_tiled(shape, tile, steps, |this, ox, oy, out| {
+            let _ = write!(
+                out,
+                "<g transform=\"matrix(1 0 0 1 {ox} {oy})\"><rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" fill=\"url(#{id})\"/></g>",
+                tile.width(),
+                tile.height()
+            );
+            let _ = this;
+            Ok(())
+        })
+    }
+
+    fn png_data(&self, picture: &Picture, part: Option<Area>) -> Result<String, PaintError> {
+        let image = &*self.images[picture.image].1;
+        let pixels = match part {
+            Some(part) => cut_out(image, part)?,
+            None => image.pixels().map_err(PaintError::Edit)?,
+        };
+        Ok(png_data_url(pixels))
+    }
+
+    fn emit_picture(&mut self, picture: &Picture) -> Result<(), PaintError> {
+        let data = self.png_data(picture, None)?;
+        let rect = area(picture.rect);
+        let clip = picture.clip.map(|clip| self.add_rect_clip(area(clip)));
+        if let Some(clip) = &clip {
+            let _ = write!(self.body, "<g clip-path=\"url(#{clip})\">");
+        }
+        let _ = write!(
+            self.body,
+            "<image x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"{data}\"/>",
+            rect.x0,
+            rect.y0,
+            rect.width(),
+            rect.height()
+        );
+        if clip.is_some() {
+            self.body.push_str("</g>");
+        }
+        Ok(())
+    }
+
+    fn emit_bg_picture(
+        &mut self,
+        shape: &BezPath,
+        tile: Area,
+        steps: [Option<f64>; 2],
+        idx: usize,
+        part: Option<Area>,
+    ) -> Result<(), PaintError> {
+        let image = &*self.images[idx].1;
+        let pixels = match part {
+            Some(part) => cut_out(image, part)?,
+            None => image.pixels().map_err(PaintError::Edit)?,
+        };
+        let data = png_data_url(pixels);
+        self.emit_tiled(shape, tile, steps, |_, ox, oy, out| {
+            let _ = write!(
+                out,
+                "<g transform=\"matrix(1 0 0 1 {ox} {oy})\"><image x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"{data}\"/></g>",
+                tile.width(),
+                tile.height()
+            );
+            Ok(())
+        })
+    }
+
     fn emit_text(&mut self, text: &Text) -> Result<(), PaintError> {
         if text.style.visibility != Visibility::Visible {
             return Ok(());
-        }
-        if text.style.text_decoration.iter().any(|&line| line) {
-            return Err(self.unsupported("a text decoration in HTML"));
-        }
-        if !text.style.text_shadow.is_empty() {
-            return Err(self.unsupported("a text shadow in HTML"));
         }
         let mut path = BezPath::new();
         for &(glyph, x, y) in &text.glyphs {
@@ -356,12 +855,52 @@ impl AsSvg<'_> {
             .rgba(text.style.text_fill_color.unwrap_or(text.style.color));
         let stroke_color = text.style.rgba(text.style.text_stroke_color);
         let stroke_width = text.style.text_stroke_width.value.clamp(0.0, 512.0);
+        let mut body = String::new();
+        self.emit_text_lines(text, &path, false, &mut body);
+        if !text.style.text_shadow.is_empty() {
+            let is_vertical = text.style.is_vertical();
+            for shadow in text.style.text_shadow.iter().rev() {
+                let color = text.style.rgba(shadow.color);
+                if color[3] == 0 {
+                    continue;
+                }
+                let (ox, oy) = if is_vertical {
+                    match text.style.writing_mode {
+                        WritingMode::SidewaysLeft => (-shadow.y.value, shadow.x.value),
+                        _ => (shadow.y.value, -shadow.x.value),
+                    }
+                } else {
+                    (shadow.x.value, shadow.y.value)
+                };
+                let mut shifted = path.clone();
+                shifted.apply_affine(Affine::translate((ox, oy)));
+                let std_dev = (shadow.blur.value * 0.5).clamp(0.0, 256.0);
+                let filter = if std_dev > 0.0 {
+                    let area = shifted.bounding_box();
+                    let area = Area::new(area.x0, area.y0, area.x1, area.y1);
+                    Some(self.add_blur_filter(std_dev, area))
+                } else {
+                    None
+                };
+                let filter =
+                    filter.map_or_else(String::new, |id| format!(" filter=\"url(#{id})\""));
+                let _ = write!(
+                    body,
+                    "<path d=\"{}\"{}{}/>",
+                    shifted.to_svg(),
+                    color_attr("fill", color),
+                    filter
+                );
+            }
+        }
         let draw_fill = |out: &mut String| {
-            let _ = write!(
-                out,
-                "<path d=\"{data}\"{}/>",
-                color_attr("fill", fill_color)
-            );
+            if fill_color[3] > 0 {
+                let _ = write!(
+                    out,
+                    "<path d=\"{data}\"{}/>",
+                    color_attr("fill", fill_color)
+                );
+            }
         };
         let draw_stroke = |out: &mut String| {
             if stroke_width > 0.0 && stroke_color[3] > 0 {
@@ -372,7 +911,6 @@ impl AsSvg<'_> {
                 );
             }
         };
-        let mut body = String::new();
         if text.style.paint_order_stroke {
             draw_stroke(&mut body);
             draw_fill(&mut body);
@@ -389,8 +927,210 @@ impl AsSvg<'_> {
                 color_attr("stroke", fill_color)
             );
         }
+        self.emit_text_lines(text, &path, true, &mut body);
         self.body.push_str(&body);
         Ok(())
+    }
+
+    fn emit_text_lines(&mut self, text: &Text, path: &BezPath, through: bool, out: &mut String) {
+        let lines: Vec<_> = text
+            .lines
+            .iter()
+            .filter(|line| line.0.through == through)
+            .collect();
+        for (line, color) in lines {
+            let (left, right) = (text.x, text.x + text.width);
+            let thickness = line.thickness.floor();
+            let top = text.baseline + line.top;
+            let spans = match line.skip_ink {
+                true => ink_spans(
+                    path,
+                    (left, right),
+                    (top, top + thickness.max(1.0)),
+                    line.thickness.max(1.5),
+                ),
+                false => vec![(left, right)],
+            };
+            let rect = |from: f64, to: f64, top: f64| Area::new(from, top, to, top + thickness);
+            if *color == [0; 4] {
+                continue;
+            }
+            let rect_svg = |out: &mut String, area: Area| {
+                if area.width() <= 0.0 || area.height() <= 0.0 {
+                    return;
+                }
+                let _ = write!(
+                    out,
+                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"{}/>",
+                    area.x0,
+                    area.y0,
+                    area.width(),
+                    area.height(),
+                    color_attr("fill", *color)
+                );
+            };
+            for (s0, s1) in spans {
+                if s1 <= s0 {
+                    continue;
+                }
+                match line.style {
+                    LineStyle::Solid => rect_svg(out, rect(s0, s1, top)),
+                    LineStyle::Double => {
+                        rect_svg(out, rect(s0, s1, top));
+                        rect_svg(out, rect(s0, s1, top + line.second));
+                    }
+                    style @ (LineStyle::Dotted | LineStyle::Dashed) => {
+                        let style = match style {
+                            LineStyle::Dotted => BorderStyle::Dotted,
+                            _ => BorderStyle::Dashed,
+                        };
+                        let thickness = line.thickness.round();
+                        let middle = (top + line.thickness / 2.0).floor() + thickness % 2.0 / 2.0;
+                        let is_round = style == BorderStyle::Dotted && thickness > 3.0;
+                        let inset = if is_round { thickness / 2.0 } else { 0.0 };
+                        let mut bez = BezPath::new();
+                        bez.move_to((left + inset, middle));
+                        bez.line_to(((right - inset).max(left + inset), middle));
+                        let dashed_path = dashed(&bez, thickness, style);
+                        if line.skip_ink {
+                            let clip =
+                                self.add_rect_clip(Area::new(s0, 0.0, s1, f64::from(u16::MAX)));
+                            let _ = write!(out, "<g clip-path=\"url(#{clip})\">");
+                        }
+                        let _ = write!(
+                            out,
+                            "<path d=\"{}\"{}/>",
+                            dashed_path.to_svg(),
+                            color_attr("fill", *color)
+                        );
+                        if line.skip_ink {
+                            out.push_str("</g>");
+                        }
+                    }
+                    LineStyle::Wavy => {
+                        let clip = self.add_rect_clip(Area::new(s0, 0.0, s1, f64::from(u16::MAX)));
+                        let wave_path = wave(left, right, top + line.second, line.thickness);
+                        let _ = write!(
+                            out,
+                            "<g clip-path=\"url(#{clip})\"><path d=\"{}\" fill=\"none\"{} stroke-width=\"{}\"/></g>",
+                            wave_path.to_svg(),
+                            color_attr("stroke", *color),
+                            line.thickness
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_box_shadow(
+        &mut self,
+        outer: Area,
+        outer_round: [(f64, f64); 4],
+        inner: Area,
+        inner_round: [(f64, f64); 4],
+        blur: f64,
+        color: [u8; 4],
+        inset: bool,
+    ) {
+        if color[3] == 0 {
+            return;
+        }
+        let std_dev = (blur * 0.5).clamp(0.0, 256.0);
+        let pad = (std_dev * 3.0).clamp(2.0, 512.0);
+        if inset {
+            let outer_path = rounded(outer, outer_round);
+            let clip = self.add_clip(&outer_path, false);
+            let mut path = rounded(outer.inflate(pad, pad), outer_round);
+            if inner.width() > 0.0 && inner.height() > 0.0 {
+                path.extend(rounded(inner, inner_round).reverse_subpaths());
+            }
+            let filter = if std_dev > 0.0 {
+                let region = outer.inflate(pad + std_dev * 3.0, pad + std_dev * 3.0);
+                Some(self.add_blur_filter(std_dev, region))
+            } else {
+                None
+            };
+            let filter = filter.map_or_else(String::new, |id| format!(" filter=\"url(#{id})\""));
+            let _ = write!(
+                self.body,
+                "<g clip-path=\"url(#{clip})\"><path d=\"{}\"{}{}/></g>",
+                path.to_svg(),
+                color_attr("fill", color),
+                filter
+            );
+        } else {
+            let shadow_path = rounded(outer, outer_round);
+            let mut cutout = outer.inflate(pad, pad).to_path(0.1);
+            if inner.width() > 0.0 && inner.height() > 0.0 {
+                cutout.extend(rounded(inner, inner_round).reverse_subpaths());
+            }
+            let clip = self.add_clip(&cutout, false);
+            let filter = if std_dev > 0.0 {
+                Some(self.add_blur_filter(std_dev, outer))
+            } else {
+                None
+            };
+            let filter = filter.map_or_else(String::new, |id| format!(" filter=\"url(#{id})\""));
+            let _ = write!(
+                self.body,
+                "<g clip-path=\"url(#{clip})\"><path d=\"{}\"{}{}/></g>",
+                shadow_path.to_svg(),
+                color_attr("fill", color),
+                filter
+            );
+        }
+    }
+
+    fn filter_from_ops(&mut self, ops_list: &[FilterOp], style: &Style) -> String {
+        let id = self.next_id();
+        let mut def = format!(
+            "<filter id=\"{id}\" filterUnits=\"userSpaceOnUse\" x=\"-100000\" y=\"-100000\" width=\"200000\" height=\"200000\">"
+        );
+        for op in ops_list {
+            match op {
+                FilterOp::Blur(radius) => {
+                    let _ = write!(
+                        def,
+                        "<feGaussianBlur stdDeviation=\"{}\" color-interpolation-filters=\"sRGB\"/>",
+                        radius.value.max(0.0)
+                    );
+                }
+                FilterOp::DropShadow(shadow) => {
+                    let [r, g, b, a] = style.rgba(shadow.color);
+                    let _ = write!(
+                        def,
+                        "<feDropShadow dx=\"{}\" dy=\"{}\" stdDeviation=\"{}\" flood-color=\"#{r:02x}{g:02x}{b:02x}\" flood-opacity=\"{}\" color-interpolation-filters=\"sRGB\"/>",
+                        shadow.x.value,
+                        shadow.y.value,
+                        shadow.blur.value.max(0.0) * 0.5,
+                        f64::from(a) / 255.0
+                    );
+                }
+                FilterOp::Opacity(amount) => {
+                    let _ = write!(
+                        def,
+                        "<feComponentTransfer color-interpolation-filters=\"sRGB\"><feFuncA type=\"linear\" slope=\"{}\" intercept=\"0\"/></feComponentTransfer>",
+                        amount.clamp(0.0, 1.0)
+                    );
+                }
+                other => {
+                    if let Some(matrix) = filter_matrix(other) {
+                        let values: Vec<String> =
+                            matrix.iter().map(|value| format!("{value}")).collect();
+                        let _ = write!(
+                            def,
+                            "<feColorMatrix type=\"matrix\" values=\"{}\" color-interpolation-filters=\"sRGB\"/>",
+                            values.join(" ")
+                        );
+                    }
+                }
+            }
+        }
+        def.push_str("</filter>");
+        self.defs.push_str(&def);
+        id
     }
 }
 
@@ -1599,9 +2339,7 @@ fn shape_path(
         Cubic([f64; 2]),
     }
     let mut last = Last::None;
-    let control = |control: &crate::style::ShapeControl,
-                   start: [f64; 2],
-                   end: [f64; 2]| {
+    let control = |control: &crate::style::ShapeControl, start: [f64; 2], end: [f64; 2]| {
         let p = point(&control.point);
         let base = match control.base {
             ShapeBase::Origin => [0.0, 0.0],
@@ -1709,9 +2447,7 @@ fn shape_path(
                     }
                     Last::Cubic(previous) => {
                         let first = [2.0 * cur[0] - previous[0], 2.0 * cur[1] - previous[1]];
-                        let second = given
-                            .as_ref()
-                            .map_or(end, |given| control(given, cur, end));
+                        let second = given.as_ref().map_or(end, |given| control(given, cur, end));
                         let _ = write!(
                             d,
                             " C {} {} {} {} {} {}",
@@ -1744,7 +2480,8 @@ fn shape_path(
                 let (rx, ry) = if *two_radii {
                     (radii[0].of(width).abs(), radii[1].of(height).abs())
                 } else {
-                    let direction = (width * width + height * height).sqrt() / std::f64::consts::SQRT_2;
+                    let direction =
+                        (width * width + height * height).sqrt() / std::f64::consts::SQRT_2;
                     let radius = radii[0].of(direction).abs();
                     (radius, radius)
                 };
@@ -1769,7 +2506,10 @@ fn shape_path(
             }
         }
     }
-    BezPath::from_svg(&d).ok().filter(BezPath::is_finite).unwrap_or_default()
+    BezPath::from_svg(&d)
+        .ok()
+        .filter(BezPath::is_finite)
+        .unwrap_or_default()
 }
 
 /// What `clip-path` leaves of a box, in its coordinates.

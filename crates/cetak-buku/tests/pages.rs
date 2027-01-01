@@ -486,13 +486,6 @@ fn a_page_says_what_it_cannot_draw() {
             "<svg viewBox=\"0 0 9 9\"><text>一</text></svg>",
             "bold or slanted text with a font that has no such letters in an SVG",
         ),
-        (
-            "",
-            "<svg viewBox=\"0 0 20 20\"><foreignObject width=\"10\" height=\"10\">\
-             <div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"width:100%;height:100%;\
-             background:linear-gradient(red,blue)\"/></foreignObject></svg>",
-            "a gradient or tiled background in <foreignObject>",
-        ),
         ("", "<video/>", "the element in <video>"),
         ("", "<img src=\"none.png\"/>", "the image none.png"),
         ("@import 'none.css';", "", "the style sheet none.css"),
@@ -748,6 +741,32 @@ fn an_svg_switch_takes_the_first_child_whose_needs_are_met() {
                 <rect width=\"20\" height=\"20\" fill=\"lime\" requiredExtensions=\"http://www.w3.org/1998/Math/MathML\"/>",
         GREEN,
     );
+}
+
+#[test]
+fn an_svg_foreign_object_draws_css_effects() {
+    let css = "svg { display: block }";
+    let body = "<svg viewBox=\"0 0 100 100\">\
+        <foreignObject x=\"10\" y=\"10\" width=\"70\" height=\"20\">\
+        <div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"width:100%;height:100%;\
+        background:linear-gradient(to right,red,blue)\"></div></foreignObject>\
+        <foreignObject x=\"10\" y=\"40\" width=\"50\" height=\"25\">\
+        <div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"width:30px;height:20px;\
+        background:#fc8;box-shadow:4px 4px 0 #000\"></div></foreignObject>\
+        <foreignObject x=\"55\" y=\"40\" width=\"40\" height=\"30\">\
+        <div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"width:100%;height:100%;\
+        background:#3c6;mask-image:linear-gradient(to right,black,transparent)\"></div></foreignObject>\
+        </svg>";
+    let image = draw(css, body).unwrap().image().unwrap();
+    let left = color(&image, 12, 18);
+    let right = color(&image, 78, 18);
+    assert!(left[0] > 150 && left[2] < 120, "{left:?}");
+    assert!(right[2] > 150 && right[0] < 120, "{right:?}");
+    assert_eq!(color(&image, 42, 55), [0, 0, 0]);
+    let shown = color(&image, 58, 55);
+    let hidden = color(&image, 93, 55);
+    assert!(shown[1] > 150 && shown[0] < 100, "{shown:?}");
+    assert!(hidden[1] > 240 && hidden[0] > 240, "{hidden:?}");
 }
 
 #[test]

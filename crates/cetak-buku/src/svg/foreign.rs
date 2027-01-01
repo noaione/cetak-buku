@@ -327,7 +327,13 @@ fn layout_foreign(
                 continue;
             }
         }
-        let markup = paint::svg_fragment(&page, &layout.bg_images, prefix, "<foreignObject>")?;
+        let markup = paint::svg_fragment(
+            &page,
+            &layout.bg_images,
+            &layout.images,
+            prefix,
+            "<foreignObject>",
+        )?;
         let mut found = paint::words(&page);
         for word in &mut found {
             word.x += at.0;

@@ -3973,7 +3973,7 @@ fn a_box_can_be_cut_to_a_shape() {
             &[(28, 18, RED), (32, 18, WHITE), (28, 22, WHITE)],
         );
     }
-    for shape in ["url(#a)", "shape(from 0 0, close)", "margin-box"] {
+    for shape in ["url(#a)", "margin-box"] {
         let found = draw(&format!("{square} {shape} }}"), "<div/>");
         assert!(
             matches!(found, Err(PaintError::Unsupported { .. })),

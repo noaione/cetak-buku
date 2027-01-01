@@ -63,6 +63,7 @@ mark { background-color: #ffff00; color: #000000 }
 center { text-align: center }
 :link { color: #0000ee; text-decoration: underline }
 svg { overflow: hidden }
+iframe { border: 2px inset }
 
 math { display: inline math }
 math[display="block"] { display: block math }

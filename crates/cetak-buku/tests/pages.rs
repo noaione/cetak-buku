@@ -71,6 +71,7 @@ fn draw_as(view: &str, css: &str, body: &str) -> Result<Page, PaintError> {
             "a.svg" => format!("<?xml version=\"1.0\"?>\n{SVG}").into_bytes(),
             "clip.svg" => b"<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><clipPath id=\"half\" transform=\"translate(10 0)\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"40\"/></clipPath><clipPath id=\"turned\"><rect x=\"0\" y=\"0\" width=\"40\" height=\"20\" transform=\"rotate(90 20 20)\"/></clipPath></defs></svg>".to_vec(),
             "filter.svg" => b"<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><filter id=\"gray\"><feColorMatrix type=\"saturate\" values=\"0\"/></filter></defs></svg>".to_vec(),
+            "loop.html" => b"<iframe xmlns=\"http://www.w3.org/1999/xhtml\" src=\"loop.html\"></iframe>".to_vec(),
             "math.otf" => {
                 fs::read(tests().join("../../formulary/fonts/STIXTwoMath-Regular.otf")).ok()?
             }
@@ -5064,6 +5065,38 @@ fn masks_clip_with_alpha_luminance_and_composites() {
          mask: linear-gradient(to right, black 50%, transparent 50%) }",
         "<div/>",
         &places,
+    );
+}
+
+#[test]
+fn an_iframe_is_laid_out_at_its_box_and_can_have_srcdoc() {
+    let css = "body { margin: 0 } iframe { display: block; margin: 5px; width: 40px; height: 20px; \
+        background: #f9c }";
+    let srcdoc = "<iframe srcdoc=\"&lt;body xmlns='http://www.w3.org/1999/xhtml' style='margin:0'&gt;\
+        &lt;div style='width:30px;height:10px;background:red'&gt;&lt;/div&gt;&lt;/body&gt;\"></iframe>";
+    let image = draw_as("width=100,height=100", css, srcdoc)
+        .unwrap()
+        .image()
+        .unwrap();
+    let pink = [255, 153, 204];
+    assert_eq!(color(&image, 35, 12), RED);
+    assert_eq!(color(&image, 45, 12), pink);
+    assert_eq!(color(&image, 50, 12), WHITE);
+    // A frame without a source is transparent, so the background of its element shows.
+    let image = draw_as("width=100,height=100", css, "<iframe></iframe>")
+        .unwrap()
+        .image()
+        .unwrap();
+    assert_eq!(color(&image, 20, 15), pink);
+    let error = draw(
+        "body { margin: 0 } iframe { display: block }",
+        "<iframe src=\"loop.html\"></iframe>",
+    )
+    .err()
+    .unwrap();
+    assert!(
+        matches!(error, PaintError::Unsupported { ref what, .. } if what.contains("iframes")),
+        "{error}"
     );
 }
 

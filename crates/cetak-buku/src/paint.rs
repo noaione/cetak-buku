@@ -1400,6 +1400,7 @@ pub fn draw(
     files: &Files,
     (library, spare): (&dyn Images, &Spare),
     scale: Scale,
+    transparent: bool,
 ) -> Result<Drawn, PaintError> {
     let mut ops = ops(page, bg_images);
     let Plan {
@@ -1418,7 +1419,7 @@ pub fn draw(
             },
             (size, spare),
             view,
-            under.is_none(),
+            under.is_none() && !transparent,
         )?)
     };
     Ok(Drawn { under, over })

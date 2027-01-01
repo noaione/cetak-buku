@@ -502,9 +502,12 @@ pub struct Around<'a> {
     pub flows: bool,
     /// `::first-line` styles keyed by block element node.
     pub first_lines: &'a HashMap<usize, Rc<Style>>,
-    /// Rendered pixels of each `iframe`, keyed by its `src`.
-    pub frames: &'a HashMap<String, crate::pixels::Pixels>,
+    /// Draws the content of an `iframe`, from its `src` and `srcdoc`, at a CSS size.
+    pub frame: Option<&'a Frame<'a>>,
 }
+
+/// Draws the content of an `iframe`.
+pub type Frame<'a> = dyn Fn(&str, &str, f64, f64) -> Result<crate::pixels::Pixels, PaintError> + 'a;
 
 /// What a file that is an image has in it.
 #[derive(Clone)]
@@ -6894,10 +6897,15 @@ impl<'a> Layout<'a> {
                 }
             } else if element.name == "iframe" {
                 let src = element.get("src").unwrap_or_default();
-                let pixels =
-                    self.book.frames.get(src).cloned().ok_or_else(|| {
-                        PaintError::File(format!("the frame {src} has no rendering"))
-                    })?;
+                let srcdoc = element.get("srcdoc").unwrap_or_default();
+                let pixels = match self.book.frame {
+                    Some(frame) => frame(src, srcdoc, area.width, area.height)?,
+                    None => {
+                        return Err(PaintError::File(format!(
+                            "the frame {src} has no rendering"
+                        )));
+                    }
+                };
                 let image = self.images.len();
                 self.images.push((src.to_owned(), Arc::new(Drawn(pixels))));
                 pieces.push(Piece::Picture(Picture {

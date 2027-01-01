@@ -10,7 +10,6 @@ use crate::doc::{Document, Element, Kind};
 use crate::font::TextKind;
 use crate::layout::{self, Around, Fragment, Layout};
 use crate::paint;
-use crate::pixels::Pixels;
 use crate::style::{self, FontUnit, Style};
 use crate::svg::Book;
 use crate::{PaintError, Word};
@@ -290,7 +289,6 @@ fn layout_foreign(
     let base_document = style::generate(document, &rules);
     let has_containers = rules.iter().any(|rule| !rule.containers.is_empty());
     let mut containers: HashMap<usize, (f64, f64)> = HashMap::new();
-    let frames: HashMap<String, Pixels> = HashMap::new();
     for pass in 0..5 {
         let mut document = base_document.clone();
         let mut styles =
@@ -316,7 +314,7 @@ fn layout_foreign(
             language,
             flows: false,
             first_lines: &first_lines,
-            frames: &frames,
+            frame: None,
         };
         let mut layout = Layout::new(&document, &styles, &tables, around, view);
         let page = layout.page()?;

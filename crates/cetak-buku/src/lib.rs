@@ -46,7 +46,7 @@ pub use crate::paint::{MAX_SIDE, Scale};
 pub use crate::pixels::{Flat, Images, Picture, Pixels, Under};
 
 use crate::css::{FontFace, Item, Rule};
-use crate::doc::Document;
+use crate::doc::{Document, Kind};
 use crate::font::{Fonts, TextKind};
 use crate::layout::{Around, Fragment, Layout};
 use crate::pixels::Loaded;
@@ -220,22 +220,30 @@ impl Painter {
         files: &Files,
         options: Options,
     ) -> Result<Page, PaintError> {
-        self.lay_out(path, text, files, options.view, |page, images, bg| {
-            let drawn = paint::draw(
-                page,
-                images,
-                bg,
-                files,
-                (&*self.images, &self.spare),
-                options.scale,
-            )?;
-            Ok(Page {
-                under: drawn.under,
-                over: drawn.over,
-                view: paint::size_on_page(page),
-                words: paint::words(page),
-            })
-        })
+        self.lay_out(
+            path,
+            text,
+            files,
+            options.view,
+            options.scale,
+            |page, images, bg| {
+                let drawn = paint::draw(
+                    page,
+                    images,
+                    bg,
+                    files,
+                    (&*self.images, &self.spare),
+                    options.scale,
+                    false,
+                )?;
+                Ok(Page {
+                    under: drawn.under,
+                    over: drawn.over,
+                    view: paint::size_on_page(page),
+                    words: paint::words(page),
+                })
+            },
+        )
     }
 
     /// Gives the memory of a page back that is not needed anymore, such as that of [`Flat`]. The next page is
@@ -252,9 +260,14 @@ impl Painter {
         files: &Files,
         options: Options,
     ) -> Result<(u32, u32), PaintError> {
-        self.lay_out(path, text, files, options.view, |page, images, bg| {
-            paint::size(page, images, bg, options.scale)
-        })
+        self.lay_out(
+            path,
+            text,
+            files,
+            options.view,
+            options.scale,
+            |page, images, bg| paint::size(page, images, bg, options.scale),
+        )
     }
 
     /// The path of the image that a page shows and nothing else, if it has one.
@@ -265,9 +278,14 @@ impl Painter {
         files: &Files,
         options: Options,
     ) -> Result<Option<String>, PaintError> {
-        self.lay_out(path, text, files, options.view, |page, images, bg| {
-            paint::only_image(page, images, bg, options.scale)
-        })
+        self.lay_out(
+            path,
+            text,
+            files,
+            options.view,
+            options.scale,
+            |page, images, bg| paint::only_image(page, images, bg, options.scale),
+        )
     }
 
     /// How many pages a document needs whose text flows.
@@ -278,7 +296,14 @@ impl Painter {
         files: &Files,
         paper: &Paper,
     ) -> Result<usize, PaintError> {
-        self.flow(path, text, files, paper, |_, _, _, parts| Ok(parts.len()))
+        self.flow(
+            path,
+            text,
+            files,
+            paper,
+            Scale::Times(paper.dpi / 96.0),
+            |_, _, _, parts| Ok(parts.len()),
+        )
     }
 
     /// Draws the pages of a document whose text flows, if `wants` says so for their number in it.
@@ -294,27 +319,34 @@ impl Painter {
         let (view, _, margin) = paper.views();
         let library = (&*self.images, &self.spare);
         let scale = Scale::Width(paper.size.0);
-        self.flow(path, text, files, paper, |column, images, bg, parts| {
-            let whole = match column.style.is_vertical() {
-                true => (view.1, view.0),
-                false => view,
-            };
-            for (number, &part) in parts.iter().enumerate() {
-                if !wants(number) {
-                    continue;
-                }
-                let page = pages::page(column, part, whole, (margin, margin));
-                let drawn = paint::draw(&page, images, bg, files, library, scale)?;
-                let page = Page {
-                    under: drawn.under,
-                    over: drawn.over,
-                    view,
-                    words: paint::words(&page),
+        self.flow(
+            path,
+            text,
+            files,
+            paper,
+            Scale::Width(paper.size.0),
+            |column, images, bg, parts| {
+                let whole = match column.style.is_vertical() {
+                    true => (view.1, view.0),
+                    false => view,
                 };
-                done(number, page)?;
-            }
-            Ok(())
-        })
+                for (number, &part) in parts.iter().enumerate() {
+                    if !wants(number) {
+                        continue;
+                    }
+                    let page = pages::page(column, part, whole, (margin, margin));
+                    let drawn = paint::draw(&page, images, bg, files, library, scale, false)?;
+                    let page = Page {
+                        under: drawn.under,
+                        over: drawn.over,
+                        view,
+                        words: paint::words(&page),
+                    };
+                    done(number, page)?;
+                }
+                Ok(())
+            },
+        )
     }
 
     fn flow<T>(
@@ -323,6 +355,7 @@ impl Painter {
         text: &str,
         files: &Files,
         paper: &Paper,
+        scale: Scale,
         work: impl FnOnce(&Fragment, &[Loaded], &paint::BgMap, &[pages::Part]) -> Result<T, PaintError>,
     ) -> Result<T, PaintError> {
         let document = Document::read(text)?;
@@ -335,6 +368,7 @@ impl Painter {
             view,
             flows,
             0,
+            scale,
             |column, images, bg| {
                 work(
                     column,
@@ -352,58 +386,87 @@ impl Painter {
         text: &str,
         files: &Files,
         view: Option<(f64, f64)>,
+        scale: Scale,
         work: impl FnOnce(&Fragment, &[Loaded], &paint::BgMap) -> Result<T, PaintError>,
     ) -> Result<T, PaintError> {
         let document = Document::read(text)?;
         let view = viewport(&document).or(view).ok_or(PaintError::NoSize)?;
-        self.lay_out_as(path, document, files, view, None, 0, work)
+        self.lay_out_as(path, document, files, view, None, 0, scale, work)
     }
 
     /// Draws another document for an `iframe`, already cut to its viewport.
+    #[allow(clippy::too_many_arguments)]
     fn frame_pixels(
         &self,
         path: &str,
         files: &Files,
         src: &str,
+        srcdoc: &str,
         width: f64,
         height: f64,
+        scale: f64,
         depth: usize,
     ) -> Result<Pixels, PaintError> {
-        let (link, fragment) = src.split_once('#').unwrap_or((src, ""));
-        let file = open(files, path, link)
-            .ok_or_else(|| PaintError::File(format!("the frame {src} cannot be read")))?;
-        let text = String::from_utf8_lossy(&file.data).into_owned();
-        let document = Document::read(&text)?;
-        let inner_path = file.path.clone();
+        let width_px = (width.max(0.0) * scale).floor().max(1.0) as usize;
+        let height_px = (height.max(0.0) * scale).floor().max(1.0) as usize;
+        let blank = || Pixels {
+            data: vec![0; width_px * height_px * 4],
+            size: (width_px as u32, height_px as u32),
+        };
+        if srcdoc.is_empty() && src.is_empty() {
+            return Ok(blank());
+        }
+        let (document, inner_path, fragment) = if !srcdoc.is_empty() {
+            let document = Document::read(srcdoc)?;
+            let document = if document
+                .element(0)
+                .is_some_and(|root| root.name.eq_ignore_ascii_case("html"))
+            {
+                document
+            } else {
+                let mut markup =
+                    String::from("<html xmlns=\"http://www.w3.org/1999/xhtml\"><body>");
+                write_markup(&document, 0, &mut markup);
+                markup.push_str("</body></html>");
+                Document::read(&markup)?
+            };
+            (document, path.to_owned(), "")
+        } else {
+            let (link, fragment) = src.split_once('#').unwrap_or((src, ""));
+            let file = open(files, path, link)
+                .ok_or_else(|| PaintError::File(format!("the frame {src} cannot be read")))?;
+            let text = String::from_utf8_lossy(&file.data).into_owned();
+            (Document::read(&text)?, file.path, fragment)
+        };
         let offset = if fragment.is_empty() {
             0.0
         } else {
             let target = (0..document.nodes.len()).find(|&at| {
                 document.element(at).and_then(|element| element.get("id")) == Some(fragment)
             });
-            let Some(target) = target else {
-                return Ok(Pixels {
-                    data: vec![255; (width.max(1.0) as usize) * (height.max(1.0) as usize) * 4],
-                    size: (width.max(1.0) as u32, height.max(1.0) as u32),
-                });
-            };
-            let mut ancestors = HashSet::new();
-            let mut at = Some(target);
-            while let Some(cur) = at {
-                ancestors.insert(cur);
-                at = document.nodes[cur].parent;
+            match target {
+                None => 0.0,
+                Some(target) => {
+                    let mut ancestors = HashSet::new();
+                    let mut at = Some(target);
+                    while let Some(cur) = at {
+                        ancestors.insert(cur);
+                        at = document.nodes[cur].parent;
+                    }
+                    self.lay_out_as(
+                        &inner_path,
+                        document.clone(),
+                        files,
+                        (width, height),
+                        None,
+                        depth,
+                        Scale::Times(scale),
+                        |page, _, _| Ok(frame_node_y(page, &ancestors).unwrap_or(0.0)),
+                    )?
+                }
             }
-            self.lay_out_as(
-                &inner_path,
-                document.clone(),
-                files,
-                (width, height),
-                None,
-                depth,
-                |page, _, _| Ok(frame_node_y(page, &ancestors).unwrap_or(0.0)),
-            )?
         };
-        let top = offset.max(0.0).round();
+        let top = offset.max(0.0);
         let full_height = height + top;
         let drawn = self.lay_out_as(
             &inner_path,
@@ -412,6 +475,7 @@ impl Painter {
             (width, full_height),
             None,
             depth,
+            Scale::Times(scale),
             |page, images, bg| {
                 paint::draw(
                     page,
@@ -419,22 +483,18 @@ impl Painter {
                     bg,
                     files,
                     (&*self.images, &self.spare),
-                    Scale::Times(1.0),
+                    Scale::Times(scale),
+                    true,
                 )
                 .map(|drawn| drawn.over)
             },
         )?;
-        let width_px = width.max(1.0) as usize;
-        let height_px = height.max(1.0) as usize;
-        let top_px = top as usize;
+        let top_px = (top * scale).round() as usize;
         let Some(pixels) = drawn else {
-            return Ok(Pixels {
-                data: vec![255; width_px * height_px * 4],
-                size: (width_px as u32, height_px as u32),
-            });
+            return Ok(blank());
         };
         let stride = pixels.size.0 as usize * 4;
-        let mut data = vec![255; width_px * height_px * 4];
+        let mut data = vec![0; width_px * height_px * 4];
         for row in 0..height_px {
             let from = top_px + row;
             if from >= pixels.size.1 as usize {
@@ -444,7 +504,6 @@ impl Painter {
             data[row * width_px * 4..row * width_px * 4 + width_here * 4]
                 .copy_from_slice(&pixels.data[from * stride..from * stride + width_here * 4]);
         }
-        let _ = stride;
         Ok(Pixels {
             data,
             size: (width_px as u32, height_px as u32),
@@ -461,6 +520,7 @@ impl Painter {
         view: (f64, f64),
         inside: Option<(f64, f64)>,
         depth: usize,
+        scale: Scale,
         work: impl FnOnce(&Fragment, &[Loaded], &paint::BgMap) -> Result<T, PaintError>,
     ) -> Result<T, PaintError> {
         let mut sheets = Sheets {
@@ -477,33 +537,6 @@ impl Painter {
         }
         sheets.of_document(&document, path)?;
         let base_document = style::generate(document, &sheets.rules);
-        let mut frames = HashMap::new();
-        if depth < 4 {
-            for at in 0..base_document.nodes.len() {
-                let Some(element) = base_document.element(at) else {
-                    continue;
-                };
-                if element.name != "iframe" {
-                    continue;
-                }
-                let src = element.get("src").unwrap_or_default();
-                if src.is_empty() {
-                    continue;
-                }
-                let side = |name: &str, fallback: f64| {
-                    element
-                        .get(name)
-                        .and_then(|one| {
-                            one.trim().trim_end_matches("px").trim().parse::<f64>().ok()
-                        })
-                        .unwrap_or(fallback)
-                };
-                let width = side("width", 300.0).max(0.0);
-                let height = side("height", 150.0).max(0.0);
-                let pixels = self.frame_pixels(path, files, src, width, height, depth + 1)?;
-                frames.insert(src.to_owned(), pixels);
-            }
-        }
         let measure = |document: &Document, node: usize, unit: FontUnit, style: &Style| {
             let kind = TextKind {
                 language: document.language(node).unwrap_or(&self.language),
@@ -568,6 +601,34 @@ impl Painter {
                 &measure,
             );
             let tables = layout::table::tables(document, &mut styles)?;
+            let (width, height) = room;
+            let view = if vertical {
+                (height, width)
+            } else {
+                (width, height)
+            };
+            let frame_scale = match scale {
+                Scale::Times(times) => times,
+                Scale::Width(pixels) => f64::from(pixels) / if vertical { view.1 } else { view.0 },
+            };
+            let frame = |src: &str, srcdoc: &str, width: f64, height: f64| {
+                if depth >= 4 {
+                    return Err(PaintError::Unsupported {
+                        what: "iframes inside each other more than 4 times".into(),
+                        element: "<iframe>".into(),
+                    });
+                }
+                self.frame_pixels(
+                    path,
+                    files,
+                    src,
+                    srcdoc,
+                    width,
+                    height,
+                    frame_scale,
+                    depth + 1,
+                )
+            };
             let book = Around {
                 faces: &sheets.faces,
                 css: &sheets.css,
@@ -578,13 +639,7 @@ impl Painter {
                 language: &self.language,
                 flows: inside.is_some(),
                 first_lines: &first_lines,
-                frames: &frames,
-            };
-            let (width, height) = room;
-            let view = if vertical {
-                (height, width)
-            } else {
-                (width, height)
+                frame: Some(&frame),
             };
             let mut layout = Layout::new(document, &styles, &tables, book, view);
             let mut page = match inside {
@@ -650,6 +705,34 @@ fn viewport(document: &Document) -> Option<(f64, f64)> {
         digits.parse::<f64>().ok()
     };
     side("width").zip(side("height")).filter(is_size)
+}
+
+fn write_markup(document: &Document, at: usize, out: &mut String) {
+    match &document.nodes[at].kind {
+        Kind::Text(text) => out.push_str(&quick_xml::escape::escape(text)),
+        Kind::Element(element) => {
+            out.push('<');
+            out.push_str(&element.name);
+            for (name, value) in &element.attributes {
+                out.push(' ');
+                out.push_str(name);
+                out.push_str("=\"");
+                out.push_str(&quick_xml::escape::escape(value));
+                out.push('"');
+            }
+            if document.nodes[at].children.is_empty() {
+                out.push_str("/>");
+            } else {
+                out.push('>');
+                for &child in &document.nodes[at].children {
+                    write_markup(document, child, out);
+                }
+                out.push_str("</");
+                out.push_str(&element.name);
+                out.push('>');
+            }
+        }
+    }
 }
 
 fn frame_node_y(fragment: &layout::Fragment, targets: &HashSet<usize>) -> Option<f64> {

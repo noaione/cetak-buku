@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::families::{JAPANESE, KOREAN, SIMPLIFIED, TRADITIONAL, of_language};
@@ -1072,6 +1073,59 @@ impl Fonts {
 /// The glyph face, MATH face and CSS stack for a math element.
 type MathFaces = (Arc<Face>, Arc<Face>, Vec<Arc<Face>>);
 
+/// The font part of a style, without the `Rc` values that `usvg`'s resolver cannot hold.
+#[derive(Clone)]
+struct FaceStyle {
+    families: Vec<String>,
+    weight: u16,
+    style: FontStyle,
+}
+
+impl FaceStyle {
+    fn of(font: &usvg::Font) -> Self {
+        let name = |family: &FontFamily| match family {
+            FontFamily::Serif => "serif".to_owned(),
+            FontFamily::SansSerif => "sans-serif".to_owned(),
+            FontFamily::Cursive => "cursive".to_owned(),
+            FontFamily::Fantasy => "fantasy".to_owned(),
+            FontFamily::Monospace => "monospace".to_owned(),
+            FontFamily::Named(name) => name.clone(),
+        };
+        Self {
+            families: font.families().iter().map(name).collect(),
+            weight: font.weight(),
+            style: match font.style() {
+                usvg::FontStyle::Normal => FontStyle::Normal,
+                usvg::FontStyle::Italic => FontStyle::Italic,
+                usvg::FontStyle::Oblique => FontStyle::Oblique,
+            },
+        }
+    }
+
+    fn to_style(&self) -> Style {
+        Style {
+            font_family: self.families.clone().into(),
+            font_weight: self.weight,
+            font_style: self.style,
+            ..Style::default()
+        }
+    }
+}
+
+/// A part of an SVG text that one font can draw, with made small capitals when needed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SplitRun {
+    /// What to write, with letters made large for small capitals.
+    pub text: String,
+    /// The private family name that chooses its font, if it is not the first one.
+    pub family: Option<String>,
+    /// Whether it is made from the large letters of the font, at a smaller size.
+    pub small: bool,
+    /// Its bytes in the text that it came from.
+    pub from: usize,
+    pub to: usize,
+}
+
 /// The fonts for the text of an SVG, which are those that the same text would have on a page.
 pub struct Chosen<'a> {
     fonts: &'a Fonts,
@@ -1080,6 +1134,10 @@ pub struct Chosen<'a> {
     text: TextKind<'a>,
     /// By their keys.
     all: Mutex<Vec<Arc<Face>>>,
+    /// Private family names that choose one face, with the style that it came from.
+    pseudo: Mutex<HashMap<String, (FontKey, FaceStyle)>>,
+    /// Whether the second pass has already chosen a face for every character.
+    no_fallback: AtomicBool,
     /// `usvg` leaves out a text without a font, which a page has to say.
     problem: Mutex<Option<PaintError>>,
 }
@@ -1097,6 +1155,8 @@ impl<'a> Chosen<'a> {
             files,
             text,
             all: Mutex::default(),
+            pseudo: Mutex::default(),
+            no_fallback: AtomicBool::new(false),
             problem: Mutex::default(),
         }
     }
@@ -1138,16 +1198,141 @@ impl<'a> Chosen<'a> {
             Stack::new()
         })
     }
+
+    fn pseudo_of(&self, font: &usvg::Font) -> Option<(FontKey, FaceStyle)> {
+        for family in font.families() {
+            let FontFamily::Named(name) = family else {
+                continue;
+            };
+            if !name.starts_with("__cetak_face_") {
+                continue;
+            }
+            if let Some(found) = lock(&self.pseudo).get(name) {
+                return Some(found.clone());
+            }
+        }
+        None
+    }
+
+    fn style_of(&self, font: &usvg::Font) -> Style {
+        self.pseudo_of(font)
+            .map_or_else(|| style_of(font), |(_, style)| style.to_style())
+    }
+
+    /// Stops `usvg` from replacing a whole text chunk with one fallback face.
+    pub fn stop_fallback(&self) {
+        self.no_fallback.store(true, Ordering::Relaxed);
+    }
+
+    fn pseudo_name(&self, key: FontKey, face_style: &FaceStyle) -> String {
+        let name = format!("__cetak_face_{}", key.0);
+        lock(&self.pseudo).insert(name.clone(), (key, face_style.clone()));
+        name
+    }
+
+    /// Splits an SVG text into the faces that have each of its characters, so that a fallback font
+    /// does not take the letters of another script with it.
+    pub fn split_runs(&self, font: &usvg::Font, text: &str, small_caps: bool) -> Vec<SplitRun> {
+        let face_style = self
+            .pseudo_of(font)
+            .map_or_else(|| FaceStyle::of(font), |(_, style)| style);
+        let style = face_style.to_style();
+        let stack = self.stack(&style);
+        if stack.is_empty() {
+            return vec![SplitRun {
+                text: text.to_owned(),
+                family: None,
+                small: false,
+                from: 0,
+                to: text.len(),
+            }];
+        }
+        let primary = self.key(Arc::clone(&stack[0]));
+        let mut runs: Vec<(FontKey, bool, String, usize, usize)> = Vec::new();
+        let mut last_face: Option<Arc<Face>> = None;
+        for (at, letter) in text.char_indices() {
+            let end = at + letter.len_utf8();
+            let joins = crate::layout::joins(letter);
+            let face = match &last_face {
+                Some(last) if joins => Arc::clone(last),
+                _ => {
+                    let found = stack.iter().find(|face| face.has(letter));
+                    let blank = letter.is_whitespace() || letter.is_control() || joins;
+                    match found {
+                        Some(found) => Arc::clone(found),
+                        None if blank => match &last_face {
+                            Some(last) => Arc::clone(last),
+                            None => Arc::clone(&stack[0]),
+                        },
+                        None => {
+                            if let Some(other) = self.fonts.other(letter, &style, self.text) {
+                                other
+                            } else {
+                                if !letter.is_whitespace() && !letter.is_control() {
+                                    self.say(PaintError::Font(format!(
+                                        "no font has `{letter}` (U+{:04X}) in an SVG",
+                                        u32::from(letter)
+                                    )));
+                                }
+                                Arc::clone(&stack[0])
+                            }
+                        }
+                    }
+                }
+            };
+            last_face = Some(Arc::clone(&face));
+            let key = self.key(Arc::clone(&face));
+            let made = small_caps
+                && letter.is_lowercase()
+                && !face.has_small(letter, Caps::Small).unwrap_or(false);
+            let shown = match made {
+                true => letter.to_uppercase().collect::<String>(),
+                false => letter.to_string(),
+            };
+            let same = runs
+                .last()
+                .is_some_and(|(last_key, last_made, ..)| *last_key == key && *last_made == made);
+            if same {
+                if let Some(last) = runs.last_mut() {
+                    last.2.push_str(&shown);
+                    last.4 = end;
+                }
+            } else {
+                runs.push((key, made, shown, at, end));
+            }
+        }
+        runs.into_iter()
+            .map(|(key, small, text, from, to)| {
+                let family = match key == primary {
+                    true => None,
+                    false => Some(self.pseudo_name(key, &face_style)),
+                };
+                SplitRun {
+                    text,
+                    family,
+                    small,
+                    from,
+                    to,
+                }
+            })
+            .collect()
+    }
 }
 
 impl FontResolver for Chosen<'_> {
     fn select_font(&self, font: &usvg::Font) -> Option<FontKey> {
+        if let Some((key, _)) = self.pseudo_of(font) {
+            return Some(key);
+        }
         let first = self.stack(&style_of(font)).into_iter().next()?;
         Some(self.key(first))
     }
 
     fn select_fallback(&self, letter: char, font: &usvg::Font, _: &[FontKey]) -> Option<FontKey> {
-        let style = style_of(font);
+        if self.no_fallback.load(Ordering::Relaxed) {
+            return None;
+        }
+        let style = self.style_of(font);
         let stack = self.stack(&style).into_iter();
         let mut stack = stack.filter(|face| face.has(letter));
         let other = || self.fonts.other(letter, &style, self.text);
@@ -1174,24 +1359,7 @@ impl FontResolver for Chosen<'_> {
 
 /// What the font of a text in an SVG is on a page.
 fn style_of(font: &usvg::Font) -> Style {
-    let name = |family: &FontFamily| match family {
-        FontFamily::Serif => "serif".to_owned(),
-        FontFamily::SansSerif => "sans-serif".to_owned(),
-        FontFamily::Cursive => "cursive".to_owned(),
-        FontFamily::Fantasy => "fantasy".to_owned(),
-        FontFamily::Monospace => "monospace".to_owned(),
-        FontFamily::Named(name) => name.clone(),
-    };
-    Style {
-        font_family: font.families().iter().map(name).collect(),
-        font_weight: font.weight(),
-        font_style: match font.style() {
-            usvg::FontStyle::Normal => FontStyle::Normal,
-            usvg::FontStyle::Italic => FontStyle::Italic,
-            usvg::FontStyle::Oblique => FontStyle::Oblique,
-        },
-        ..Style::default()
-    }
+    FaceStyle::of(font).to_style()
 }
 
 /// The fonts for a name that stands for a kind of font, in the language of the text.

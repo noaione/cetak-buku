@@ -477,11 +477,6 @@ fn a_page_says_what_it_cannot_draw() {
             "a part of an SVG that is not one in <foreignObject>",
         ),
         (
-            "text { font-variant: small-caps }",
-            "<svg viewBox=\"0 0 9 9\"><text>x</text></svg>",
-            "`font-variant: small-caps` in an SVG",
-        ),
-        (
             "",
             "<svg viewBox=\"0 0 9 9\"><text font-family=\"None of These\">x</text></svg>",
             "`None of These` is not in the book",
@@ -658,6 +653,75 @@ fn an_svg_has_text() {
         "img { display: block }",
         &link,
         &[(20, 32, BLUE), (40, 32, WHITE)],
+    );
+}
+
+#[test]
+fn an_svg_text_takes_a_font_for_each_script() {
+    // The square font has both `a` and `一`, so `usvg` would take it for both if only it covered
+    // the missing one. The `a` stays in Inter, which is shorter than the square.
+    let css = "@font-face { font-family: I; src: url(font.ttf) } \
+               @font-face { font-family: S; src: url(square.ttf) } \
+               svg { display: block } text { font-family: I, S; font-size: 30px; fill: red }";
+    let body = "<svg viewBox=\"0 0 100 100\"><text x=\"5\" y=\"40\">a一</text></svg>";
+    check(css, body, &[(8, 16, WHITE), (30, 16, RED), (30, 42, RED)]);
+}
+
+#[test]
+fn an_svg_text_can_have_small_capitals() {
+    let face = "@font-face { font-family: S; src: url(square.ttf) } \
+                @font-face { font-family: I; src: url(font.ttf) } svg { display: block }";
+    // The square has a small capital for `a`, which is as wide as two letters.
+    let css = format!(
+        "{face} text {{ font-family: S; font-size: 30px; fill: red; font-variant: small-caps }}"
+    );
+    check(
+        &css,
+        "<svg viewBox=\"0 0 100 100\"><text x=\"5\" y=\"40\">a</text></svg>",
+        &[(30, 16, RED)],
+    );
+    // Without one, the large letter is used at 70%.
+    let made = format!(
+        "{face} text {{ font-family: I; font-size: 30px; fill: red; font-variant: small-caps }}"
+    );
+    let plain = format!("{face} text {{ font-family: I; font-size: 21px; fill: red }}");
+    let body = |tag: &str| {
+        format!("<svg viewBox=\"0 0 100 100\"><text x=\"5\" y=\"40\">{tag}</text></svg>")
+    };
+    let one = draw(&made, &body("a")).unwrap().image().unwrap();
+    let other = draw(&plain, &body("A")).unwrap().image().unwrap();
+    assert_eq!(rgb8(&one).0, rgb8(&other).0);
+}
+
+#[test]
+fn an_svg_switch_takes_the_first_child_whose_needs_are_met() {
+    let css = "svg { display: block }";
+    let test = |lang: &str, body: &str, expected: [u8; 3]| {
+        let body =
+            format!("<svg lang=\"{lang}\" viewBox=\"0 0 100 100\"><switch>{body}</switch></svg>");
+        check(css, &body, &[(10, 10, expected)]);
+    };
+    // Features that are not there, and the language of the text.
+    test(
+        "en",
+        "<rect width=\"20\" height=\"20\" fill=\"red\" requiredFeatures=\"urn:x\"/>\
+                <rect width=\"20\" height=\"20\" fill=\"blue\" systemLanguage=\"en-US\"/>\
+                <rect width=\"20\" height=\"20\" fill=\"lime\" systemLanguage=\"ja\"/>",
+        BLUE,
+    ); // `en` is the start of `en-US`.
+    test(
+        "ja",
+        "<rect width=\"20\" height=\"20\" fill=\"red\" requiredFeatures=\"urn:x\"/>\
+                <rect width=\"20\" height=\"20\" fill=\"blue\" systemLanguage=\"en\"/>\
+                <rect width=\"20\" height=\"20\" fill=\"lime\" systemLanguage=\"ja\"/>",
+        GREEN,
+    );
+    // An extension that we draw, and one that we do not.
+    test(
+        "en",
+        "<rect width=\"20\" height=\"20\" fill=\"red\" requiredExtensions=\"urn:x\"/>\
+                <rect width=\"20\" height=\"20\" fill=\"lime\" requiredExtensions=\"http://www.w3.org/1998/Math/MathML\"/>",
+        GREEN,
     );
 }
 

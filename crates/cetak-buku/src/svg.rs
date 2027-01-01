@@ -1,5 +1,6 @@
 //! Draws an SVG: `usvg` makes it simple, and this puts the paths and images that are left on a page.
 
+use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -15,7 +16,7 @@ use vello_cpu::{Image as Brush, ImageSource, Mask, Pixmap, RenderContext, Resour
 
 use crate::css::{self, FontFace, Item};
 use crate::doc::{Document, Kind};
-use crate::font::{Chosen, Fonts, TextKind};
+use crate::font::{Chosen, Fonts, SplitRun, TextKind};
 use crate::paint::pixmap;
 use crate::pixels::{Images, Pixels};
 use crate::style::{Caps, FontStyle, Style};
@@ -49,9 +50,8 @@ impl Svg {
         (css, faces): (&str, &[FontFace]),
         book: Book,
     ) -> Result<Self, PaintError> {
-        let mut text = String::new();
-        write_node(document, node, Some((size, inherited(style))), &mut text)?;
-        read(&text, (css, faces), path, book, 0).map(Self)
+        let first = Some((size, inherited(style)));
+        read_node(document, node, first, (css, faces), path, book, 0).map(Self)
     }
 
     /// The document at `path`, which is an SVG of its own.
@@ -104,8 +104,6 @@ fn of_file(
     book: Book,
     depth: usize,
 ) -> Result<Tree, PaintError> {
-    let mut text = String::new();
-    write_node(document, 0, Some((size, Vec::new())), &mut text)?;
     // `usvg` reads the rules in it, but not the ones for fonts.
     let mut faces = Vec::new();
     for at in 0..document.nodes.len() {
@@ -117,7 +115,8 @@ fn of_file(
             }));
         }
     }
-    read(&text, ("", &faces), path, book, depth)
+    let first = Some((size, Vec::new()));
+    read_node(document, 0, first, ("", &faces), path, book, depth)
 }
 
 /// What an `svg` has from the elements around it, as its attributes.
@@ -161,16 +160,64 @@ fn inherited(style: &Style) -> Vec<(&'static str, String)> {
 /// The size of the outer `svg`, and the attributes that it gets if it does not have them.
 type First = ((f64, f64), Vec<(&'static str, String)>);
 
+/// How `write_node` writes: with IDs for `usvg` to tell texts apart, and the runs of a second pass.
+#[derive(Clone, Copy, Default)]
+struct WriteMode<'a> {
+    ids: bool,
+    splits: Option<&'a HashMap<usize, Vec<SplitRun>>>,
+}
+
+fn text_id(document: &Document, node: usize) -> String {
+    let own = document
+        .element(node)
+        .and_then(|element| element.get("id"))
+        .filter(|id| !id.is_empty());
+    own.map_or_else(|| format!("__cetak_text_{node}"), str::to_owned)
+}
+
+/// Whether every extension in a `requiredExtensions` list is one that we can draw.
+fn extensions_supported(value: &str) -> bool {
+    let mut any = false;
+    for token in value.split_whitespace() {
+        any = true;
+        if token != "http://www.w3.org/1998/Math/MathML" {
+            return false;
+        }
+    }
+    any
+}
+
 fn write_node(
     document: &Document,
     node: usize,
     first: Option<First>,
     out: &mut String,
+    mode: WriteMode,
 ) -> Result<(), PaintError> {
     let element = match &document.nodes[node].kind {
         Kind::Element(element) => element,
         Kind::Text(text) => {
-            out.push_str(&quick_xml::escape::escape(text.as_str()));
+            match mode.splits.and_then(|all| all.get(&node)) {
+                Some(runs) => {
+                    for run in runs {
+                        out.push_str("<tspan");
+                        if let Some(family) = &run.family {
+                            let _ = write!(
+                                out,
+                                " font-family=\"{}\"",
+                                quick_xml::escape::escape(family)
+                            );
+                        }
+                        if run.small {
+                            out.push_str(" font-size=\"70%\" font-variant=\"normal\"");
+                        }
+                        out.push('>');
+                        out.push_str(&quick_xml::escape::escape(&run.text));
+                        out.push_str("</tspan>");
+                    }
+                }
+                None => out.push_str(&quick_xml::escape::escape(text.as_str())),
+            }
             return Ok(());
         }
     };
@@ -193,25 +240,6 @@ fn write_node(
         out.push_str("</g>");
         return Ok(());
     }
-    if element.name == "switch" {
-        let chosen = document.nodes[node]
-            .children
-            .iter()
-            .copied()
-            .find(|&child| {
-                let Some(element) = document.element(child) else {
-                    return false;
-                };
-                match element.get("requiredExtensions") {
-                    None => true,
-                    Some(ext) => ext.contains("http://www.w3.org/1998/Math/MathML"),
-                }
-            });
-        if let Some(chosen) = chosen {
-            write_node(document, chosen, None, out)?;
-        }
-        return Ok(());
-    }
     let _ = write!(out, "<{}", element.name);
     let is_first = first.is_some();
     if let Some(((width, height), more)) = first {
@@ -225,12 +253,16 @@ fn write_node(
             }
         }
     }
+    if mode.ids && element.name == "text" && element.get("id").is_none() {
+        let _ = write!(out, " id=\"{}\"", text_id(document, node));
+    }
     for (name, value) in &element.attributes {
         // The size is that of its box, and nothing with another prefix changes how it looks.
         let name = match name.as_str() {
             "width" | "height" if is_first => continue,
             "xmlns" => continue,
             "xlink:href" if element.get("href").is_none() => "href",
+            "requiredExtensions" if extensions_supported(value) => continue,
             "xml:space" => "xml:space",
             name if name.contains(':') => continue,
             name => name,
@@ -240,7 +272,7 @@ fn write_node(
     }
     out.push('>');
     for &child in &document.nodes[node].children {
-        write_node(document, child, None, out)?;
+        write_node(document, child, None, out, mode)?;
     }
     let _ = write!(out, "</{}>", element.name);
     Ok(())
@@ -329,12 +361,52 @@ fn svg_color(value: &str) -> Option<&str> {
     }
 }
 
-fn read(
-    text: &str,
+/// Reads the SVG at `root` of `document`. A text whose characters need more than one font is split
+/// into runs first, because `usvg` would let a fallback font take all of it.
+fn read_node(
+    document: &Document,
+    root: usize,
+    first: Option<First>,
     (css, faces): (&str, &[FontFace]),
     base: &str,
     book: Book,
     depth: usize,
+) -> Result<Tree, PaintError> {
+    let chosen = Chosen::new(book.fonts, faces, book.files, book.text);
+    let mut written = String::new();
+    let mode = WriteMode {
+        ids: true,
+        splits: None,
+    };
+    write_node(document, root, first.clone(), &mut written, mode)?;
+    let tree = parse_text(&written, css, base, book, depth, &chosen)?;
+    let splits = analyze_text(document, &tree, &chosen);
+    let tree = if splits.is_empty() {
+        tree
+    } else {
+        drop(tree);
+        chosen.stop_fallback();
+        written.clear();
+        let mode = WriteMode {
+            ids: true,
+            splits: Some(&splits),
+        };
+        write_node(document, root, first, &mut written, mode)?;
+        parse_text(&written, css, base, book, depth, &chosen)?
+    };
+    if let Some(problem) = chosen.problem() {
+        return Err(problem);
+    }
+    Ok(tree)
+}
+
+fn parse_text(
+    text: &str,
+    css: &str,
+    base: &str,
+    book: Book,
+    depth: usize,
+    chosen: &Chosen,
 ) -> Result<Tree, PaintError> {
     // `usvg` leaves out an image that it cannot read, which a page has to say.
     let problem: Mutex<Option<PaintError>> = Mutex::new(None);
@@ -342,7 +414,6 @@ fn read(
         let mut problem = problem.lock().unwrap_or_else(PoisonError::into_inner);
         problem.get_or_insert(error);
     };
-    let chosen = Chosen::new(book.fonts, faces, book.files, book.text);
     // Not the ones that `usvg` has, as those read files of the computer.
     let mut resolvers = Resolvers::default();
     resolvers.image_href.resolve_string = Box::new(|link, _, _| {
@@ -367,11 +438,32 @@ fn read(
             Some,
         )
     });
-    resolvers.font = &chosen;
+    resolvers.font = chosen;
+    let language = book.text.language.trim();
+    let mut languages = Vec::new();
+    if !language.is_empty() {
+        for tag in [language.to_owned(), language.to_ascii_lowercase()] {
+            if !languages.contains(&tag) {
+                languages.push(tag);
+            }
+        }
+        let primary = language
+            .split('-')
+            .next()
+            .unwrap_or(language)
+            .to_ascii_lowercase();
+        if !languages.contains(&primary) {
+            languages.push(primary);
+        }
+    }
+    if languages.is_empty() {
+        languages.push("en".to_owned());
+    }
     let options = Options {
         // As text on a page without a rule.
         font_family: "serif".into(),
         font_size: 16.0,
+        languages,
         style_sheet: (!css.is_empty()).then(|| css.to_owned()),
         ..Options::default()
     };
@@ -380,10 +472,221 @@ fn read(
     if let Some(problem) = problem.into_inner().unwrap_or_else(PoisonError::into_inner) {
         return Err(problem);
     }
-    if let Some(problem) = chosen.problem() {
-        return Err(problem);
-    }
     tree.map_err(|error| PaintError::Svg(error.to_string()))
+}
+
+/// A part of one text node that one font draws.
+struct TextPiece {
+    text: String,
+    family: Option<String>,
+    small: bool,
+    from: usize,
+    to: usize,
+}
+
+fn gather_text_nodes(
+    document: &Document,
+    node: usize,
+    all: &mut String,
+    out: &mut Vec<(usize, String, usize, usize)>,
+) {
+    for &child in &document.nodes[node].children {
+        match &document.nodes[child].kind {
+            Kind::Text(text) => {
+                let start = all.len();
+                all.push_str(text);
+                out.push((child, text.clone(), start, all.len()));
+            }
+            Kind::Element(_) => gather_text_nodes(document, child, all, out),
+        }
+    }
+}
+
+fn walk_group_texts(group: &Group, visit: &mut dyn FnMut(&usvg::Text)) {
+    for child in group.children() {
+        walk_node_texts(child, visit);
+    }
+}
+
+fn walk_node_texts(node: &Node, visit: &mut dyn FnMut(&usvg::Text)) {
+    if let Node::Text(text) = node {
+        visit(text);
+    }
+    if let Node::Group(group) = node {
+        walk_group_texts(group, visit);
+    }
+    node.subroots(&mut |group: &Group| walk_group_texts(group, visit));
+}
+
+fn push_text_piece(
+    runs: &mut Vec<TextPiece>,
+    text: String,
+    family: Option<String>,
+    small: bool,
+    from: usize,
+    to: usize,
+) {
+    if let Some(last) = runs.last_mut()
+        && last.family == family
+        && last.small == small
+    {
+        last.text.push_str(&text);
+        last.to = to;
+    } else {
+        runs.push(TextPiece {
+            text,
+            family,
+            small,
+            from,
+            to,
+        });
+    }
+}
+
+fn analyze_text(
+    document: &Document,
+    tree: &Tree,
+    chosen: &Chosen,
+) -> HashMap<usize, Vec<SplitRun>> {
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    for at in 0..document.nodes.len() {
+        if document
+            .element(at)
+            .is_some_and(|element| element.name == "text")
+        {
+            ids.entry(text_id(document, at)).or_insert(at);
+        }
+    }
+    let mut splits: HashMap<usize, Vec<SplitRun>> = HashMap::new();
+    let mut visit = |text: &usvg::Text| {
+        let Some(&node) = ids.get(text.id()) else {
+            return;
+        };
+        let mut flat = String::new();
+        let mut nodes: Vec<(usize, String, usize, usize)> = Vec::new();
+        gather_text_nodes(document, node, &mut flat, &mut nodes);
+        if flat.is_empty() {
+            return;
+        }
+        let mut pieces: HashMap<usize, Vec<TextPiece>> = HashMap::new();
+        let mut search = 0;
+        for chunk in text.chunks() {
+            let chunk_text = chunk.text();
+            for span in chunk.spans() {
+                let (start, end) = (span.start(), span.end());
+                if start > end
+                    || end > chunk_text.len()
+                    || !chunk_text.is_char_boundary(start)
+                    || !chunk_text.is_char_boundary(end)
+                {
+                    continue;
+                }
+                let slice = &chunk_text[start..end];
+                let Some(relative) = flat.get(search..).and_then(|rest| rest.find(slice)) else {
+                    continue;
+                };
+                let at = search + relative;
+                search = at + slice.len();
+                let runs = chosen.split_runs(span.font(), slice, span.small_caps());
+                let changed = runs.len() != 1
+                    || runs[0].text != slice
+                    || runs[0].family.is_some()
+                    || runs[0].small;
+                if !changed {
+                    continue;
+                }
+                let Some((index, original, node_start, _)) =
+                    nodes.iter().find(|(_, _, node_start, node_end)| {
+                        *node_start <= at && at + slice.len() <= *node_end
+                    })
+                else {
+                    continue;
+                };
+                let base = at - *node_start;
+                let entry = pieces.entry(*index).or_default();
+                for run in runs {
+                    let (from, to) = (base + run.from, base + run.to);
+                    if from > to || to > original.len() {
+                        continue;
+                    }
+                    push_text_piece(entry, run.text, run.family, run.small, from, to);
+                }
+            }
+        }
+        for (index, mut list) in pieces {
+            let Some((_, original, _, _)) = nodes.iter().find(|(at, ..)| *at == index) else {
+                continue;
+            };
+            list.sort_by_key(|piece| piece.from);
+            let mut runs: Vec<TextPiece> = Vec::new();
+            let mut cursor = 0;
+            let mut valid = true;
+            for piece in list {
+                if piece.from < cursor
+                    || piece.to <= piece.from
+                    || piece.to > original.len()
+                    || !original.is_char_boundary(piece.from)
+                    || !original.is_char_boundary(piece.to)
+                {
+                    valid = false;
+                    break;
+                }
+                if cursor < piece.from {
+                    push_text_piece(
+                        &mut runs,
+                        original[cursor..piece.from].to_owned(),
+                        None,
+                        false,
+                        cursor,
+                        piece.from,
+                    );
+                }
+                push_text_piece(
+                    &mut runs,
+                    piece.text,
+                    piece.family,
+                    piece.small,
+                    piece.from,
+                    piece.to,
+                );
+                cursor = piece.to;
+            }
+            if !valid {
+                continue;
+            }
+            if cursor < original.len() {
+                push_text_piece(
+                    &mut runs,
+                    original[cursor..].to_owned(),
+                    None,
+                    false,
+                    cursor,
+                    original.len(),
+                );
+            }
+            let unchanged = runs.len() == 1
+                && runs[0].text == *original
+                && runs[0].family.is_none()
+                && !runs[0].small;
+            if !unchanged {
+                let converted = runs
+                    .into_iter()
+                    .map(|piece| SplitRun {
+                        text: piece.text,
+                        family: piece.family,
+                        small: piece.small,
+                        from: piece.from,
+                        to: piece.to,
+                    })
+                    .collect();
+                splits.insert(index, converted);
+            }
+        }
+    };
+    for node in tree.root().children() {
+        walk_node_texts(node, &mut visit);
+    }
+    splits
 }
 
 fn image(link: &str, base: &str, book: Book, depth: usize) -> Result<ImageKind, PaintError> {
@@ -531,13 +834,6 @@ fn group(
 
 /// Says what `usvg` could not do in a text, as it does not.
 fn check(text: &usvg::Text) -> Result<(), PaintError> {
-    let mut spans = text.chunks().iter().flat_map(|chunk| chunk.spans());
-    if spans.any(|span| span.small_caps()) {
-        return Err(PaintError::Unsupported {
-            what: "`font-variant: small-caps`".into(),
-            element: "an SVG".into(),
-        });
-    }
     let mut glyphs = text
         .layouted()
         .iter()

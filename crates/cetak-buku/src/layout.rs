@@ -7572,7 +7572,7 @@ fn is_gap(text: &str) -> bool {
 }
 
 /// Whether a character is drawn with the one before it.
-fn joins(letter: char) -> bool {
+pub(crate) fn joins(letter: char) -> bool {
     matches!(
         u32::from(letter),
         0x300..=0x36F

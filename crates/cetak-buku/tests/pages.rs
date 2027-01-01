@@ -4834,3 +4834,53 @@ fn color_matrix_filters_match_css() {
         &[(20, 20, [54, 54, 54]), (45, 20, [0, 0, 255])],
     );
 }
+
+#[test]
+fn masks_clip_with_alpha_luminance_and_composites() {
+    let places = [(10, 10, RED), (30, 10, WHITE)];
+    check(
+        "body { margin: 0 } div { width: 40px; height: 20px; background: red; \
+         mask-image: linear-gradient(to right, black 50%, transparent 50%) }",
+        "<div/>",
+        &places,
+    );
+    // `mask-mode: luminance` reads the colors rather than the alpha.
+    check(
+        "body { margin: 0 } div { width: 40px; height: 20px; background: red; \
+         mask-image: linear-gradient(to right, black 50%, transparent 50%); mask-mode: luminance }",
+        "<div/>",
+        &[(10, 10, WHITE), (30, 10, WHITE)],
+    );
+    check(
+        "body { margin: 0 } div { width: 40px; height: 20px; background: red; \
+         mask-image: linear-gradient(to right, white 50%, transparent 50%); mask-mode: luminance }",
+        "<div/>",
+        &places,
+    );
+    // Mask layers combine from the first one to the rest.
+    let two = "body { margin: 0 } div { width: 40px; height: 20px; background: red; \
+        mask-image: linear-gradient(to right, black 0 50%, transparent 50%), \
+        linear-gradient(to right, transparent 50%, black 50%); mask-composite: ";
+    for (mode, expected) in [
+        ("add", [(10, 10, RED), (30, 10, RED)]),
+        ("subtract", [(10, 10, RED), (30, 10, WHITE)]),
+        ("intersect", [(10, 10, WHITE), (30, 10, WHITE)]),
+        ("exclude", [(10, 10, RED), (30, 10, RED)]),
+    ] {
+        check(&format!("{two}{mode} }}"), "<div/>", &expected);
+    }
+    // Mask images can come from the book, be sized and placed.
+    check(
+        "body { margin: 0 } div { width: 40px; height: 20px; background: red; \
+         mask-image: url(a.png); mask-size: 20px 20px; mask-repeat: no-repeat; mask-position: 20px 0 }",
+        "<div/>",
+        &[(10, 10, WHITE), (30, 10, RED)],
+    );
+    // The shorthand sets the image too.
+    check(
+        "body { margin: 0 } div { width: 40px; height: 20px; background: red; \
+         mask: linear-gradient(to right, black 50%, transparent 50%) }",
+        "<div/>",
+        &places,
+    );
+}

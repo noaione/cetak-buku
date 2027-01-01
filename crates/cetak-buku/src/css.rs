@@ -22,13 +22,13 @@ use crate::style::{
     BoxSizing, Break, Caps, CaptionSide, Case, Clear, ClipPath, Collapse, Color, ContainerType,
     Counters, Display, Emphasis, FilterOp, Float, FontFeatures, FontKerning, FontStyle, FontUnit,
     FontVariations, Gradient, GradientKind, HangingPunctuation, Hyphens, ImageSide, ImageSlice,
-    LIGHTER, Layers, Length, LineBreak, LineHeight, LineStyle, ListPlace, ListStyle, MathDepth,
-    MathShift, MathStyle, Matrix, ObjectFit, Overflow, OverflowWrap, Place, Position, Property,
-    Quotes, RadialSize, Radius, Repeat, RubyAlign, RubyMerge, RubyOverhang, RubyPosition, Say, Set,
-    Shadow, Shape, SkipInk, TabSize, TableLayout, TextAlign, TextAutospace, TextCombine,
-    TextDirection, TextOrientation, TextSpacingTrim, TextTransform, TextWrapMode, TextWrapStyle,
-    Thickness, Toward, Transform, UnicodeBidi, Unit, VerticalAlign, Visibility, WhiteSpace,
-    WordBreak, WritingMode, matrix, px,
+    LIGHTER, Layers, Length, LineBreak, LineHeight, LineStyle, ListPlace, ListStyle, MaskComposite,
+    MaskMode, MathDepth, MathShift, MathStyle, Matrix, ObjectFit, Overflow, OverflowWrap, Place,
+    Position, Property, Quotes, RadialSize, Radius, Repeat, RubyAlign, RubyMerge, RubyOverhang,
+    RubyPosition, Say, Set, Shadow, Shape, SkipInk, TabSize, TableLayout, TextAlign, TextAutospace,
+    TextCombine, TextDirection, TextOrientation, TextSpacingTrim, TextTransform, TextWrapMode,
+    TextWrapStyle, Thickness, Toward, Transform, UnicodeBidi, Unit, VerticalAlign, Visibility,
+    WhiteSpace, WordBreak, WritingMode, matrix, px,
 };
 
 pub type Parsed<T> = Result<T, ParseError<()>>;
@@ -41,9 +41,7 @@ const UNSUPPORTED: &[(&str, &[&str])] = &[
     ("clip", &["auto"]),
     ("box-reflect", &["none"]),
     ("empty-cells", &["show"]),
-    ("mask", &["none"]),
     ("mask-box-image", &["none"]),
-    ("mask-image", &["none"]),
     ("offset-path", &["none"]),
     ("perspective", &["none"]),
     ("text-wrap", &["wrap", "auto"]),
@@ -97,7 +95,14 @@ const PREFIXED: &[&str] = &[
     "line-break",
     "mask",
     "mask-box-image",
+    "mask-clip",
+    "mask-composite",
     "mask-image",
+    "mask-mode",
+    "mask-origin",
+    "mask-position",
+    "mask-repeat",
+    "mask-size",
     "opacity",
     "order",
     "text-align-last",
@@ -1285,6 +1290,7 @@ fn later(name: &str, text: &str) -> Option<Action> {
         // A text of its own at the end, or something at the start too.
         "text-overflow" => !lower.is_empty(),
         "word-break" => has(&["auto-phrase"]),
+        "mask-clip" | "mask-origin" | "mask" => has(&["no-clip"]),
         "list-style-type" | "list-style" => words.next().is_some(),
         _ => false,
     };
@@ -1752,6 +1758,93 @@ fn value(name: &str, input: &mut Parser, base: &str) -> Parsed<Vec<(String, Acti
                 one(Set::BackgroundClip(clip)),
             ])
         }
+        "mask" => {
+            let (mut images, mut positions, mut sizes, mut repeats) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            let mut modes = Vec::new();
+            let mut composites = Vec::new();
+            let (mut origin, mut clip) = (BgBox::Border, BgBox::Border);
+            let layers = input.parse_comma_separated(|input| {
+                let mut img = None;
+                let mut pos = None;
+                let mut sz = None;
+                let mut rep = None;
+                let mut boxes = Vec::new();
+                let mut mode = None;
+                let mut composite = None;
+                while !input.is_exhausted() {
+                    if img.is_none()
+                        && let Ok(found) = input.try_parse(|input| bg_image(input, base))
+                    {
+                        img = Some(Some(found));
+                    } else if img.is_none()
+                        && input
+                            .try_parse(|input| input.expect_ident_matching("none"))
+                            .is_ok()
+                    {
+                        img = Some(None);
+                    } else if rep.is_none()
+                        && let Ok(found) = input.try_parse(bg_repeat)
+                    {
+                        rep = Some(found);
+                    } else if mode.is_none()
+                        && let Ok(found) = input.try_parse(|input| word(input, MaskMode::parse))
+                    {
+                        mode = Some(found);
+                    } else if composite.is_none()
+                        && let Ok(found) =
+                            input.try_parse(|input| word(input, MaskComposite::parse))
+                    {
+                        composite = Some(found);
+                    } else if let Ok(found) = input.try_parse(mask_box) {
+                        boxes.push(found);
+                    } else if pos.is_none()
+                        && let Ok(found) = input.try_parse(position)
+                    {
+                        pos = Some(found);
+                        if input.try_parse(|input| input.expect_delim('/')).is_ok() {
+                            sz = Some(bg_size(input)?);
+                        }
+                    } else if sz.is_none()
+                        && input.try_parse(|input| input.expect_delim('/')).is_ok()
+                    {
+                        sz = Some(bg_size(input)?);
+                    } else {
+                        return Err(input.new_error_for_next_token());
+                    }
+                }
+                if let Some(first) = boxes.first().copied() {
+                    origin = first;
+                    clip = boxes.get(1).copied().unwrap_or(first);
+                }
+                Ok::<_, ParseError<()>>((img, pos, sz, rep, mode, composite))
+            })?;
+            let mut any = false;
+            for (img, pos, sz, rep, mode, composite) in layers {
+                any = true;
+                if let Some(Some(img)) = img {
+                    images.push(img);
+                    positions.push(pos.unwrap_or([px(0.0); 2]));
+                    sizes.push(sz.unwrap_or(BgSize::Auto));
+                    repeats.push(rep.unwrap_or([Repeat::Again; 2]));
+                    modes.push(mode.unwrap_or(MaskMode::MatchSource));
+                    composites.push(composite.unwrap_or(MaskComposite::Add));
+                }
+            }
+            if !any {
+                return Err(input.new_error_for_next_token());
+            }
+            Ok(vec![
+                one(Set::MaskImage(Rc::new(images))),
+                one(Set::MaskPosition(Rc::new(positions))),
+                one(Set::MaskSize(Rc::new(sizes))),
+                one(Set::MaskRepeat(Rc::new(repeats))),
+                one(Set::MaskMode(Rc::new(modes))),
+                one(Set::MaskComposite(Rc::new(composites))),
+                one(Set::MaskOrigin(origin)),
+                one(Set::MaskClip(clip)),
+            ])
+        }
         "font" => font(input).map(|all| all.into_iter().map(one).collect()),
         "font-variant" => {
             let mut caps = Caps::Normal;
@@ -2082,6 +2175,22 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
         "text-fill-color" => Set::TextFillColor(Some(color(input)?)),
         "overflow" => Set::Overflow(word(input, Overflow::parse)?),
         "filter" => Set::Filter(filter_ops(input)?),
+        "mask-image" => {
+            let none = input.try_parse(|input| input.expect_ident_matching("none"));
+            Set::MaskImage(match none {
+                Ok(()) => Rc::default(),
+                Err(_) => layers(input, |input| bg_image(input, base))?,
+            })
+        }
+        "mask-mode" => Set::MaskMode(layers(input, |input| word(input, MaskMode::parse))?),
+        "mask-composite" => {
+            Set::MaskComposite(layers(input, |input| word(input, MaskComposite::parse))?)
+        }
+        "mask-position" => Set::MaskPosition(layers(input, position)?),
+        "mask-size" => Set::MaskSize(layers(input, bg_size)?),
+        "mask-repeat" => Set::MaskRepeat(layers(input, bg_repeat)?),
+        "mask-origin" => Set::MaskOrigin(mask_box(input)?),
+        "mask-clip" => Set::MaskClip(mask_box(input)?),
         "clip-path" => Set::ClipPath(clip_path(input)?),
         "isolation" => Set::Isolation(word(input, |word| match word {
             "auto" => Some(false),
@@ -3818,6 +3927,15 @@ fn shape_outside(input: &mut Parser) -> Parsed<BasicShape> {
         BasicShape::Path(..) => Err(input.new_error_for_next_token()),
         shape => Ok(shape),
     }
+}
+
+fn mask_box(input: &mut Parser) -> Parsed<BgBox> {
+    word(input, |word| match word {
+        "border-box" | "stroke-box" | "view-box" => Some(BgBox::Border),
+        "padding-box" => Some(BgBox::Padding),
+        "content-box" | "fill-box" => Some(BgBox::Content),
+        _ => None,
+    })
 }
 
 fn clip_path(input: &mut Parser) -> Parsed<Option<ClipPath>> {

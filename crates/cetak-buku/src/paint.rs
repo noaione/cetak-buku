@@ -15,15 +15,17 @@ use vello_cpu::peniko::{
     BlendMode as PenikoBlend, ColorStop, Compose, Extend, Fill, Gradient, ImageAlphaType,
     ImageQuality, ImageSampler, Mix,
 };
-use vello_cpu::{Image as Brush, ImageSource, PixelMetadata, Pixmap, RenderContext, Resources};
+use vello_cpu::{
+    Image as Brush, ImageSource, Mask, PixelMetadata, Pixmap, RenderContext, Resources,
+};
 
 use crate::layout::{Fragment, Picture, Piece, Rect, Text};
 use crate::math::{self, Item as MathItem};
 use crate::pixels::{self, Drawn as Made, Images, Loaded, Pixels};
 use crate::style::{
     BasicShape, BgBox, BgImage, BgSize, BlendMode, BorderStyle, ClipPath, Color, FilterOp,
-    GradientKind, ImageSide, Length, LineStyle, ListStyle, Repeat, Style, Visibility, WritingMode,
-    fitting, px,
+    GradientKind, ImageSide, Length, LineStyle, ListStyle, MaskComposite, MaskMode, Repeat, Style,
+    Visibility, WritingMode, fitting, px,
 };
 use crate::svg::Svg;
 use crate::{PaintError, Word};
@@ -84,8 +86,19 @@ enum What<'a> {
     Together(f64, Vec<Op<'a>>),
     /// Drawn through a CSS `mix-blend-mode`.
     Blend(BlendMode, Vec<Op<'a>>),
-    /// Drawn through supported CSS `filter` operations (`blur`, `drop-shadow`, `opacity`).
+    /// Drawn through supported CSS `filter` operations.
     Filtered(Rc<[FilterOp]>, &'a Style, Vec<Op<'a>>),
+    /// Drawn through CSS mask layers.
+    Masked {
+        layers: Vec<MaskLayer<'a>>,
+        composites: Rc<Vec<MaskComposite>>,
+        body: Vec<Op<'a>>,
+    },
+}
+
+struct MaskLayer<'a> {
+    mode: MaskMode,
+    ops: Vec<Op<'a>>,
 }
 
 /// Where a box is, and what cuts it off.
@@ -155,6 +168,7 @@ fn find_words(ops: &[Op], order: &HashMap<usize, usize>, all: &mut Vec<(usize, W
             What::Together(_, ops) | What::Blend(_, ops) | What::Filtered(_, _, ops) => {
                 find_words(ops, order, all)
             }
+            What::Masked { body, .. } => find_words(body, order, all),
             What::Text(text) => {
                 let top = text.baseline - text.metrics.ascent;
                 let height = text.metrics.ascent + text.metrics.descent;
@@ -442,6 +456,7 @@ fn sharpest(ops: &[Op], images: &[Loaded], most: &mut f64) {
             What::Together(_, ops) | What::Blend(_, ops) | What::Filtered(_, _, ops) => {
                 sharpest(ops, images, most);
             }
+            What::Masked { body, .. } => sharpest(body, images, most),
             What::Picture(picture) if picture.rect.width >= 1.0 => {
                 let times = op.place.determinant().abs().sqrt();
                 let width = f64::from(images[picture.image].1.size().0);
@@ -524,7 +539,12 @@ fn ops<'a>(page: &'a Fragment, bg_images: &'a BgMap) -> Vec<Op<'a>> {
 
 /// Whether something is mixed with what is behind these.
 fn has_blend(ops: &[Op]) -> bool {
-    ops.iter().any(|op| matches!(op.what, What::Blend(..)))
+    ops.iter().any(|op| match &op.what {
+        What::Blend(..) => true,
+        What::Together(_, inner) | What::Filtered(_, _, inner) => has_blend(inner),
+        What::Masked { body, .. } => has_blend(body),
+        _ => false,
+    })
 }
 
 fn as_block(piece: &Piece) -> Option<&Fragment> {
@@ -848,6 +868,18 @@ impl Collect<'_> {
                 place,
                 clips: Rc::default(),
                 what: What::Filtered(Rc::clone(&style.filter), style, all),
+            }];
+        }
+        let layers = mask_layers(fragment, style, &state, self.bg_images);
+        if !layers.is_empty() {
+            all = vec![Op {
+                place: Affine::IDENTITY,
+                clips: Rc::default(),
+                what: What::Masked {
+                    layers,
+                    composites: Rc::clone(&style.mask_composite),
+                    body: all,
+                },
             }];
         }
         let clip = clip_path(fragment);
@@ -1311,6 +1343,17 @@ fn clip_path(fragment: &Fragment) -> Option<Clip> {
     Some(Clip::Path(path, rule))
 }
 
+fn mask_combine(one: u8, other: u8, mode: MaskComposite) -> u8 {
+    let (a, b) = (f64::from(one) / 255.0, f64::from(other) / 255.0);
+    let value = match mode {
+        MaskComposite::Add => a + b - a * b,
+        MaskComposite::Subtract => a * (1.0 - b),
+        MaskComposite::Intersect => a * b,
+        MaskComposite::Exclude => a + b - 2.0 * a * b,
+    };
+    (value.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
 fn rule_of(is_even_odd: bool) -> Fill {
     match is_even_odd {
         true => Fill::EvenOdd,
@@ -1436,6 +1479,95 @@ fn push_background<'a>(
     } else {
         out.extend(all);
     }
+}
+
+fn mask_mode(style: &Style, at: usize) -> MaskMode {
+    style
+        .mask_mode
+        .iter()
+        .cycle()
+        .nth(at)
+        .copied()
+        .unwrap_or(MaskMode::MatchSource)
+}
+
+fn mask_layers<'a>(
+    fragment: &Fragment,
+    style: &Style,
+    state: &State,
+    bg_images: &BgMap,
+) -> Vec<MaskLayer<'a>> {
+    if style.mask_image.is_empty() {
+        return Vec::new();
+    }
+    let (width, height) = (fragment.rect.width, fragment.rect.height);
+    let whole = Area::new(0.0, 0.0, width, height);
+    let border = style.border();
+    let round = style.corners((width, height));
+    let (origin_area, _) = bg_box(style.mask_origin, whole, border, round, style);
+    let (clip_area, clip_round) = bg_box(style.mask_clip, whole, border, round, style);
+    let shape = rounded(clip_area, clip_round);
+    let mut fake = Style::clone(style);
+    fake.background_image = Rc::clone(&style.mask_image);
+    fake.background_size = Rc::clone(&style.mask_size);
+    fake.background_position = Rc::clone(&style.mask_position);
+    fake.background_repeat = Rc::clone(&style.mask_repeat);
+    let mut found: Vec<(usize, MaskMode, Op<'a>)> = Vec::new();
+    if style.is_vertical() {
+        let whole_rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            width,
+            height,
+        };
+        let own = off_page(whole_rect, style);
+        let inv = own.inverse();
+        let to_phys = |a: Area| {
+            let p0 = inv * Point::new(a.x0, a.y0);
+            let p1 = inv * Point::new(a.x1, a.y1);
+            Area::new(
+                p0.x.min(p1.x),
+                p0.y.min(p1.y),
+                p0.x.max(p1.x),
+                p0.y.max(p1.y),
+            )
+        };
+        let phys_origin = to_phys(origin_area);
+        let mut phys_shape = shape;
+        phys_shape.apply_affine(inv);
+        let place = state.place * own;
+        for (at, what) in tiles_indexed(&fake, phys_origin, &phys_shape, bg_images) {
+            found.push((
+                at,
+                mask_mode(style, at),
+                Op {
+                    place,
+                    clips: Rc::clone(&state.clips),
+                    what,
+                },
+            ));
+        }
+    } else {
+        for (at, what) in tiles_indexed(&fake, origin_area, &shape, bg_images) {
+            found.push((
+                at,
+                mask_mode(style, at),
+                Op {
+                    place: state.place,
+                    clips: Rc::clone(&state.clips),
+                    what,
+                },
+            ));
+        }
+    }
+    found.sort_by_key(|(at, ..)| *at);
+    found
+        .into_iter()
+        .map(|(_, mode, op)| MaskLayer {
+            mode,
+            ops: vec![op],
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2601,7 +2733,7 @@ fn render_ops(
         // What is drawn as one is only cut off after that.
         let is_one = matches!(
             op.what,
-            What::Together(..) | What::Blend(..) | What::Filtered(..)
+            What::Together(..) | What::Blend(..) | What::Filtered(..) | What::Masked { .. }
         );
         for (place, clip) in op.clips.iter() {
             context.set_transform(view * *place);
@@ -2785,6 +2917,53 @@ fn render_ops(
                         context.pop_layer();
                     }
                 }
+            }
+            What::Masked {
+                layers,
+                composites,
+                body,
+            } => {
+                let (width, height) = (context.width(), context.height());
+                let mut combined: Option<Vec<u8>> = None;
+                for (at, layer) in layers.iter().enumerate() {
+                    let pixmap = render_pixmap_layers(width, height, &layer.ops, book, view)?;
+                    let data = pixmap.take_rgba8(ImageAlphaType::Alpha);
+                    let values: Vec<u8> = data
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|pixel| match layer.mode {
+                            MaskMode::Luminance => {
+                                let luma = 0.2126 * f64::from(pixel[0])
+                                    + 0.7152 * f64::from(pixel[1])
+                                    + 0.0722 * f64::from(pixel[2]);
+                                (luma * f64::from(pixel[3]) / 255.0).round() as u8
+                            }
+                            MaskMode::Alpha | MaskMode::MatchSource => pixel[3],
+                        })
+                        .collect();
+                    combined = Some(match combined {
+                        None => values,
+                        Some(mut previous) => {
+                            let mode = composites
+                                .iter()
+                                .cycle()
+                                .nth(at.saturating_sub(1))
+                                .copied()
+                                .unwrap_or(MaskComposite::Add);
+                            for (one, other) in previous.iter_mut().zip(values) {
+                                *one = mask_combine(*one, other, mode);
+                            }
+                            previous
+                        }
+                    });
+                }
+                let values =
+                    combined.unwrap_or_else(|| vec![0; usize::from(width) * usize::from(height)]);
+                let mask = Mask::from_parts(values, width, height);
+                context.push_mask_layer(mask);
+                render_ops(context, body, book, view)?;
+                context.pop_layer();
             }
         }
         for _ in op.clips.iter() {

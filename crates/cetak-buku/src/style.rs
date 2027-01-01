@@ -484,6 +484,22 @@ pub struct HangingPunctuation {
 
 impl Compute for HangingPunctuation {}
 
+words! {
+    /// How a CSS mask layer is read.
+    MaskMode {
+        "match-source" MatchSource,
+        "alpha" Alpha,
+        "luminance" Luminance,
+    }
+    /// How CSS mask layers combine.
+    MaskComposite {
+        "add" Add,
+        "subtract" Subtract,
+        "intersect" Intersect,
+        "exclude" Exclude,
+    }
+}
+
 /// Supported CSS `filter` functions.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterOp {
@@ -1463,6 +1479,14 @@ properties! {
     "isolation" Isolation isolated: bool = false, false;
     "mix-blend-mode" MixBlendMode mix_blend_mode: BlendMode = BlendMode::Normal, false;
     "filter" Filter filter: Rc<[FilterOp]> = Rc::new([]), false;
+    "mask-image" MaskImage mask_image: Layers<BgImage> = Rc::default(), false;
+    "mask-mode" MaskMode mask_mode: Layers<MaskMode> = Rc::default(), false;
+    "mask-composite" MaskComposite mask_composite: Layers<MaskComposite> = Rc::default(), false;
+    "mask-position" MaskPosition mask_position: Layers<[Length; 2]> = Rc::default(), false;
+    "mask-size" MaskSize mask_size: Layers<BgSize> = Rc::default(), false;
+    "mask-repeat" MaskRepeat mask_repeat: Layers<[Repeat; 2]> = Rc::default(), false;
+    "mask-origin" MaskOrigin mask_origin: BgBox = BgBox::Border, false;
+    "mask-clip" MaskClip mask_clip: BgBox = BgBox::Border, false;
     "visibility" Visibility visibility: Visibility = Visibility::Visible, true;
     "math-style" MathStyle math_style: Option<MathStyle> = None, false;
     "math-shift" MathShift math_shift: Option<MathShift> = None, false;
@@ -1657,6 +1681,7 @@ impl Style {
             || self.clip_path.is_some()
             || self.mix_blend_mode != BlendMode::Normal
             || !self.filter.is_empty()
+            || !self.mask_image.is_empty()
     }
 
     /// The six numbers of an affine matrix for a box of this size, from all that moves or turns it.

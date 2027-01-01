@@ -667,7 +667,7 @@ impl<'a> Layout<'a> {
             if self.document.element(node).is_none() {
                 continue;
             }
-            for image in style.background_image.iter() {
+            for image in style.background_image.iter().chain(style.mask_image.iter()) {
                 if let BgImage::Url { link, base } = image {
                     needed.push((node, Rc::clone(base), Rc::clone(link)));
                 }
@@ -7238,6 +7238,14 @@ fn effect_style(style: &Style) -> Rc<Style> {
         clip_path: style.clip_path.clone(),
         mix_blend_mode: style.mix_blend_mode,
         filter: Rc::clone(&style.filter),
+        mask_image: Rc::clone(&style.mask_image),
+        mask_mode: Rc::clone(&style.mask_mode),
+        mask_composite: Rc::clone(&style.mask_composite),
+        mask_position: Rc::clone(&style.mask_position),
+        mask_size: Rc::clone(&style.mask_size),
+        mask_repeat: Rc::clone(&style.mask_repeat),
+        mask_origin: style.mask_origin,
+        mask_clip: style.mask_clip,
         color: style.color,
         writing_mode: style.writing_mode,
         ..Style::default()

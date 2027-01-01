@@ -40,8 +40,8 @@ use table::{Tables, is_table};
 
 /// Elements that show something which is not drawn yet, or never.
 const UNDRAWN: &[&str] = &[
-    "button", "canvas", "embed", "iframe", "input", "meter", "object", "progress", "select",
-    "textarea", "video",
+    "button", "canvas", "embed", "input", "meter", "object", "progress", "select", "textarea",
+    "video",
 ];
 
 /// Less than what can be seen, for sums that are not quite the same.
@@ -502,6 +502,8 @@ pub struct Around<'a> {
     pub flows: bool,
     /// `::first-line` styles keyed by block element node.
     pub first_lines: &'a HashMap<usize, Rc<Style>>,
+    /// Rendered pixels of each `iframe`, keyed by its `src`.
+    pub frames: &'a HashMap<String, crate::pixels::Pixels>,
 }
 
 /// What a file that is an image has in it.
@@ -759,7 +761,8 @@ impl<'a> Layout<'a> {
     }
 
     fn is_replaced(&self, node: usize) -> bool {
-        matches!(self.name(node), "img" | "svg" | "math") || self.content_image(node).is_some()
+        matches!(self.name(node), "img" | "svg" | "math" | "iframe")
+            || self.content_image(node).is_some()
     }
 
     /// The laid out formula of a `<math>` element, cached for the font size that it has.
@@ -781,6 +784,7 @@ impl<'a> Layout<'a> {
             fonts,
             faces,
             files,
+            self.book.first_lines,
             kind,
             size,
         )?);
@@ -3942,8 +3946,35 @@ impl<'a> Layout<'a> {
                 );
             }
         }
+        // MathML elements do not contribute a first formatted line to
+        // ancestors, so a line made only of math has no `::first-line`.
+        let mut only_math = true;
+        let mut has_shown = false;
+        for unit in &units.all {
+            match unit {
+                Unit::Letters(one) if !one.space => {
+                    has_shown = true;
+                    only_math = false;
+                }
+                Unit::Atom(node) => {
+                    has_shown = true;
+                    if self.name(*node) != "math" {
+                        only_math = false;
+                    }
+                }
+                Unit::Picture(_) => {
+                    has_shown = true;
+                    only_math = false;
+                }
+                _ => {}
+            }
+        }
+        let only_math = has_shown && only_math;
         // Handle `::first-line` with its own shaped units for line 1 when layout properties change.
-        if is_first && let Some(fl) = self.book.first_lines.get(&container).cloned() {
+        if is_first
+            && !only_math
+            && let Some(fl) = self.book.first_lines.get(&container).cloned()
+        {
             let base = self.styles[container].clone().unwrap_or_default();
             let affects_layout = fl.font_size != base.font_size
                 || fl.font_weight != base.font_weight
@@ -5783,15 +5814,41 @@ impl<'a> Layout<'a> {
             end + below.max(0.0),
             line.middle,
         ));
-        if out.first.is_none()
+        let line_only_math = {
+            let mut shown = false;
+            let mut math = true;
+            for unit in row.units {
+                match unit {
+                    Unit::Letters(one) if !one.space => {
+                        shown = true;
+                        math = false;
+                    }
+                    Unit::Atom(node) => {
+                        shown = true;
+                        if self.name(*node) != "math" {
+                            math = false;
+                        }
+                    }
+                    Unit::Picture(_) => {
+                        shown = true;
+                        math = false;
+                    }
+                    _ => {}
+                }
+            }
+            shown && math
+        };
+        if !line_only_math
+            && out.first.is_none()
             && let Some(fl) = self.book.first_lines.get(&row.container)
             && fl.has_background()
         {
+            let metrics = self.metrics(row.container)?;
             let rect = Rect {
                 x: row.place.0 + line_start_x,
-                y: start,
+                y: baseline - metrics.ascent,
                 width: (x - line_start_x).max(0.0),
-                height: top + bottom,
+                height: metrics.ascent + metrics.descent,
             };
             out.pieces
                 .push(Piece::Inline(Rc::clone(fl), rect, [0.0; 4], 0.0));
@@ -6598,11 +6655,24 @@ impl<'a> Layout<'a> {
         let Some(element) = self.document.element(node) else {
             return Ok((None, None, None));
         };
+        if element.name == "iframe" {
+            let side = |name: &str, fallback: f64| {
+                element
+                    .get(name)
+                    .and_then(|one| one.trim().trim_end_matches("px").trim().parse::<f64>().ok())
+                    .unwrap_or(fallback)
+            };
+            return Ok((
+                Some(side("width", 300.0)),
+                Some(side("height", 150.0)),
+                None,
+            ));
+        }
         if element.name == "math" {
             let math = self.math(node)?;
-            let (width, height) = (math.width, math.height());
-            let ratio = (height > 0.0).then_some(width / height);
-            return Ok((Some(width), Some(height), ratio));
+            // Math has intrinsic size, but not an aspect ratio: a constrained
+            // width overflows and scrolls instead of changing the height.
+            return Ok((Some(math.width), Some(math.height()), None));
         }
         if let Some((base, link)) = self.content_image(node) {
             let from = if base.is_empty() {
@@ -6786,15 +6856,32 @@ impl<'a> Layout<'a> {
                 }
             }
         } else if let Some(element) = self.document.element(node) {
-            if element.name == "math" {
+            if element.name == "iframe" {
+                let src = element.get("src").unwrap_or_default();
+                let pixels =
+                    self.book.frames.get(src).cloned().ok_or_else(|| {
+                        PaintError::File(format!("the frame {src} has no rendering"))
+                    })?;
+                let image = self.images.len();
+                self.images.push((src.to_owned(), Arc::new(Drawn(pixels))));
+                pieces.push(Piece::Picture(Picture {
+                    image,
+                    rect: area,
+                    clip: None,
+                }));
+            } else if element.name == "math" {
                 let math = self.math(node)?;
                 let style = self.style(node);
                 let natural = (math.width, math.height());
-                let scale = match (natural.0 > 0.0, natural.1 > 0.0, width > 0.0, height > 0.0) {
-                    (true, true, true, true) => {
-                        (width / natural.0).min(height / natural.1).max(0.0)
+                let scale = if self.book.flows {
+                    match (natural.0 > 0.0, natural.1 > 0.0, width > 0.0, height > 0.0) {
+                        (true, true, true, true) => {
+                            (width / natural.0).min(height / natural.1).max(0.0)
+                        }
+                        _ => 1.0,
                     }
-                    _ => 1.0,
+                } else {
+                    1.0
                 };
                 let shown = (natural.0 * scale, natural.1 * scale);
                 let offset = match style.text_align {

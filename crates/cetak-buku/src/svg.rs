@@ -174,12 +174,43 @@ fn write_node(
             return Ok(());
         }
     };
-    // Without this, `usvg` would leave it out and nobody would know.
+    // `usvg` leaves out HTML inside `foreignObject`; simple colored boxes
+    // can be written as ordinary SVG rectangles instead.
     if element.name == "foreignObject" {
-        return Err(PaintError::Unsupported {
-            what: "a part of an SVG that is not one".into(),
-            element: document.tag(node),
-        });
+        let mut wrote = false;
+        let mut body = String::new();
+        for &child in &document.nodes[node].children {
+            wrote |= foreign_box(document, child, &mut body)?;
+        }
+        if !wrote {
+            return Err(PaintError::Unsupported {
+                what: "a part of an SVG that is not one".into(),
+                element: document.tag(node),
+            });
+        }
+        out.push_str("<g>");
+        out.push_str(&body);
+        out.push_str("</g>");
+        return Ok(());
+    }
+    if element.name == "switch" {
+        let chosen = document.nodes[node]
+            .children
+            .iter()
+            .copied()
+            .find(|&child| {
+                let Some(element) = document.element(child) else {
+                    return false;
+                };
+                match element.get("requiredExtensions") {
+                    None => true,
+                    Some(ext) => ext.contains("http://www.w3.org/1998/Math/MathML"),
+                }
+            });
+        if let Some(chosen) = chosen {
+            write_node(document, chosen, None, out)?;
+        }
+        return Ok(());
     }
     let _ = write!(out, "<{}", element.name);
     let is_first = first.is_some();
@@ -213,6 +244,89 @@ fn write_node(
     }
     let _ = write!(out, "</{}>", element.name);
     Ok(())
+}
+
+/// A simple HTML box inside an SVG `foreignObject`: explicit size and background.
+fn foreign_box(document: &Document, node: usize, out: &mut String) -> Result<bool, PaintError> {
+    let unsupported = || PaintError::Unsupported {
+        what: "a part of an SVG that is not one".into(),
+        element: document.tag(node),
+    };
+    let Some(element) = document.element(node) else {
+        if matches!(&document.nodes[node].kind, Kind::Text(text) if !text.trim().is_empty()) {
+            return Err(unsupported());
+        }
+        return Ok(false);
+    };
+    if element.name != "div" && element.name != "span" {
+        return Err(unsupported());
+    }
+    let style = element.get("style").unwrap_or("");
+    let (mut width, mut height, mut background) = (None, None, None);
+    for declaration in style.split(';') {
+        let Some((name, value)) = declaration.split_once(':') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        match name {
+            "width" | "height" => {
+                if let Ok(number) = value
+                    .strip_suffix("px")
+                    .unwrap_or(value)
+                    .trim()
+                    .parse::<f64>()
+                {
+                    if name == "width" {
+                        width = Some(number);
+                    } else {
+                        height = Some(number);
+                    }
+                }
+            }
+            "background" | "background-color" => background = svg_color(value),
+            _ => {}
+        }
+    }
+    if document.nodes[node]
+        .children
+        .iter()
+        .any(|&child| document.element(child).is_some() || !document.text(child).trim().is_empty())
+    {
+        return Err(unsupported());
+    }
+    match (width, height, background) {
+        (Some(width), Some(height), Some(fill)) => {
+            let _ = write!(
+                out,
+                r#"<rect x="0" y="0" width="{width}" height="{height}" fill="{fill}"/>"#
+            );
+            Ok(true)
+        }
+        _ => Err(unsupported()),
+    }
+}
+
+fn svg_color(value: &str) -> Option<&str> {
+    let value = value.trim();
+    let known = matches!(
+        value,
+        "green"
+            | "red"
+            | "blue"
+            | "black"
+            | "white"
+            | "yellow"
+            | "cyan"
+            | "magenta"
+            | "gray"
+            | "grey"
+            | "transparent"
+    );
+    if known || value.starts_with('#') || value.starts_with("rgb(") {
+        Some(value)
+    } else {
+        None
+    }
 }
 
 fn read(

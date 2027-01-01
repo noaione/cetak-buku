@@ -12,8 +12,8 @@
 //! size changes rather than scaling a previous result.
 
 use crate::ast::{
-    BorderSide, Color, ColumnAlign, Direction, DisplayMode, Form, Length, MathRoot, Node,
-    ScriptLevel, StyleOverrides, TableCell,
+    BorderSide, Color, ColumnAlign, Direction, DisplayMode, Form, Length, LineStyle, MathRoot,
+    Node, PositionMode, ScriptLevel, StyleOverrides, TableCell,
 };
 use crate::font::{GlyphId, KernCorner, MathFont, Stretched};
 use crate::opdict;
@@ -92,6 +92,15 @@ pub enum Item {
         h: f32,
         color: Option<Color>,
     },
+    /// One side of a CSS border box.
+    Border {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: Option<Color>,
+        style: LineStyle,
+    },
     /// A `mathbackground` fill behind part of the formula. Emitted before
     /// the items it sits behind, so drawing in list order is correct.
     Background {
@@ -106,7 +115,10 @@ pub enum Item {
 impl Item {
     fn translate(&mut self, dx: f32, dy: f32) {
         match self {
-            Item::Glyph { x, y, .. } | Item::Rule { x, y, .. } | Item::Background { x, y, .. } => {
+            Item::Glyph { x, y, .. }
+            | Item::Rule { x, y, .. }
+            | Item::Border { x, y, .. }
+            | Item::Background { x, y, .. } => {
                 *x += dx;
                 *y += dy;
             }
@@ -153,7 +165,7 @@ pub fn layout_with_fonts<'a, 'f>(
             words: Vec::new(),
         };
     }
-    let ctx = Ctx::new(
+    let mut ctx = Ctx::new(
         fonts,
         options.font_size,
         // Per MathML Core, display="block" starts in displaystyle and inline
@@ -161,7 +173,31 @@ pub fn layout_with_fonts<'a, 'f>(
         root.displaystyle
             .unwrap_or(root.display == DisplayMode::Block),
     );
-    let b = layout_row(&ctx, &root.children);
+    let root_children = match root.children.as_slice() {
+        [Node::Styled { children, .. }] => children.as_slice(),
+        other => other,
+    };
+    ctx.root_multi = root_children
+        .iter()
+        .filter(|one| !is_space_like(one))
+        .count()
+        > 1;
+    let mut abs_nodes = Vec::new();
+    let flow_children: Vec<Node> = root
+        .children
+        .iter()
+        .map(|child| strip_absolute(child, false, &mut abs_nodes))
+        .collect();
+    let mut b = layout_row(&ctx, &flow_children);
+    if !abs_nodes.is_empty() {
+        let (cb_w, cb_h, cb_ascent) = (b.width, b.ascent + b.descent, b.ascent);
+        for node in &abs_nodes {
+            if let Some(placed) = layout_absolute(&ctx, node, cb_w, cb_h, cb_ascent) {
+                b.items.extend(placed.items);
+                b.words.extend(placed.words);
+            }
+        }
+    }
     Layout {
         width: b.width,
         ascent: b.ascent,
@@ -204,6 +240,15 @@ struct Ctx<'a, 'f> {
     hstretch: Option<f32>,
     /// Row ascent/descent for a vertically stretchy operator in this subtree.
     vstretch: Option<(f32, f32)>,
+    /// Root font size and line-height for `rem`/`rlh`, and current line-height
+    /// for `lh`, in output units.
+    root_font_size: f32,
+    root_line_height: f32,
+    line_height: Option<f32>,
+    /// Whether the root formula has more than one significant child.
+    root_multi: bool,
+    /// Suppress dictionary spacing for operators in this row.
+    suppress_default_spacing: bool,
 }
 
 impl<'a, 'f> Ctx<'a, 'f> {
@@ -249,7 +294,20 @@ impl<'a, 'f> Ctx<'a, 'f> {
             scale: size / font.units_per_em(),
             hstretch: None,
             vstretch: None,
+            root_font_size: base_size,
+            root_line_height: base_size * 1.2,
+            line_height: None,
+            root_multi: false,
+            suppress_default_spacing: false,
         }
+    }
+
+    fn keep(&self, mut child: Self) -> Self {
+        child.root_font_size = self.root_font_size;
+        child.root_line_height = self.root_line_height;
+        child.line_height = self.line_height;
+        child.root_multi = self.root_multi;
+        child
     }
 
     fn font(&self) -> &MathFont<'f> {
@@ -264,7 +322,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
         } else {
             self.script_level.saturating_add(1)
         };
-        Ctx::derive(
+        self.keep(Ctx::derive(
             self.fonts,
             self.face,
             self.base_size,
@@ -274,12 +332,12 @@ impl<'a, 'f> Ctx<'a, 'f> {
             self.color,
             self.rtl,
             self.visible,
-        )
+        ))
     }
 
     /// Child context under a radical: same size and style, but cramped.
     fn cramped_child(&self) -> Self {
-        Ctx::derive(
+        self.keep(Ctx::derive(
             self.fonts,
             self.face,
             self.base_size,
@@ -289,13 +347,13 @@ impl<'a, 'f> Ctx<'a, 'f> {
             self.color,
             self.rtl,
             self.visible,
-        )
+        ))
     }
 
     /// Child context for an `<mroot>` degree: two script levels up,
     /// displaystyle off (TeX's scriptscript style).
     fn root_degree_child(&self) -> Self {
-        Ctx::derive(
+        self.keep(Ctx::derive(
             self.fonts,
             self.face,
             self.base_size,
@@ -305,13 +363,13 @@ impl<'a, 'f> Ctx<'a, 'f> {
             self.color,
             self.rtl,
             self.visible,
-        )
+        ))
     }
 
     /// Child context for an accent script: accents keep their size (no
     /// script-level bump) so the mark stays as wide as its base.
     fn accent_child(&self, cramped: bool) -> Self {
-        Ctx::derive(
+        self.keep(Ctx::derive(
             self.fonts,
             self.face,
             self.base_size,
@@ -321,13 +379,13 @@ impl<'a, 'f> Ctx<'a, 'f> {
             self.color,
             self.rtl,
             self.visible,
-        )
+        ))
     }
 
     /// Child context for a subscript or superscript: script level rises,
     /// displaystyle switches off. Subscripts are additionally cramped.
     fn script_child(&self, cramped: bool) -> Self {
-        Ctx::derive(
+        self.keep(Ctx::derive(
             self.fonts,
             self.face,
             self.base_size,
@@ -337,7 +395,7 @@ impl<'a, 'f> Ctx<'a, 'f> {
             self.color,
             self.rtl,
             self.visible,
-        )
+        ))
     }
 
     /// Child context under a style scope (`mstyle` or any element's global
@@ -380,6 +438,10 @@ impl<'a, 'f> Ctx<'a, 'f> {
         );
         child.hstretch = self.hstretch;
         child.vstretch = self.vstretch;
+        child.root_font_size = styles.root_font_size.unwrap_or(self.root_font_size);
+        child.root_line_height = styles.root_line_height.unwrap_or(self.root_line_height);
+        child.line_height = styles.line_height.or(self.line_height);
+        child.root_multi = self.root_multi;
         child
     }
 
@@ -457,6 +519,29 @@ impl<'a, 'f> Ctx<'a, 'f> {
             Length::Ex(v) => v * self.font().x_height() * self.scale,
             Length::Px(v) => v,
             Length::Pt(v) => v * 96.0 / 72.0,
+            Length::Cm(v) => v * 96.0 / 2.54,
+            Length::Mm(v) => v * 96.0 / 25.4,
+            Length::In(v) => v * 96.0,
+            Length::Pc(v) => v * 16.0,
+            Length::Q(v) => v * 96.0 / 101.6,
+            Length::Ch(v) => {
+                let advance = self
+                    .font()
+                    .glyph_index('0')
+                    .map_or(self.size * 0.5, |g| self.font().advance(g) * self.scale);
+                v * advance
+            }
+            Length::Cap(v) => v * self.font().cap_height() * self.scale,
+            Length::Ic(v) => {
+                let advance = self
+                    .font()
+                    .glyph_index('\u{6C34}')
+                    .map_or(self.size, |g| self.font().advance(g) * self.scale);
+                v * advance
+            }
+            Length::Rem(v) => v * self.root_font_size,
+            Length::Lh(v) => v * self.line_height.unwrap_or(self.size * 1.2),
+            Length::Rlh(v) => v * self.root_line_height,
             Length::Percent(v) => v / 100.0 * percent_ref,
         }
     }
@@ -537,11 +622,16 @@ fn layout_node(ctx: &Ctx, node: &Node) -> MathBox {
         Node::Scripts { base, sub, sup } => {
             layout_scripts(ctx, base, sub.as_deref(), sup.as_deref())
         }
-        // In RTL the post/pre script sides mirror.
-        Node::MultiScripts { base, post, pre } if ctx.rtl => {
-            layout_multiscripts(ctx, base, pre, post)
+        Node::MultiScripts { base, post, pre } => {
+            let (post, pre) = if ctx.rtl {
+                let mirrored_post: Vec<_> = pre.iter().rev().collect();
+                let mirrored_pre: Vec<_> = post.iter().rev().collect();
+                (mirrored_post, mirrored_pre)
+            } else {
+                (post.iter().collect(), pre.iter().collect())
+            };
+            layout_multiscripts(ctx, base, &post, &pre)
         }
-        Node::MultiScripts { base, post, pre } => layout_multiscripts(ctx, base, post, pre),
         Node::UnderOver {
             base,
             under,
@@ -558,7 +648,11 @@ fn layout_node(ctx: &Ctx, node: &Node) -> MathBox {
         ),
         Node::Table { rows, column_align } => layout_table(ctx, rows, column_align),
         Node::Sqrt(children) => {
-            let content = layout_row(&ctx.cramped_child(), children);
+            let mut child = ctx.cramped_child();
+            if ctx.root_multi && children.iter().filter(|one| !is_space_like(one)).count() == 1 {
+                child.suppress_default_spacing = true;
+            }
+            let content = layout_row(&child, children);
             layout_radical(ctx, content, None)
         }
         Node::Root { base, index } => {
@@ -626,8 +720,266 @@ fn layout_node(ctx: &Ctx, node: &Node) -> MathBox {
 
 /// A style scope: lay the children out under the overridden context, then
 /// paint `mathbackground` behind them and the merror border around them.
+fn is_absolute_node(node: &Node) -> bool {
+    matches!(
+        node,
+        Node::Styled { styles, .. } if styles.position == PositionMode::Absolute
+    )
+}
+
+fn layout_absolute(
+    ctx: &Ctx,
+    node: &Node,
+    cb_w: f32,
+    cb_h: f32,
+    cb_ascent: f32,
+) -> Option<MathBox> {
+    let Node::Styled { styles, children } = node else {
+        return None;
+    };
+    if styles.position != PositionMode::Absolute {
+        return None;
+    }
+    let resolve = |value: Option<Length>, reference: f32| {
+        value.map(|one| ctx.resolve(one, reference).max(0.0))
+    };
+    let left = resolve(styles.left, cb_w);
+    let right = resolve(styles.right, cb_w);
+    let top = resolve(styles.top, cb_h);
+    let bottom = resolve(styles.bottom, cb_h);
+    let pad = styles.padding.unwrap_or([0.0; 4]);
+    let margin = styles.margin.unwrap_or([0.0; 4]);
+    let border = styles.box_border.unwrap_or([BorderSide::default(); 4]);
+    let extra_w = margin[3] + margin[1] + border[3].width + border[1].width + pad[3] + pad[1];
+    let extra_h = margin[0] + margin[2] + border[0].width + border[2].width + pad[0] + pad[2];
+    let mut resolved = styles.clone();
+    resolved.position = PositionMode::Static;
+    if let Some(percent) = resolved.width_percent.take() {
+        resolved.width = Some((cb_w * percent / 100.0).max(0.0));
+    } else if resolved.width.is_none() {
+        if let (Some(l), Some(r)) = (left, right) {
+            resolved.width = Some((cb_w - l - r - extra_w).max(0.0));
+        }
+    }
+    if let Some(percent) = resolved.height_percent.take() {
+        resolved.height = Some((cb_h * percent / 100.0).max(0.0));
+    } else if resolved.height.is_none() {
+        if let (Some(t), Some(b)) = (top, bottom) {
+            resolved.height = Some((cb_h - t - b - extra_h).max(0.0));
+        }
+    }
+    let inner = ctx.styled_child(&resolved);
+    let content = match children.as_slice() {
+        [] => MathBox::empty(),
+        [only] => layout_node(&inner, only),
+        _ => layout_row(&inner, children),
+    };
+    let mut b = decorate(&resolved, content, &inner);
+    let box_w = b.width;
+    let box_h = b.ascent + b.descent;
+    let x = match (left, right) {
+        (Some(l), _) => l,
+        (None, Some(r)) => cb_w - box_w - r,
+        _ => 0.0,
+    };
+    let box_top = match (top, bottom) {
+        (Some(t), _) => -cb_ascent + t,
+        (None, Some(bot)) => -cb_ascent + cb_h - box_h - bot,
+        _ => -cb_ascent,
+    };
+    let dy = box_top + b.ascent;
+    if x != 0.0 || dy != 0.0 {
+        for item in &mut b.items {
+            item.translate(x, dy);
+        }
+        for word in &mut b.words {
+            word.x += x;
+            word.y += dy;
+        }
+    }
+    Some(b)
+}
+
+fn split_absolute_children(children: &[Node]) -> (Vec<Node>, Vec<Node>) {
+    if children.len() == 1 {
+        if let Node::Row(items) = &children[0] {
+            let (mut flow, mut absolute) = (Vec::new(), Vec::new());
+            for item in items {
+                if is_absolute_node(item) {
+                    absolute.push(item.clone());
+                } else {
+                    flow.push(item.clone());
+                }
+            }
+            return (vec![Node::Row(flow)], absolute);
+        }
+    }
+    let (mut flow, mut absolute) = (Vec::new(), Vec::new());
+    for child in children {
+        if is_absolute_node(child) {
+            absolute.push(child.clone());
+        } else {
+            flow.push(child.clone());
+        }
+    }
+    (flow, absolute)
+}
+
+fn strip_absolute(node: &Node, inside_relative: bool, out: &mut Vec<Node>) -> Node {
+    match node {
+        Node::Styled { styles, children } => {
+            if styles.position == PositionMode::Absolute && !inside_relative {
+                out.push(node.clone());
+                return Node::Row(Vec::new());
+            }
+            let relative = inside_relative || styles.position == PositionMode::Relative;
+            Node::Styled {
+                styles: styles.clone(),
+                children: children
+                    .iter()
+                    .map(|one| strip_absolute(one, relative, out))
+                    .collect(),
+            }
+        }
+        Node::Row(children) => Node::Row(
+            children
+                .iter()
+                .map(|one| strip_absolute(one, inside_relative, out))
+                .collect(),
+        ),
+        Node::FracFallback(children) => Node::FracFallback(
+            children
+                .iter()
+                .map(|one| strip_absolute(one, inside_relative, out))
+                .collect(),
+        ),
+        Node::Sqrt(children) => Node::Sqrt(
+            children
+                .iter()
+                .map(|one| strip_absolute(one, inside_relative, out))
+                .collect(),
+        ),
+        Node::Phantom(children) => Node::Phantom(
+            children
+                .iter()
+                .map(|one| strip_absolute(one, inside_relative, out))
+                .collect(),
+        ),
+        Node::Padded {
+            width,
+            height,
+            depth,
+            lspace,
+            voffset,
+            children,
+        } => Node::Padded {
+            width: *width,
+            height: *height,
+            depth: *depth,
+            lspace: *lspace,
+            voffset: *voffset,
+            children: children
+                .iter()
+                .map(|one| strip_absolute(one, inside_relative, out))
+                .collect(),
+        },
+        Node::Frac {
+            num,
+            den,
+            line_thickness,
+        } => Node::Frac {
+            num: Box::new(strip_absolute(num, inside_relative, out)),
+            den: Box::new(strip_absolute(den, inside_relative, out)),
+            line_thickness: *line_thickness,
+        },
+        Node::Scripts { base, sub, sup } => Node::Scripts {
+            base: Box::new(strip_absolute(base, inside_relative, out)),
+            sub: sub
+                .as_ref()
+                .map(|one| Box::new(strip_absolute(one, inside_relative, out))),
+            sup: sup
+                .as_ref()
+                .map(|one| Box::new(strip_absolute(one, inside_relative, out))),
+        },
+        Node::UnderOver {
+            base,
+            under,
+            over,
+            accent,
+            accent_under,
+        } => Node::UnderOver {
+            base: Box::new(strip_absolute(base, inside_relative, out)),
+            under: under
+                .as_ref()
+                .map(|one| Box::new(strip_absolute(one, inside_relative, out))),
+            over: over
+                .as_ref()
+                .map(|one| Box::new(strip_absolute(one, inside_relative, out))),
+            accent: *accent,
+            accent_under: *accent_under,
+        },
+        Node::MultiScripts { base, post, pre } => Node::MultiScripts {
+            base: Box::new(strip_absolute(base, inside_relative, out)),
+            post: post
+                .iter()
+                .map(|(sub, sup)| {
+                    (
+                        sub.as_ref()
+                            .map(|one| strip_absolute(one, inside_relative, out)),
+                        sup.as_ref()
+                            .map(|one| strip_absolute(one, inside_relative, out)),
+                    )
+                })
+                .collect(),
+            pre: pre
+                .iter()
+                .map(|(sub, sup)| {
+                    (
+                        sub.as_ref()
+                            .map(|one| strip_absolute(one, inside_relative, out)),
+                        sup.as_ref()
+                            .map(|one| strip_absolute(one, inside_relative, out)),
+                    )
+                })
+                .collect(),
+        },
+        Node::Table { rows, column_align } => Node::Table {
+            rows: rows
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|cell| {
+                            let mut cell = cell.clone();
+                            cell.content = strip_absolute(&cell.content, inside_relative, out);
+                            cell
+                        })
+                        .collect()
+                })
+                .collect(),
+            column_align: column_align.clone(),
+        },
+        other => other.clone(),
+    }
+}
+
 fn layout_styled(ctx: &Ctx, styles: &StyleOverrides, children: &[Node]) -> MathBox {
     let inner = ctx.styled_child(styles);
+    if styles.position == PositionMode::Relative {
+        let (flow, absolute) = split_absolute_children(children);
+        let b = match flow.as_slice() {
+            [only] => layout_node(&inner, only),
+            _ => layout_row(&inner, &flow),
+        };
+        let mut b = decorate(styles, b, &inner);
+        let (cb_w, cb_h, cb_ascent) = (b.width, b.ascent + b.descent, b.ascent);
+        for node in &absolute {
+            if let Some(placed) = layout_absolute(&inner, node, cb_w, cb_h, cb_ascent) {
+                b.items.extend(placed.items);
+                b.words.extend(placed.words);
+            }
+        }
+        return b;
+    }
     // Style wrappers around a single element are transparent like
     // single-child mrows: the enclosing row owns the child's operator
     // spacing.
@@ -656,12 +1008,19 @@ fn decorate(styles: &StyleOverrides, mut b: MathBox, ctx: &Ctx) -> MathBox {
     // Requested content-box width and block size.
     if let Some(width) = styles.width {
         let extra = width - b.width;
-        if ctx.rtl && extra > 0.0 {
+        let shift = if styles.center {
+            extra / 2.0
+        } else if ctx.rtl {
+            extra
+        } else {
+            0.0
+        };
+        if shift != 0.0 {
             for item in &mut b.items {
-                item.translate(extra, 0.0);
+                item.translate(shift, 0.0);
             }
             for word in &mut b.words {
-                word.x += extra;
+                word.x += shift;
             }
         }
         b.width = width;
@@ -696,50 +1055,89 @@ fn decorate(styles: &StyleOverrides, mut b: MathBox, ctx: &Ctx) -> MathBox {
     let border_y = -b.ascent + margin[0];
     let border_w = b.width - margin[1] - margin[3];
     let border_h = b.ascent + b.descent - margin[0] - margin[2];
-    if let Some(color) = styles.background {
-        b.items.insert(
-            0,
-            Item::Background {
-                x: border_x,
-                y: border_y,
-                w: border_w.max(0.0),
-                h: border_h.max(0.0),
-                color,
-            },
+    let mut below = Vec::new();
+    let mut background = (border_x, border_y, border_w.max(0.0), border_h.max(0.0));
+    if let Some([top, right, bottom, left]) = styles.clip_inset {
+        let (bx, by, bw, bh) = background;
+        let top = ctx.resolve(top, bh);
+        let right = ctx.resolve(right, bw);
+        let bottom = ctx.resolve(bottom, bh);
+        let left = ctx.resolve(left, bw);
+        background = (
+            bx + left,
+            by + top,
+            (bw - left - right).max(0.0),
+            (bh - top - bottom).max(0.0),
         );
     }
-    let edge =
-        |x: f32, y: f32, w: f32, h: f32, color: Option<Color>| Item::Rule { x, y, w, h, color };
+    if let Some(color) = styles.background {
+        below.push(Item::Background {
+            x: background.0,
+            y: background.1,
+            w: background.2,
+            h: background.3,
+            color,
+        });
+    }
+    let edge = |x: f32, y: f32, w: f32, h: f32, color: Option<Color>, style: LineStyle| {
+        if style == LineStyle::Solid {
+            Item::Rule { x, y, w, h, color }
+        } else {
+            Item::Border {
+                x,
+                y,
+                w,
+                h,
+                color,
+                style,
+            }
+        }
+    };
     let top = border[0].width.max(0.0);
     let right = border[1].width.max(0.0);
     let bottom = border[2].width.max(0.0);
     let left = border[3].width.max(0.0);
     if top > 0.0 {
-        b.items
-            .push(edge(border_x, border_y, border_w, top, border[0].color));
+        below.push(edge(
+            border_x,
+            border_y,
+            border_w,
+            top,
+            border[0].color,
+            border[0].style,
+        ));
     }
     if bottom > 0.0 {
-        b.items.push(edge(
+        below.push(edge(
             border_x,
             border_y + border_h - bottom,
             border_w,
             bottom,
             border[2].color,
+            border[2].style,
         ));
     }
     if left > 0.0 {
-        b.items
-            .push(edge(border_x, border_y, left, border_h, border[3].color));
+        below.push(edge(
+            border_x,
+            border_y,
+            left,
+            border_h,
+            border[3].color,
+            border[3].style,
+        ));
     }
     if right > 0.0 {
-        b.items.push(edge(
+        below.push(edge(
             border_x + border_w - right,
             border_y,
             right,
             border_h,
             border[1].color,
+            border[1].style,
         ));
     }
+    b.items.splice(0..0, below);
     b
 }
 
@@ -771,7 +1169,10 @@ fn layout_table(ctx: &Ctx, rows: &[Vec<TableCell>], column_align: &[ColumnAlign]
             while occupied[r].get(c).copied().unwrap_or(false) {
                 c += 1;
             }
-            let row_span = (cell.row_span as usize).clamp(1, n_rows - r);
+            let row_span = match cell.row_span {
+                0 => n_rows - r,
+                rows => (rows as usize).clamp(1, n_rows - r),
+            };
             let col_span = (cell.col_span as usize).max(1);
             for occ_row in occupied.iter_mut().skip(r).take(row_span) {
                 if occ_row.len() < c + col_span {
@@ -1352,14 +1753,14 @@ fn script_shifts(ctx: &Ctx, base: &MathBox, subs: &[&MathBox], sups: &[&MathBox]
 fn layout_multiscripts(
     ctx: &Ctx,
     base: &Node,
-    post: &[(Option<Node>, Option<Node>)],
-    pre: &[(Option<Node>, Option<Node>)],
+    post: &[&(Option<Node>, Option<Node>)],
+    pre: &[&(Option<Node>, Option<Node>)],
 ) -> MathBox {
     let base_box = layout_operator_base(ctx, base);
-    let lay = |pairs: &[(Option<Node>, Option<Node>)]| -> Vec<(Option<MathBox>, Option<MathBox>)> {
+    let lay = |pairs: &[&(Option<Node>, Option<Node>)]| -> Vec<(Option<MathBox>, Option<MathBox>)> {
         pairs
             .iter()
-            .map(|(sub, sup)| {
+            .map(|&(sub, sup)| {
                 (
                     sub.as_ref()
                         .map(|n| layout_node(&ctx.script_child(true), n)),
@@ -1392,8 +1793,11 @@ fn layout_multiscripts(
         out.add_box(b, dx, dy);
     };
 
-    // Prescript columns: right-aligned within each column.
+    let after = ctx.constant(ctx.font().constants().space_after_script());
+    // SpaceAfterScript goes before each prescript column and after each
+    // postscript column.
     for (sub, sup) in pre_boxes {
+        x += after;
         let col = sub
             .as_ref()
             .map_or(0.0, |b| b.width)
@@ -1428,9 +1832,9 @@ fn layout_multiscripts(
             col_end = col_end.max(x + b.width);
             place(&mut out, b, x, -sup_shift);
         }
-        x = col_end;
+        x = col_end + after;
     }
-    out.width = x + ctx.constant(ctx.font().constants().space_after_script());
+    out.width = x;
     out
 }
 
@@ -1673,7 +2077,11 @@ where
         let local = child_ctx(i, ctx);
         let slot = if let Some((text, attrs)) = row_core_operator(child) {
             let form = attrs.form.unwrap_or_else(|| infer_form(i, &significant));
-            let (dict_l, dict_r, flags) = dictionary_entry(text, form);
+            let (mut dict_l, mut dict_r, flags) = dictionary_entry(text, form);
+            if ctx.suppress_default_spacing {
+                dict_l = 0;
+                dict_r = 0;
+            }
             let em = ctx.size / 18.0;
             // lspace/rspace attributes belong to a direct <mo> token. When
             // the row spaces an embellished wrapper (scripts, under/over, a
@@ -1780,6 +2188,19 @@ where
         out.italic_correction = b.italic_correction;
         x += lspace + b.width + rspace;
     }
+    // MathML row children paint their backgrounds before any foreground of
+    // the row, so overlapping backgrounds and text stack as stacking contexts.
+    let mut below = Vec::new();
+    let mut content = Vec::new();
+    for item in out.items {
+        match item {
+            Item::Background { .. } | Item::Border { .. } => below.push(item),
+            other => content.push(other),
+        }
+    }
+    below.extend(content);
+    out.items = below;
+    out.width = total;
     out
 }
 
@@ -2367,6 +2788,7 @@ fn layout_text_run(ctx: &Ctx, text: &str) -> MathBox {
 fn layout_text_run_unshaped(ctx: &Ctx, text: &str) -> MathBox {
     let mut out = MathBox::empty();
     let mut has_ink = false;
+    let mut ink_right = 0.0_f32;
     for c in text.chars() {
         let c = directed_char(ctx, c);
         let Some(gid) = ctx.font().glyph_index(c) else {
@@ -2378,9 +2800,8 @@ fn layout_text_run_unshaped(ctx: &Ctx, text: &str) -> MathBox {
         if ctx.visible {
             out.items.push(ctx.glyph_item(gid, out.width, 0.0, false));
         }
-        out.width += advance;
-        out.italic_correction = ctx.font().italic_correction(gid) * ctx.scale;
         if let Some(ink) = ctx.font().ink_box(gid) {
+            ink_right = ink_right.max(out.width + ink.x_max * ctx.scale);
             let ascent = ink.y_max * ctx.scale;
             let descent = -ink.y_min * ctx.scale;
             if has_ink {
@@ -2392,6 +2813,11 @@ fn layout_text_run_unshaped(ctx: &Ctx, text: &str) -> MathBox {
                 has_ink = true;
             }
         }
+        out.width += advance;
+        out.italic_correction = ctx.font().italic_correction(gid) * ctx.scale;
+    }
+    if out.italic_correction <= 0.0 {
+        out.width = out.width.max(ink_right);
     }
     finish_text_run(ctx, out, has_ink)
 }
@@ -2426,6 +2852,7 @@ fn shape_text_run(ctx: &Ctx, text: &str) -> MathBox {
 
     let mut out = MathBox::empty();
     let mut has_ink = false;
+    let mut ink_right = 0.0_f32;
     for (info, pos) in buffer.glyph_infos().iter().zip(buffer.glyph_positions()) {
         let x = out.width + pos.x_offset as f32 * ctx.scale;
         // HarfBuzz y offsets are y-up; the display list is y-down.
@@ -2448,6 +2875,7 @@ fn shape_text_run(ctx: &Ctx, text: &str) -> MathBox {
         }
         out.italic_correction = ctx.font().italic_correction(gid) * ctx.scale;
         if let Some(ink) = ctx.font().ink_box(gid) {
+            ink_right = ink_right.max(x + ink.x_max * ctx.scale);
             // Ink extents are signed: a glyph entirely above the baseline
             // (arrow, accent) has negative descent, and one entirely below
             // (underscore) has negative ascent. Over/underbar shifts rely on
@@ -2463,6 +2891,9 @@ fn shape_text_run(ctx: &Ctx, text: &str) -> MathBox {
                 has_ink = true;
             }
         }
+    }
+    if out.italic_correction <= 0.0 {
+        out.width = out.width.max(ink_right);
     }
     finish_text_run(ctx, out, has_ink)
 }

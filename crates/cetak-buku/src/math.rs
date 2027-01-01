@@ -1,6 +1,8 @@
 //! MathML: uses the vendored `formulary` crate to lay out a `<math>` subtree.
 
+use std::collections::HashMap;
 use std::fmt::Write;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::Files;
@@ -8,7 +10,10 @@ use crate::PaintError;
 use crate::css::FontFace;
 use crate::doc::{Document, Kind};
 use crate::font::{Face, Fonts, TextKind};
-use crate::style::{BoxSizing, Case, Property, Style, Styles, TextDirection, Visibility};
+use crate::style::{
+    BasicShape, BoxSizing, Case, Display, Length, LineHeight, Position, Property, Style, Styles,
+    TextDirection, Unit, Visibility,
+};
 
 /// A laid out formula, in CSS pixels, with its baseline at `y = 0` before painting.
 pub struct Math {
@@ -57,6 +62,14 @@ pub enum Item {
         height: f64,
         color: Option<[u8; 4]>,
     },
+    Border {
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        color: Option<[u8; 4]>,
+        style: crate::style::BorderStyle,
+    },
     Background {
         x: f64,
         y: f64,
@@ -77,15 +90,18 @@ struct FaceSpec {
 }
 
 /// The XML writer and face list for one formula.
-struct Builder<'a, 'b> {
+struct Builder<'a, 'b, 'c> {
     fonts: &'a Fonts,
     css_faces: &'a [FontFace],
     files: &'a Files<'b>,
+    first_lines: &'c HashMap<usize, Rc<Style>>,
     flows: bool,
+    root_font_size: f64,
+    root_line_height: f64,
     specs: Vec<FaceSpec>,
 }
 
-impl Builder<'_, '_> {
+impl Builder<'_, '_, '_> {
     fn select_face(&mut self, style: &Style, language: &str) -> Result<usize, PaintError> {
         if let Some(index) = self.specs.iter().position(|spec| {
             spec.language == language && spec.flows == self.flows && spec.style == *style
@@ -151,13 +167,14 @@ fn add_face(faces: &mut Vec<Arc<Face>>, face: Arc<Face>) -> Result<u8, PaintErro
 /// `font-family` on a descendant selects its own face from the page stack,
 /// inherited through its MathML subtree.
 #[allow(clippy::too_many_arguments)]
-pub fn of<'a, 'b>(
+pub fn of<'a, 'b, 'c>(
     document: &Document,
     styles: &Styles,
     node: usize,
     fonts: &'a Fonts,
     css_faces: &'a [FontFace],
     files: &'a Files<'b>,
+    first_lines: &'c HashMap<usize, Rc<Style>>,
     kind: TextKind,
     size: f64,
 ) -> Result<Math, PaintError> {
@@ -167,11 +184,19 @@ pub fn of<'a, 'b>(
         .cloned()
         .unwrap_or_default();
     let (glyph, math, stack) = fonts.math_faces(&root_style, kind, css_faces, files)?;
+    let page_root = styles
+        .first()
+        .and_then(Option::as_deref)
+        .cloned()
+        .unwrap_or_default();
     let mut builder = Builder {
         fonts,
         css_faces,
         files,
+        first_lines,
         flows: kind.flows,
+        root_font_size: page_root.em(),
+        root_line_height: line_height_px(&page_root),
         specs: vec![FaceSpec {
             glyph,
             math,
@@ -323,6 +348,30 @@ pub fn of<'a, 'b>(
                 height: f64::from(h),
                 color: ink.and_then(color),
             }),
+            formulary::Item::Border {
+                x,
+                y,
+                w,
+                h,
+                color: ink,
+                style,
+            } => items.push(Item::Border {
+                x: f64::from(x),
+                y: f64::from(y),
+                width: f64::from(w),
+                height: f64::from(h),
+                color: ink.and_then(color),
+                style: match style {
+                    formulary::ast::LineStyle::Solid => crate::style::BorderStyle::Solid,
+                    formulary::ast::LineStyle::Dashed => crate::style::BorderStyle::Dashed,
+                    formulary::ast::LineStyle::Dotted => crate::style::BorderStyle::Dotted,
+                    formulary::ast::LineStyle::Double => crate::style::BorderStyle::Double,
+                    formulary::ast::LineStyle::Inset => crate::style::BorderStyle::Inset,
+                    formulary::ast::LineStyle::Outset => crate::style::BorderStyle::Outset,
+                    formulary::ast::LineStyle::Groove => crate::style::BorderStyle::Groove,
+                    formulary::ast::LineStyle::Ridge => crate::style::BorderStyle::Ridge,
+                },
+            }),
             formulary::Item::Background {
                 x,
                 y,
@@ -339,6 +388,7 @@ pub fn of<'a, 'b>(
             _ => {}
         }
     }
+    let items = merge_backgrounds(items);
     Ok(Math {
         faces,
         width: f64::from(laid.width).max(0.0),
@@ -360,13 +410,29 @@ pub fn of<'a, 'b>(
     })
 }
 
+fn css_length(length: Length) -> Option<String> {
+    match length.unit {
+        Unit::Px => Some(format!("{}px", length.value)),
+        Unit::Percent => Some(format!("{}%", length.value * 100.0)),
+        _ => None,
+    }
+}
+
+fn line_height_px(style: &Style) -> f64 {
+    match style.line_height {
+        LineHeight::Normal => style.em() * 1.2,
+        LineHeight::Times(times) => style.em() * times,
+        LineHeight::Is(length) => length.of(style.em()),
+    }
+}
+
 /// Writes the `<math>` subtree as XML for `formulary::parse`, carrying the CSS that the
 /// surrounding page applies to its elements as MathML attributes.
-fn markup<'a, 'b>(
+fn markup<'a, 'b, 'c>(
     document: &Document,
     styles: &Styles,
     node: usize,
-    builder: &mut Builder<'a, 'b>,
+    builder: &mut Builder<'a, 'b, 'c>,
 ) -> Result<String, PaintError> {
     let mut out = String::new();
     write_node(document, styles, node, true, 0, &mut out, builder)?;
@@ -404,14 +470,14 @@ fn transformed(text: &str, case: Case) -> String {
     }
 }
 
-fn write_node<'a, 'b>(
+fn write_node<'a, 'b, 'c>(
     document: &Document,
     styles: &Styles,
     node: usize,
     is_root: bool,
     parent_face: usize,
     out: &mut String,
-    builder: &mut Builder<'a, 'b>,
+    builder: &mut Builder<'a, 'b, 'c>,
 ) -> Result<(), PaintError> {
     match &document.nodes[node].kind {
         Kind::Text(text) => {
@@ -419,7 +485,7 @@ fn write_node<'a, 'b>(
             Ok(())
         }
         Kind::Element(element) => {
-            if element.name.starts_with("::") || element.is_generated() {
+            if element.is_generated() && element.name != "::first-letter" {
                 return Ok(());
             }
             let style = styles.get(node).map(Option::as_deref);
@@ -427,6 +493,9 @@ fn write_node<'a, 'b>(
                 return Ok(());
             }
             let style = style.flatten().cloned().unwrap_or_default();
+            if !is_root && style.display == Display::None {
+                return Ok(());
+            }
             let face = if is_root {
                 0
             } else if style.specified(Property::FontFamily) {
@@ -445,9 +514,15 @@ fn write_node<'a, 'b>(
             let has_color = style.specified(Property::Color)
                 || (color != parent_color && element.get("mathcolor").is_none());
             let background = style.rgba(style.background_color);
-            let has_background = style.specified(Property::BackgroundColor);
+            // A CSS background on the root <math> is the ordinary box model
+            // around the formula, which the page layout already paints. Its
+            // presentation attribute stays in the formula.
+            let root_background = is_root && style.specified(Property::BackgroundColor);
+            let has_background = style.specified(Property::BackgroundColor) && !is_root;
             let size = style.em();
             let has_size = style.specified(Property::FontSize);
+            let line = line_height_px(&style);
+            let parent_line = line_height_px(&parent_style);
 
             // Computed CSS that formulary understands, as a compact style
             // string. Box geometry belongs to the surrounding page for the
@@ -457,6 +532,13 @@ fn write_node<'a, 'b>(
                 use std::fmt::Write as _;
                 let _ = write!(css, "{name}:{value};");
             };
+            if is_root {
+                put("line-height", format!("{line}px"));
+                put("--math-rem", format!("{}px", builder.root_font_size));
+                put("--math-rlh", format!("{}px", builder.root_line_height));
+            } else if (line - parent_line).abs() > 0.001 {
+                put("line-height", format!("{line}px"));
+            }
             if !is_root {
                 let pad_props = [
                     Property::PaddingTop,
@@ -482,7 +564,7 @@ fn write_node<'a, 'b>(
                 ];
                 let margins = style
                     .margin()
-                    .map(|one| one.map_or(0.0, |length| length.of(0.0).max(0.0)));
+                    .map(|one| one.map_or(0.0, |length| length.of(0.0)));
                 if has_any(&style, &margin_props) || margins.iter().any(|&one| one > 0.0) {
                     put(
                         "margin",
@@ -500,10 +582,21 @@ fn write_node<'a, 'b>(
                     style.rgba(style.border_left_color),
                 ];
                 let names = ["top", "right", "bottom", "left"];
+                let border_styles = style.border_styles();
                 for (at, side) in names.iter().enumerate() {
                     if widths[at] > 0.0 {
                         put(&format!("border-{side}-width"), format!("{}px", widths[at]));
-                        put(&format!("border-{side}-style"), "solid".into());
+                        let kind = match border_styles[at] {
+                            crate::style::BorderStyle::Dashed => "dashed",
+                            crate::style::BorderStyle::Dotted => "dotted",
+                            crate::style::BorderStyle::Double => "double",
+                            crate::style::BorderStyle::Inset => "inset",
+                            crate::style::BorderStyle::Outset => "outset",
+                            crate::style::BorderStyle::Groove => "groove",
+                            crate::style::BorderStyle::Ridge => "ridge",
+                            _ => "solid",
+                        };
+                        put(&format!("border-{side}-style"), kind.into());
                         let c = colors[at];
                         put(
                             &format!("border-{side}-color"),
@@ -532,6 +625,44 @@ fn write_node<'a, 'b>(
                     && let Some(value) = height
                 {
                     put("height", format!("{value}px"));
+                }
+                if let Some(width) = style.width
+                    && style.specified(Property::Width)
+                    && width.unit == Unit::Percent
+                {
+                    put("width", format!("{}%", width.value * 100.0));
+                }
+                if let Some(height) = style.height
+                    && style.specified(Property::Height)
+                    && height.unit == Unit::Percent
+                {
+                    put("height", format!("{}%", height.value * 100.0));
+                }
+                match style.position {
+                    Position::Relative => put("position", "relative".into()),
+                    Position::Absolute | Position::Fixed => put("position", "absolute".into()),
+                    _ => {}
+                }
+                for (name, value) in [
+                    ("left", style.left),
+                    ("right", style.right),
+                    ("top", style.top),
+                    ("bottom", style.bottom),
+                ] {
+                    if let Some(length) = value
+                        && let Some(text) = css_length(length)
+                    {
+                        put(name, text);
+                    }
+                }
+                if let Some(clip) = &style.clip_path
+                    && let BasicShape::Inset(sides, _) = &clip.shape
+                {
+                    let sides: Vec<String> =
+                        sides.iter().filter_map(|&one| css_length(one)).collect();
+                    if sides.len() == 4 {
+                        put("clip-path", format!("inset({})", sides.join(" ")));
+                    }
                 }
             }
             if style.visibility != Visibility::Visible
@@ -594,7 +725,12 @@ fn write_node<'a, 'b>(
                 None
             };
 
-            let _ = write!(out, "<{}", element.name);
+            let tag = if element.name == "::first-letter" {
+                "span"
+            } else {
+                element.name.as_str()
+            };
+            let _ = write!(out, "<{tag}");
             for (name, value) in &element.attributes {
                 // Namespaces and prefixed attributes that are not the built-in XML ones would make
                 // `roxmltree` fail unless they were declared. MathML Core does not use them.
@@ -609,7 +745,7 @@ fn write_node<'a, 'b>(
                     continue;
                 }
                 if (has_color && name == "mathcolor")
-                    || (has_background && name == "mathbackground")
+                    || ((has_background || root_background) && name == "mathbackground")
                     || (has_size && name == "mathsize")
                 {
                     continue;
@@ -655,16 +791,44 @@ fn write_node<'a, 'b>(
                 out.push('"');
             }
             out.push('>');
-            for &child in &document.nodes[node].children {
-                match &document.nodes[child].kind {
-                    Kind::Text(text) => {
-                        let mapped = transformed(text, style.text_transform.case);
-                        escape(&mapped, out);
+            let children = &document.nodes[node].children;
+            let br_at = children
+                .iter()
+                .position(|&child| document.element(child).is_some_and(|one| one.name == "br"));
+            let first_line = builder
+                .first_lines
+                .get(&node)
+                .map(|fl| fl.rgba(fl.background_color));
+            let write_child =
+                |child: usize, out: &mut String, builder: &mut Builder| -> Result<(), PaintError> {
+                    match &document.nodes[child].kind {
+                        Kind::Text(text) => {
+                            let mapped = transformed(text, style.text_transform.case);
+                            escape(&mapped, out);
+                        }
+                        _ => write_node(document, styles, child, false, face, out, builder)?,
                     }
-                    _ => write_node(document, styles, child, false, face, out, builder)?,
+                    Ok(())
+                };
+            if let (Some(color), Some(br_at)) = (first_line.filter(|color| color[3] > 0), br_at) {
+                let _ = write!(
+                    out,
+                    "<span mathbackground=\"#{:02x}{:02x}{:02x}{:02x}\">",
+                    color[0], color[1], color[2], color[3]
+                );
+                for &child in &children[..br_at] {
+                    write_child(child, out, builder)?;
+                }
+                out.push_str("</span>");
+                for &child in &children[br_at..] {
+                    write_child(child, out, builder)?;
+                }
+            } else {
+                for &child in children {
+                    write_child(child, out, builder)?;
                 }
             }
-            let _ = write!(out, "</{}>", element.name);
+            let _ = write!(out, "</{tag}>");
             Ok(())
         }
     }
@@ -766,6 +930,63 @@ fn collect_node_missing(
         }
         Node::Space { .. } => {}
     }
+}
+
+/// Merge touching same-color background rectangles into their exact union.
+/// Painting adjacent vector rectangles separately would composite their
+/// shared antialiased edge twice (or lose coverage) along fractional pixels.
+fn merge_backgrounds(mut items: Vec<Item>) -> Vec<Item> {
+    let near = |one: f64, other: f64| (one - other).abs() < 1e-3;
+    let mut at = 0;
+    while at + 1 < items.len() {
+        let merged = match (&items[at], &items[at + 1]) {
+            (
+                &Item::Background {
+                    x: ax,
+                    y: ay,
+                    width: aw,
+                    height: ah,
+                    color: ac,
+                },
+                &Item::Background {
+                    x: bx,
+                    y: by,
+                    width: bw,
+                    height: bh,
+                    color: bc,
+                },
+            ) if ac == bc => {
+                if near(ay, by) && near(ah, bh) && (near(ax + aw, bx) || near(bx + bw, ax)) {
+                    Some(Item::Background {
+                        x: ax.min(bx),
+                        y: ay,
+                        width: aw + bw,
+                        height: ah,
+                        color: ac,
+                    })
+                } else if near(ax, bx) && near(aw, bw) && (near(ay + ah, by) || near(by + bh, ay)) {
+                    Some(Item::Background {
+                        x: ax,
+                        y: ay.min(by),
+                        width: aw,
+                        height: ah + bh,
+                        color: ac,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some(merged) = merged {
+            items[at] = merged;
+            items.remove(at + 1);
+            at = at.saturating_sub(1);
+        } else {
+            at += 1;
+        }
+    }
+    items
 }
 
 fn escape(text: &str, out: &mut String) {

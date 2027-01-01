@@ -39,7 +39,7 @@ mod style;
 mod svg;
 mod vars;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub use crate::paint::{MAX_SIDE, Scale};
@@ -327,14 +327,22 @@ impl Painter {
         let document = Document::read(text)?;
         let (view, inside, _) = paper.views();
         let flows = Some(inside);
-        self.lay_out_as(path, document, files, view, flows, |column, images, bg| {
-            work(
-                column,
-                images,
-                bg,
-                &pages::parts(column, column.rect.height)?,
-            )
-        })
+        self.lay_out_as(
+            path,
+            document,
+            files,
+            view,
+            flows,
+            0,
+            |column, images, bg| {
+                work(
+                    column,
+                    images,
+                    bg,
+                    &pages::parts(column, column.rect.height)?,
+                )
+            },
+        )
     }
 
     fn lay_out<T>(
@@ -347,10 +355,102 @@ impl Painter {
     ) -> Result<T, PaintError> {
         let document = Document::read(text)?;
         let view = viewport(&document).or(view).ok_or(PaintError::NoSize)?;
-        self.lay_out_as(path, document, files, view, None, work)
+        self.lay_out_as(path, document, files, view, None, 0, work)
+    }
+
+    /// Draws another document for an `iframe`, already cut to its viewport.
+    fn frame_pixels(
+        &self,
+        path: &str,
+        files: &Files,
+        src: &str,
+        width: f64,
+        height: f64,
+        depth: usize,
+    ) -> Result<Pixels, PaintError> {
+        let (link, fragment) = src.split_once('#').unwrap_or((src, ""));
+        let file = open(files, path, link)
+            .ok_or_else(|| PaintError::File(format!("the frame {src} cannot be read")))?;
+        let text = String::from_utf8_lossy(&file.data).into_owned();
+        let document = Document::read(&text)?;
+        let inner_path = file.path.clone();
+        let offset = if fragment.is_empty() {
+            0.0
+        } else {
+            let target = (0..document.nodes.len()).find(|&at| {
+                document.element(at).and_then(|element| element.get("id")) == Some(fragment)
+            });
+            let Some(target) = target else {
+                return Ok(Pixels {
+                    data: vec![255; (width.max(1.0) as usize) * (height.max(1.0) as usize) * 4],
+                    size: (width.max(1.0) as u32, height.max(1.0) as u32),
+                });
+            };
+            let mut ancestors = HashSet::new();
+            let mut at = Some(target);
+            while let Some(cur) = at {
+                ancestors.insert(cur);
+                at = document.nodes[cur].parent;
+            }
+            self.lay_out_as(
+                &inner_path,
+                document.clone(),
+                files,
+                (width, height),
+                None,
+                depth,
+                |page, _, _| Ok(frame_node_y(page, &ancestors).unwrap_or(0.0)),
+            )?
+        };
+        let top = offset.max(0.0).round();
+        let full_height = height + top;
+        let drawn = self.lay_out_as(
+            &inner_path,
+            document,
+            files,
+            (width, full_height),
+            None,
+            depth,
+            |page, images, bg| {
+                paint::draw(
+                    page,
+                    images,
+                    bg,
+                    (&*self.images, &self.spare),
+                    Scale::Times(1.0),
+                )
+                .map(|drawn| drawn.over)
+            },
+        )?;
+        let width_px = width.max(1.0) as usize;
+        let height_px = height.max(1.0) as usize;
+        let top_px = top as usize;
+        let Some(pixels) = drawn else {
+            return Ok(Pixels {
+                data: vec![255; width_px * height_px * 4],
+                size: (width_px as u32, height_px as u32),
+            });
+        };
+        let stride = pixels.size.0 as usize * 4;
+        let mut data = vec![255; width_px * height_px * 4];
+        for row in 0..height_px {
+            let from = top_px + row;
+            if from >= pixels.size.1 as usize {
+                break;
+            }
+            let width_here = width_px.min(pixels.size.0 as usize);
+            data[row * width_px * 4..row * width_px * 4 + width_here * 4]
+                .copy_from_slice(&pixels.data[from * stride..from * stride + width_here * 4]);
+        }
+        let _ = stride;
+        Ok(Pixels {
+            data,
+            size: (width_px as u32, height_px as u32),
+        })
     }
 
     /// `inside` is the size that the text has on each page, if it flows.
+    #[allow(clippy::too_many_arguments)]
     fn lay_out_as<T>(
         &self,
         path: &str,
@@ -358,6 +458,7 @@ impl Painter {
         files: &Files,
         view: (f64, f64),
         inside: Option<(f64, f64)>,
+        depth: usize,
         work: impl FnOnce(&Fragment, &[Loaded], &paint::BgMap) -> Result<T, PaintError>,
     ) -> Result<T, PaintError> {
         let mut sheets = Sheets {
@@ -374,6 +475,33 @@ impl Painter {
         }
         sheets.of_document(&document, path)?;
         let base_document = style::generate(document, &sheets.rules);
+        let mut frames = HashMap::new();
+        if depth < 4 {
+            for at in 0..base_document.nodes.len() {
+                let Some(element) = base_document.element(at) else {
+                    continue;
+                };
+                if element.name != "iframe" {
+                    continue;
+                }
+                let src = element.get("src").unwrap_or_default();
+                if src.is_empty() {
+                    continue;
+                }
+                let side = |name: &str, fallback: f64| {
+                    element
+                        .get(name)
+                        .and_then(|one| {
+                            one.trim().trim_end_matches("px").trim().parse::<f64>().ok()
+                        })
+                        .unwrap_or(fallback)
+                };
+                let width = side("width", 300.0).max(0.0);
+                let height = side("height", 150.0).max(0.0);
+                let pixels = self.frame_pixels(path, files, src, width, height, depth + 1)?;
+                frames.insert(src.to_owned(), pixels);
+            }
+        }
         let measure = |document: &Document, node: usize, unit: FontUnit, style: &Style| {
             let kind = TextKind {
                 language: document.language(node).unwrap_or(&self.language),
@@ -432,6 +560,7 @@ impl Painter {
                 language: &self.language,
                 flows: inside.is_some(),
                 first_lines: &first_lines,
+                frames: &frames,
             };
             let (width, height) = room;
             let view = if vertical {
@@ -503,6 +632,34 @@ fn viewport(document: &Document) -> Option<(f64, f64)> {
         digits.parse::<f64>().ok()
     };
     side("width").zip(side("height")).filter(is_size)
+}
+
+fn frame_node_y(fragment: &layout::Fragment, targets: &HashSet<usize>) -> Option<f64> {
+    fn walk(
+        fragment: &layout::Fragment,
+        targets: &HashSet<usize>,
+        base_x: f64,
+        base_y: f64,
+    ) -> Option<f64> {
+        let x = base_x + fragment.rect.x;
+        let y = base_y + fragment.rect.y;
+        let mut found = fragment
+            .node
+            .filter(|node| targets.contains(node))
+            .map(|_| y);
+        for piece in &fragment.pieces {
+            let child = match piece {
+                layout::Piece::Block(child) | layout::Piece::Atom(child) => child,
+                layout::Piece::Turned(_, child) => child,
+                _ => continue,
+            };
+            if let Some(deeper) = walk(child, targets, x, y) {
+                found = Some(deeper);
+            }
+        }
+        found
+    }
+    walk(fragment, targets, 0.0, 0.0)
 }
 
 fn container_sizes(fragment: &layout::Fragment, out: &mut HashMap<usize, (f64, f64)>) {

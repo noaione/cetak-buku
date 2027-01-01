@@ -167,11 +167,14 @@ impl Face {
         if em <= 0.0 {
             return None;
         }
-        // Not only `h_line`, which takes the ones in `OS/2` if a font says so. Chromium on macOS does
-        // not, and the text of a book sits too high in its bubbles with those.
         let is_there =
             |line: &LineBox| line.ascender.to_f64() != 0.0 || line.descender.to_f64() != 0.0;
-        let hhea = metrics.hhea_line.filter(is_there);
+        // OS/2 `USE_TYPO_METRICS` asks for typographic metrics when present.
+        let typo = metrics
+            .use_typo_metrics
+            .then(|| metrics.typo_line.filter(is_there))
+            .flatten();
+        let hhea = typo.or_else(|| metrics.hhea_line.filter(is_there));
         let line = hhea.or_else(|| metrics.h_line())?;
         let of = |value: f64| value / em;
         let style = font.style_metrics();

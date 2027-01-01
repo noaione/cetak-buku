@@ -19,9 +19,12 @@ The first version.
 - **MathML:** presentation MathML with fractions, radicals, scripts, limits, tables, stretchy operators, colors and
   backgrounds, legacy `mfenced` and `ms`, and MathML Core error recovery. It uses a vendored `formulary` and the same
   fonts as the page, including CSS fonts without a MATH table, per-element `font-family` faces and per-glyph fallback;
-  CSS `color`, `background-color`, `font-family`, `font-size`, box padding/border/margin/size, visibility, direction,
-  text transform and MathML style/shift/depth properties inside math are carried over. Missing glyphs with no fallback
-  and Arabic token text are refused with an error.
+  CSS `color`, `background-color`, `font-family`, `font-size`, box padding/border/margin/size, dashed and dotted
+  borders, `position: relative`/`absolute` out-of-flow boxes, `clip-path: inset()`, visibility, direction, text
+  transform, MathML style/shift/depth properties and physical/font-relative length units inside math are carried over.
+  HTML phrasing content and pseudo-elements work in `mtext`, annotations render when visible, `USE_TYPO_METRICS` is
+  honoured, and SVG `foreignObject`/`switch` and local `iframe`s are drawn where possible. Missing glyphs with no
+  fallback and Arabic token text are refused with an error.
 - **Other languages:** Arabic and Hebrew from right to left, and hyphens for 11 languages.
 - **Fonts:** TrueType, OpenType, WOFF and WOFF2 of the book, and those of the system for each language.
   `Painter::taken` says which ones were used.

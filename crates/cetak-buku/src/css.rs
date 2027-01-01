@@ -26,10 +26,10 @@ use crate::style::{
     ListStyle, MaskComposite, MaskMode, MathDepth, MathShift, MathStyle, Matrix, ObjectFit,
     Overflow, OverflowWrap, Place, Position, Property, Quotes, RadialSize, Radius, ReflectSide,
     Repeat, RubyAlign, RubyMerge, RubyOverhang, RubyPosition, Say, Set, Shadow, Shape, ShapeBase,
-    ShapeCommand, ShapeControl, SkipInk,
-    TabSize, TableLayout, TextAlign, TextAutospace, TextCombine, TextDirection, TextOrientation,
-    TextSpacingTrim, TextTransform, TextWrapMode, TextWrapStyle, Thickness, Toward, Transform,
-    UnicodeBidi, Unit, VerticalAlign, Visibility, WhiteSpace, WordBreak, WritingMode, matrix, px,
+    ShapeCommand, ShapeControl, SkipInk, TabSize, TableLayout, TextAlign, TextAutospace,
+    TextCombine, TextDirection, TextOrientation, TextSpacingTrim, TextTransform, TextWrapMode,
+    TextWrapStyle, Thickness, Toward, Transform, UnicodeBidi, Unit, VerticalAlign, Visibility,
+    WhiteSpace, WordBreak, WritingMode, matrix, px,
 };
 
 pub type Parsed<T> = Result<T, ParseError<()>>;
@@ -4036,7 +4036,10 @@ fn shape_position(input: &mut Parser) -> Parsed<[Length; 2]> {
 
 fn shape_control(input: &mut Parser, relative: bool) -> Parsed<ShapeControl> {
     let point = shape_position(input)?;
-    let base = if input.try_parse(|input| input.expect_ident_matching("from")).is_ok() {
+    let base = if input
+        .try_parse(|input| input.expect_ident_matching("from"))
+        .is_ok()
+    {
         match shape_ident(input, &["start", "end", "origin"])? {
             "start" => ShapeBase::Start,
             "end" => ShapeBase::End,
@@ -4052,10 +4055,16 @@ fn shape_control(input: &mut Parser, relative: bool) -> Parsed<ShapeControl> {
 
 fn parse_shape(input: &mut Parser) -> Parsed<BasicShape> {
     let mut rule = false;
-    if input.try_parse(|input| input.expect_ident_matching("evenodd")).is_ok() {
+    if input
+        .try_parse(|input| input.expect_ident_matching("evenodd"))
+        .is_ok()
+    {
         rule = true;
         let _ = input.try_parse(|input| input.expect_comma());
-    } else if input.try_parse(|input| input.expect_ident_matching("nonzero")).is_ok() {
+    } else if input
+        .try_parse(|input| input.expect_ident_matching("nonzero"))
+        .is_ok()
+    {
         let _ = input.try_parse(|input| input.expect_comma());
     }
     input.expect_ident_matching("from")?;
@@ -4065,7 +4074,10 @@ fn parse_shape(input: &mut Parser) -> Parsed<BasicShape> {
         input.expect_comma()?;
         let name = input.expect_ident()?.to_ascii_lowercase();
         let direction = |input: &mut Parser| -> Parsed<bool> {
-            if input.try_parse(|input| input.expect_ident_matching("by")).is_ok() {
+            if input
+                .try_parse(|input| input.expect_ident_matching("by"))
+                .is_ok()
+            {
                 Ok(true)
             } else {
                 input.expect_ident_matching("to")?;
@@ -4088,16 +4100,14 @@ fn parse_shape(input: &mut Parser) -> Parsed<BasicShape> {
                 } else {
                     ["top", "bottom", "center"]
                 };
-                let value: Length = input
-                    .try_parse(length)
-                    .or_else(|_| {
-                        let word = shape_ident(input, &keywords)?;
-                        Ok::<_, ParseError<()>>(match (name.as_str(), word) {
-                            ("hline", "left") | ("vline", "top") => px(0.0),
-                            ("hline", "right") | ("vline", "bottom") => part(1.0),
-                            _ => part(0.5),
-                        })
-                    })?;
+                let value: Length = input.try_parse(length).or_else(|_| {
+                    let word = shape_ident(input, &keywords)?;
+                    Ok::<_, ParseError<()>>(match (name.as_str(), word) {
+                        ("hline", "left") | ("vline", "top") => px(0.0),
+                        ("hline", "right") | ("vline", "bottom") => part(1.0),
+                        _ => part(0.5),
+                    })
+                })?;
                 if name == "hline" {
                     ShapeCommand::Hline { relative, value }
                 } else {
@@ -4124,7 +4134,10 @@ fn parse_shape(input: &mut Parser) -> Parsed<BasicShape> {
             "smooth" => {
                 let relative = direction(input)?;
                 let end = shape_position(input)?;
-                let control = if input.try_parse(|input| input.expect_ident_matching("with")).is_ok() {
+                let control = if input
+                    .try_parse(|input| input.expect_ident_matching("with"))
+                    .is_ok()
+                {
                     Some(shape_control(input, relative)?)
                 } else {
                     None
@@ -4147,15 +4160,30 @@ fn parse_shape(input: &mut Parser) -> Parsed<BasicShape> {
                 let mut rotation = 0.0;
                 loop {
                     let start = input.state();
-                    if input.try_parse(|input| input.expect_ident_matching("large")).is_ok() {
+                    if input
+                        .try_parse(|input| input.expect_ident_matching("large"))
+                        .is_ok()
+                    {
                         large = true;
-                    } else if input.try_parse(|input| input.expect_ident_matching("small")).is_ok() {
+                    } else if input
+                        .try_parse(|input| input.expect_ident_matching("small"))
+                        .is_ok()
+                    {
                         large = false;
-                    } else if input.try_parse(|input| input.expect_ident_matching("cw")).is_ok() {
+                    } else if input
+                        .try_parse(|input| input.expect_ident_matching("cw"))
+                        .is_ok()
+                    {
                         sweep = true;
-                    } else if input.try_parse(|input| input.expect_ident_matching("ccw")).is_ok() {
+                    } else if input
+                        .try_parse(|input| input.expect_ident_matching("ccw"))
+                        .is_ok()
+                    {
                         sweep = false;
-                    } else if input.try_parse(|input| input.expect_ident_matching("rotate")).is_ok() {
+                    } else if input
+                        .try_parse(|input| input.expect_ident_matching("rotate"))
+                        .is_ok()
+                    {
                         rotation = angle(input)?.to_degrees();
                     } else {
                         input.reset(&start);

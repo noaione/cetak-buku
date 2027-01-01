@@ -693,10 +693,7 @@ impl Compute for ShapeCommand {
             Self::Move { point, .. } | Self::Line { point, .. } => point.compute(units),
             Self::Hline { value, .. } | Self::Vline { value, .. } => value.compute(units),
             Self::Curve {
-                end,
-                first,
-                second,
-                ..
+                end, first, second, ..
             } => {
                 end.compute(units);
                 first.compute(units);
@@ -706,9 +703,7 @@ impl Compute for ShapeCommand {
                 end.compute(units);
                 control.compute(units);
             }
-            Self::Arc {
-                end, radii, ..
-            } => {
+            Self::Arc { end, radii, .. } => {
                 end.compute(units);
                 radii.compute(units);
             }

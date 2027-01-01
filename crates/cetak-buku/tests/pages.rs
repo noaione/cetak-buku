@@ -4527,7 +4527,8 @@ fn mathml_formulae_are_drawn() {
     // An inline formula sits in the line of the text around it.
     let page = draw_as(
         "width=300, height=100",
-        "body { margin: 0; font: 20px/24px 'Times New Roman' }",
+        "@font-face { font-family: TestBody; src: url(font.ttf) } \
+         body { margin: 0; font: 20px/24px TestBody }",
         "<p>before <math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mi>x</mi></math> after</p>",
     )
     .unwrap();

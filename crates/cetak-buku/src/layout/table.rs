@@ -356,8 +356,23 @@ impl Table {
             });
         }
         let style = styles[node].clone().unwrap_or_default();
+        // Columns are established by where cells start, not by a trailing
+        // cell's span alone: browsers clamp that span to the columns that
+        // other cells actually establish.
+        table.columns = table
+            .cells
+            .iter()
+            .map(|cell| cell.column + 1)
+            .max()
+            .unwrap_or(0);
         if style.table_layout == TableLayout::Fixed && style.width.is_some() {
             table.columns = table.columns.max(table.said.len());
+        }
+        if table.columns > 0 {
+            for cell in &mut table.cells {
+                let remaining = table.columns.saturating_sub(cell.column).max(1);
+                cell.columns = cell.columns.min(remaining);
+            }
         }
         if style.is_rtl() && table.columns > 1 {
             let cols = table.columns;

@@ -6,8 +6,8 @@
 //! non-`<math>` root are hard errors.
 
 use crate::ast::{
-    BorderSide, Color, ColumnAlign, Direction, DisplayMode, Form, Length, MathRoot, Node,
-    OperatorAttrs, ScriptLevel, StyleOverrides, TableCell, Warning,
+    BorderSide, Color, ColumnAlign, Direction, DisplayMode, Form, Length, LineStyle, MathRoot,
+    Node, OperatorAttrs, PositionMode, ScriptLevel, StyleOverrides, TableCell, Warning,
 };
 use crate::mathvariant::{apply_variant, to_math_italic, MathVariant};
 
@@ -129,6 +129,10 @@ fn style_overrides(node: roxmltree::Node) -> StyleOverrides {
         face: node
             .attribute("data-cetak-face")
             .and_then(|value| value.parse().ok()),
+        center: matches!(
+            node.tag_name().name(),
+            "mfrac" | "munder" | "mover" | "munderover"
+        ),
         ..StyleOverrides::default()
     };
     if let Some(style) = node.attribute("style") {
@@ -143,6 +147,7 @@ fn apply_style_string(style: &str, styles: &mut StyleOverrides) {
     let mut widths = [0.0_f32; 4];
     let mut active = [false; 4];
     let mut colors: [Option<Color>; 4] = [None, None, None, None];
+    let mut line_styles = [LineStyle::Solid; 4];
     let mut any_border = false;
     for declaration in style.split(';') {
         let Some((name, value)) = declaration.split_once(':') else {
@@ -162,6 +167,9 @@ fn apply_style_string(style: &str, styles: &mut StyleOverrides) {
                 "margin-left" => styles.margin.get_or_insert([0.0; 4])[3] = px,
                 "width" => styles.width = Some(px),
                 "height" => styles.height = Some(px),
+                "line-height" => styles.line_height = Some(px),
+                "--math-rem" => styles.root_font_size = Some(px),
+                "--math-rlh" => styles.root_line_height = Some(px),
                 _ => {}
             }
         }
@@ -189,13 +197,90 @@ fn apply_style_string(style: &str, styles: &mut StyleOverrides) {
         if let Some(index) = side(&name) {
             any_border = true;
             if name.ends_with("-style") {
-                active[index] = !matches!(value.to_ascii_lowercase().as_str(), "none" | "hidden");
+                let style = parse_line_style(value);
+                active[index] = style.is_some();
+                if let Some(style) = style {
+                    line_styles[index] = style;
+                }
             } else {
                 colors[index] = parse_color(value);
             }
             continue;
         }
         match name.as_str() {
+            "position" => {
+                styles.position = match value.to_ascii_lowercase().as_str() {
+                    "relative" => PositionMode::Relative,
+                    "absolute" | "fixed" => PositionMode::Absolute,
+                    _ => PositionMode::Static,
+                };
+            }
+            "left" | "right" | "top" | "bottom" | "inset" => {
+                let sides: Vec<Length> =
+                    value.split_whitespace().filter_map(parse_length).collect();
+                let four = |sides: &[Length]| -> Option<[Length; 4]> {
+                    if sides.is_empty() {
+                        return None;
+                    }
+                    Some(match sides.len() {
+                        1 => [sides[0]; 4],
+                        2 => [sides[0], sides[1], sides[0], sides[1]],
+                        3 => [sides[0], sides[1], sides[2], sides[1]],
+                        _ => [sides[0], sides[1], sides[2], sides[3]],
+                    })
+                };
+                let parsed = if name == "inset" {
+                    four(&sides)
+                } else if sides.len() == 1 {
+                    Some([sides[0]; 4])
+                } else {
+                    None
+                };
+                if let Some([t, r, b, l]) = parsed {
+                    if name == "left" {
+                        styles.left = Some(l);
+                    } else if name == "right" {
+                        styles.right = Some(r);
+                    } else if name == "top" {
+                        styles.top = Some(t);
+                    } else if name == "bottom" {
+                        styles.bottom = Some(b);
+                    } else {
+                        styles.top = Some(t);
+                        styles.right = Some(r);
+                        styles.bottom = Some(b);
+                        styles.left = Some(l);
+                    }
+                }
+            }
+            "width" | "height" => {
+                if let Some(len) = parse_length(value) {
+                    match (name.as_str(), len) {
+                        ("width", Length::Percent(p)) => styles.width_percent = Some(p),
+                        ("height", Length::Percent(p)) => styles.height_percent = Some(p),
+                        _ => {}
+                    }
+                }
+            }
+            "clip-path" => {
+                let lower = value.trim();
+                if let Some(inner) = lower
+                    .strip_prefix("inset(")
+                    .and_then(|one| one.strip_suffix(')'))
+                {
+                    let sides: Vec<Length> =
+                        inner.split_whitespace().filter_map(parse_length).collect();
+                    if !sides.is_empty() {
+                        let four = match sides.len() {
+                            1 => [sides[0]; 4],
+                            2 => [sides[0], sides[1], sides[0], sides[1]],
+                            3 => [sides[0], sides[1], sides[2], sides[1]],
+                            _ => [sides[0], sides[1], sides[2], sides[3]],
+                        };
+                        styles.clip_inset = Some(four);
+                    }
+                }
+            }
             "padding" => {
                 let sides: Vec<f32> = value
                     .split_whitespace()
@@ -213,21 +298,13 @@ fn apply_style_string(style: &str, styles: &mut StyleOverrides) {
             }
             "border" => {
                 let mut width = 0.0_f32;
-                let mut is_active = false;
+                let mut found_style = None;
                 let mut color = None;
                 for token in value.split_whitespace() {
                     if let Ok(px) = parse_px(token) {
                         width = px;
-                    } else if token.eq_ignore_ascii_case("solid")
-                        || token.eq_ignore_ascii_case("double")
-                        || token.eq_ignore_ascii_case("dashed")
-                        || token.eq_ignore_ascii_case("dotted")
-                        || token.eq_ignore_ascii_case("groove")
-                        || token.eq_ignore_ascii_case("ridge")
-                        || token.eq_ignore_ascii_case("inset")
-                        || token.eq_ignore_ascii_case("outset")
-                    {
-                        is_active = true;
+                    } else if let Some(style) = parse_line_style(token) {
+                        found_style = Some(style);
                     } else if let Some(found) = parse_color(token) {
                         color = Some(found);
                     }
@@ -235,7 +312,10 @@ fn apply_style_string(style: &str, styles: &mut StyleOverrides) {
                 any_border = true;
                 for index in 0..4 {
                     widths[index] = width;
-                    active[index] = is_active && width > 0.0;
+                    active[index] = found_style.is_some() && width > 0.0;
+                    if let Some(style) = found_style {
+                        line_styles[index] = style;
+                    }
                     if color.is_some() {
                         colors[index] = color;
                     }
@@ -317,10 +397,25 @@ fn apply_style_string(style: &str, styles: &mut StyleOverrides) {
             sides[index] = BorderSide {
                 width: if active[index] { widths[index] } else { 0.0 },
                 color: colors[index],
+                style: line_styles[index],
             };
         }
         styles.box_border = Some(sides);
     }
+}
+
+fn parse_line_style(value: &str) -> Option<LineStyle> {
+    Some(match value.trim().to_ascii_lowercase().as_str() {
+        "solid" => LineStyle::Solid,
+        "dashed" => LineStyle::Dashed,
+        "dotted" => LineStyle::Dotted,
+        "double" => LineStyle::Double,
+        "groove" => LineStyle::Groove,
+        "ridge" => LineStyle::Ridge,
+        "inset" => LineStyle::Inset,
+        "outset" => LineStyle::Outset,
+        _ => return None,
+    })
 }
 
 fn parse_px(value: &str) -> Result<f32, ()> {
@@ -359,9 +454,10 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
                 source,
             }
         }
-        // `<semantics>` and legacy `<maction>` render their first child;
-        // annotations and alternate actions are ignored.
-        "semantics" | "maction" => match node.children().find(|c| c.is_element()) {
+        // `<semantics>` lays out as mrow (hidden annotations were removed by
+        // the caller); legacy `<maction>` renders its first child.
+        "semantics" => Node::Row(parse_children(node, warnings)),
+        "maction" => match node.children().find(|c| c.is_element()) {
             Some(first) => parse_node(first, warnings),
             None => Node::Row(Vec::new()),
         },
@@ -374,6 +470,7 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
                     [BorderSide {
                         width: 1.0,
                         color: Some(Color::rgb(0xFF, 0, 0)),
+                        style: LineStyle::Solid,
                     }; 4],
                 ),
                 ..StyleOverrides::default()
@@ -433,10 +530,7 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
                 maxsize: length_attr(node, "maxsize"),
             },
         },
-        "mtext" => Node::Text {
-            text: styled_text(node),
-            source: text_content(node),
-        },
+        "mtext" | "annotation" | "annotation-xml" => parse_mtext(node),
         "mrow" => Node::Row(parse_children(node, warnings)),
         "mfrac" => {
             let mut children = parse_children(node, warnings);
@@ -537,11 +631,16 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
                                     .min(cap)
                             };
                             let styles = style_overrides(cell);
+                            let row_span = cell
+                                .attribute("rowspan")
+                                .and_then(|value| value.trim().parse::<u32>().ok())
+                                .unwrap_or(1)
+                                .min(65_534);
                             TableCell {
                                 content: Node::Row(parse_children(cell, warnings)),
                                 padding: styles.padding,
                                 face: styles.face.or(row_face),
-                                row_span: span("rowspan", 65_534),
+                                row_span,
                                 col_span: span("columnspan", 1_000),
                             }
                         })
@@ -626,12 +725,93 @@ fn invalid_parsed(element: &str, children: Vec<Node>, warnings: &mut Vec<Warning
     Node::Row(children)
 }
 
+/// Text token, or HTML phrasing content rendered as inline boxes.
+fn parse_mtext(node: roxmltree::Node) -> Node {
+    if !node.children().any(|c| c.is_element()) {
+        return Node::Text {
+            text: styled_text(node),
+            source: text_content(node),
+        };
+    }
+    let children = parse_phrasing(node);
+    match children.as_slice() {
+        [] => Node::Row(Vec::new()),
+        [one] => one.clone(),
+        _ => Node::Row(children),
+    }
+}
+
+fn parse_phrasing(parent: roxmltree::Node) -> Vec<Node> {
+    let mut out = Vec::new();
+    for child in parent.children() {
+        if child.is_text() {
+            let text = child.text().unwrap_or("");
+            if !text.is_empty() {
+                out.push(Node::Text {
+                    text: text.to_owned(),
+                    source: text.to_owned(),
+                });
+            }
+            continue;
+        }
+        if !child.is_element() {
+            continue;
+        }
+        if child.tag_name().name() == "br" {
+            out.push(Node::Text {
+                text: " ".to_owned(),
+                source: " ".to_owned(),
+            });
+            continue;
+        }
+        let mut parsed = parse_phrasing(child);
+        if child.tag_name().name() == "q" {
+            let quote = |text: &str| Node::Text {
+                text: text.to_owned(),
+                source: text.to_owned(),
+            };
+            parsed.insert(0, quote("\u{201C}"));
+            parsed.push(quote("\u{201D}"));
+        }
+        let mut styles = style_overrides(child);
+        let width = styles.width;
+        let height = styles.height;
+        let empty = parsed.is_empty();
+        let inner = match parsed.as_slice() {
+            [] => Node::Row(Vec::new()),
+            [one] => one.clone(),
+            _ => Node::Row(parsed),
+        };
+        let inner = if empty && width.is_some() && height.is_some() {
+            // An empty inline-block box sits on the baseline at its bottom edge.
+            let space = Node::Space {
+                width: width.map(Length::Px),
+                height: height.map(Length::Px),
+                depth: Some(Length::Px(0.0)),
+            };
+            styles.width = None;
+            styles.height = None;
+            space
+        } else {
+            inner
+        };
+        if styles.is_empty() {
+            out.push(inner);
+        } else {
+            out.push(Node::Styled {
+                styles,
+                children: vec![inner],
+            });
+        }
+    }
+    out
+}
+
 fn parse_multiscripts(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
     let mut elements = node.children().filter(|c| c.is_element());
     let base = match elements.next() {
-        Some(b) if !matches!(b.tag_name().name(), "none" | "mprescripts") => {
-            Box::new(parse_node(b, warnings))
-        }
+        Some(b) if b.tag_name().name() == "none" => Box::new(Node::Row(Vec::new())),
+        Some(b) if b.tag_name().name() != "mprescripts" => Box::new(parse_node(b, warnings)),
         _ => return invalid(node, "mmultiscripts", "missing base".to_string(), warnings),
     };
     // Flat script slots, split at <mprescripts/>; <none/> is an empty slot.
@@ -867,6 +1047,17 @@ fn parse_length(s: &str) -> Option<Length> {
         "ex" => Some(Length::Ex(value)),
         "px" => Some(Length::Px(value)),
         "pt" => Some(Length::Pt(value)),
+        "cm" => Some(Length::Cm(value)),
+        "mm" => Some(Length::Mm(value)),
+        "in" => Some(Length::In(value)),
+        "pc" => Some(Length::Pc(value)),
+        "q" => Some(Length::Q(value)),
+        "ch" => Some(Length::Ch(value)),
+        "cap" => Some(Length::Cap(value)),
+        "ic" => Some(Length::Ic(value)),
+        "rem" => Some(Length::Rem(value)),
+        "lh" => Some(Length::Lh(value)),
+        "rlh" => Some(Length::Rlh(value)),
         "%" => Some(Length::Percent(value)),
         // Unitless nonzero numbers are invalid in MathML Core.
         "" if value == 0.0 => Some(Length::Px(0.0)),

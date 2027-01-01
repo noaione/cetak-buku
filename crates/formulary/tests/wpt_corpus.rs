@@ -156,7 +156,7 @@ fn check_invariants(markup: &str, font: &MathFont) -> Result<(), String> {
                     return Err(format!("bad glyph item: x={x} y={y} size={size}"));
                 }
             }
-            Item::Rule { x, y, w, h, .. }
+            Item::Rule { x, y, w, h, .. } | Item::Border { x, y, w, h, .. }
                 if (!(finite(x) && finite(y) && finite(w) && finite(h)) || w < 0.0 || h < 0.0) =>
             {
                 return Err(format!("bad rule item: x={x} y={y} w={w} h={h}"));
@@ -164,9 +164,10 @@ fn check_invariants(markup: &str, font: &MathFont) -> Result<(), String> {
             _ => {}
         }
     }
-    // Absolute lengths (px/pt attribute values) legitimately break linear
-    // scaling with font size, so only em/ex/%-free fragments are checked.
-    if !markup.contains("px") && !markup.contains("pt") {
+    // Absolute lengths (px, pt, cm, mm, in, pc, q) legitimately break
+    // linear scaling with font size, so only relative units are checked.
+    let absolute_units = ["px", "pt", "cm", "mm", "in\"", "in'", "pc", "q\"", "q'"];
+    if !absolute_units.iter().any(|unit| markup.contains(unit)) {
         let at32 = layout(&tree, font, &LayoutOptions { font_size: 32.0 });
         // Two UA styles have fixed 1px lengths that do not scale with font size:
         // mfrac's horizontal padding and merror's four-sided border.

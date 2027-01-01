@@ -27,6 +27,18 @@ pub enum Length {
     Px(f32),
     /// CSS points (`1pt = 96/72 px`).
     Pt(f32),
+    Cm(f32),
+    Mm(f32),
+    In(f32),
+    Pc(f32),
+    Q(f32),
+    /// Font-relative CSS units, resolved from the current/root font.
+    Ch(f32),
+    Cap(f32),
+    Ic(f32),
+    Rem(f32),
+    Lh(f32),
+    Rlh(f32),
     /// Percentage of a reference dimension; only meaningful where the spec
     /// defines one (e.g. `mpadded` uses the natural size).
     Percent(f32),
@@ -55,11 +67,34 @@ impl Color {
     }
 }
 
+/// Line style of a CSS border side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum LineStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+    Double,
+    Inset,
+    Outset,
+    Groove,
+    Ridge,
+}
+
 /// One CSS border side, resolved into layout units.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct BorderSide {
     pub width: f32,
     pub color: Option<Color>,
+    pub style: LineStyle,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PositionMode {
+    #[default]
+    Static,
+    Relative,
+    Absolute,
 }
 
 /// Style attributes valid on every MathML element, captured by a
@@ -85,6 +120,14 @@ pub struct StyleOverrides {
     /// CSS content-box width and block size.
     pub width: Option<f32>,
     pub height: Option<f32>,
+    pub width_percent: Option<f32>,
+    pub height_percent: Option<f32>,
+    pub position: PositionMode,
+    pub left: Option<Length>,
+    pub right: Option<Length>,
+    pub top: Option<Length>,
+    pub bottom: Option<Length>,
+    pub clip_inset: Option<[Length; 4]>,
     /// CSS visibility; `false` hides this subtree, children may override.
     pub visibility: Option<bool>,
     /// `dir`: layout direction for the subtree.
@@ -92,6 +135,14 @@ pub struct StyleOverrides {
     /// Internal face selection from the page font stack, as an index into the
     /// font list given to [`crate::layout_with_fonts`].
     pub face: Option<usize>,
+    /// Whether a fixed CSS box centers its contents horizontally (fractions,
+    /// under/over scripts), as MathML Core's layout algorithms do.
+    pub center: bool,
+    /// Computed CSS `line-height` in px, for MathML `lh` lengths.
+    pub line_height: Option<f32>,
+    /// Root-element font size and line-height in px, for `rem` and `rlh`.
+    pub root_font_size: Option<f32>,
+    pub root_line_height: Option<f32>,
 }
 
 impl StyleOverrides {

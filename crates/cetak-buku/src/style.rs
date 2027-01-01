@@ -255,6 +255,7 @@ words! {
         "block math" BlockMath,
         "flow-root" FlowRoot,
         "inline" Inline,
+        "inline math" InlineMath,
         "inline-block" InlineBlock,
         "list-item" ListItem,
         "ruby" Ruby,
@@ -2006,12 +2007,13 @@ pub fn turn(document: &Document, all: &mut Styles) -> Result<bool, PaintError> {
             Rc::make_mut(style).writing_mode = around;
         } else if style.writing_mode != around {
             let style = Rc::make_mut(style);
-            if style.display == Display::Inline {
+            if matches!(style.display, Display::Inline | Display::InlineMath) {
                 style.display = Display::InlineBlock;
             }
             let allowed = matches!(
                 style.display,
                 Display::InlineBlock
+                    | Display::InlineMath
                     | Display::Block
                     | Display::BlockMath
                     | Display::FlowRoot
@@ -2031,7 +2033,7 @@ pub fn turn(document: &Document, all: &mut Styles) -> Result<bool, PaintError> {
             // A line is always from its right to its left, so what is only a part of one is too.
             let is_box = !matches!(
                 style.display,
-                Display::Inline | Display::Ruby | Display::RubyText
+                Display::Inline | Display::InlineMath | Display::Ruby | Display::RubyText
             );
             *style = Rc::new(match is_box || is_image || style.goes_up() {
                 true => style.flowing(),
@@ -2441,6 +2443,11 @@ pub fn styles(
         }
         let is_free = is_free || style.float != Float::None;
         let is_image = matches!(element.name.as_str(), "img" | "svg" | "math");
+        if matches!(style.display, Display::InlineMath | Display::BlockMath)
+            && !inside_math(document, at)
+        {
+            style.display = Display::Block;
+        }
         style.display = match style.display {
             other if !has_box => other,
             Display::Table | Display::InlineTable if is_free && !is_image => Display::Table,
@@ -2580,7 +2587,7 @@ pub fn first_lines(
         let (Some(base), Some(element)) = (base, document.element(owner)) else {
             continue;
         };
-        if element.is_generated() {
+        if element.is_generated() || is_mathml_name(&element.name) {
             continue;
         }
         let mut found: Vec<(_, &Declaration)> = Vec::new();
@@ -2837,15 +2844,19 @@ pub fn first_letters(document: &Document, rules: &[Rule], styles: &Styles) -> Ve
         let has_lines = matches!(
             style.display,
             Display::Block
-                | Display::BlockMath
                 | Display::FlowRoot
                 | Display::ListItem
+                | Display::Inline
                 | Display::InlineBlock
                 | Display::Cell
                 | Display::Caption
         );
         let is_it = |one: &&Selector| one.generates(document, owner, "::first-letter");
-        if has_lines && !element.is_generated() && selectors.iter().any(is_it) {
+        if has_lines
+            && !element.is_generated()
+            && !is_mathml_name(&element.name)
+            && selectors.iter().any(is_it)
+        {
             // An element that is further in comes later, and counts more.
             all.extend(first_letter(document, styles, owner).map(|one| (one.text, one)));
         }
@@ -2890,12 +2901,19 @@ fn first_letter(document: &Document, styles: &Styles, owner: usize) -> Option<Le
                 continue;
             }
         };
+        if is_mathml_name(&element.name) {
+            return None;
+        }
         let is_drawing = matches!(element.name.as_str(), "img" | "svg" | "br");
         if style.float != Float::None || style.is_out() {
             skipped = Some(text);
         } else if matches!(
             style.display,
-            Display::InlineBlock | Display::InlineTable | Display::Table
+            Display::InlineBlock
+                | Display::InlineTable
+                | Display::Table
+                | Display::InlineMath
+                | Display::BlockMath
         ) || style.display.has_boxes()
             || is_drawing && style.display == Display::Inline
         {
@@ -3163,6 +3181,53 @@ fn marks(language: &str) -> [[&'static str; 2]; 2] {
         "sv" => [["”", "”"], ["’", "’"]],
         _ => [["“", "”"], ["‘", "’"]],
     }
+}
+
+fn is_mathml_name(name: &str) -> bool {
+    matches!(
+        name,
+        "math"
+            | "mrow"
+            | "mi"
+            | "mn"
+            | "mo"
+            | "mtext"
+            | "ms"
+            | "mspace"
+            | "mfenced"
+            | "mfrac"
+            | "msqrt"
+            | "mroot"
+            | "mstyle"
+            | "merror"
+            | "mpadded"
+            | "mphantom"
+            | "menclose"
+            | "msub"
+            | "msup"
+            | "msubsup"
+            | "munder"
+            | "mover"
+            | "munderover"
+            | "mmultiscripts"
+            | "mprescripts"
+            | "none"
+            | "mtable"
+            | "mtr"
+            | "mtd"
+            | "maligngroup"
+            | "malignmark"
+            | "maction"
+            | "semantics"
+            | "annotation"
+            | "annotation-xml"
+            | "mglyph"
+    )
+}
+
+fn inside_math(document: &Document, at: usize) -> bool {
+    std::iter::successors(Some(at), |&at| document.nodes[at].parent)
+        .any(|at| document.element(at).is_some_and(|one| one.name == "math"))
 }
 
 fn inside_svg(document: &Document, at: usize) -> bool {

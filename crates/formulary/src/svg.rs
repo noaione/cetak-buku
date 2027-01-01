@@ -93,6 +93,19 @@ pub fn to_svg_with_fonts(layout: &Layout, fonts: &[MathFont]) -> String {
                     fill(color)
                 );
             }
+            Item::Border {
+                x, y, w, h, color, ..
+            } => {
+                let _ = writeln!(
+                    svg,
+                    r#"<rect x="{}" y="{}" width="{}" height="{}"{}/>"#,
+                    fmt(x),
+                    fmt(y),
+                    fmt(w),
+                    fmt(h),
+                    fill(color)
+                );
+            }
             Item::Background { x, y, w, h, color } => {
                 let _ = writeln!(
                     svg,

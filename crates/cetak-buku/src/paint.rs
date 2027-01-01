@@ -802,7 +802,11 @@ impl Collect<'_> {
         };
         let mut group = Group::default();
         let mut own = Vec::new();
-        self.look(fragment, &state, &mut own);
+        if style.display == crate::style::Display::Cell {
+            self.look_back(fragment, &state, &mut own);
+        } else {
+            self.look(fragment, &state, &mut own);
+        }
         let mut positioned = Vec::new();
         self.inside(fragment, &state, &mut group, &mut positioned);
         // It keeps the order of the document for those with the same number.
@@ -814,6 +818,9 @@ impl Collect<'_> {
         all.extend(positioned.into_iter().flat_map(|one| one.ops));
         all.extend(group.join());
         all.extend(above.into_iter().flat_map(|one| one.ops));
+        if style.display == crate::style::Display::Cell {
+            self.look_border(fragment, &state, &mut all);
+        }
         let op = |clips, what| Op {
             place: Affine::IDENTITY,
             clips,
@@ -848,6 +855,11 @@ impl Collect<'_> {
 
     /// The background and borders of a box.
     fn look<'a>(&self, fragment: &'a Fragment, state: &State, out: &mut Vec<Op<'a>>) {
+        self.look_back(fragment, state, out);
+        self.look_border(fragment, state, out);
+    }
+
+    fn look_back<'a>(&self, fragment: &'a Fragment, state: &State, out: &mut Vec<Op<'a>>) {
         if fragment.style.visibility != Visibility::Visible {
             return;
         }
@@ -914,6 +926,36 @@ impl Collect<'_> {
             self.bg_images,
             out,
         );
+    }
+
+    fn look_border<'a>(&self, fragment: &'a Fragment, state: &State, out: &mut Vec<Op<'a>>) {
+        if fragment.style.visibility != Visibility::Visible {
+            return;
+        }
+        let less = fragment
+            .look
+            .legend
+            .as_ref()
+            .map_or((0.0, 0.0), |legend| legend.less);
+        let rect = Rect {
+            x: 0.0,
+            y: less.0,
+            width: fragment.rect.width,
+            height: fragment.rect.height - less.0 - less.1,
+        };
+        let border = fragment.style.border();
+        let uncut = match &fragment.look.slice {
+            Some(slice) => {
+                let mut whole = area(rect);
+                whole.y0 -= slice.above;
+                whole.y1 = whole.y0 + slice.height;
+                (
+                    whole,
+                    [slice.border.0, border[1], slice.border.1, border[3]],
+                )
+            }
+            None => (area(rect), border),
+        };
         let mut state = state.clone();
         if let Some(legend) = &fragment.look.legend {
             let mut path = area(rect).to_path(0.1);
@@ -1007,10 +1049,17 @@ impl Collect<'_> {
                         }
                         let state = enter(child, state.clone());
                         let mut ops = Vec::new();
-                        self.look(child, &state, &mut ops);
+                        if style.display == crate::style::Display::Cell {
+                            self.look_back(child, &state, &mut ops);
+                        } else {
+                            self.look(child, &state, &mut ops);
+                        }
                         let mut own = Group::default();
                         self.inside(child, &state, &mut own, positioned);
                         ops.extend(own.join());
+                        if style.display == crate::style::Display::Cell {
+                            self.look_border(child, &state, &mut ops);
+                        }
                         match style.is_positioned() {
                             true => positioned[at].ops = ops,
                             false if is_float => group.floats.extend(ops),
@@ -1018,8 +1067,14 @@ impl Collect<'_> {
                         }
                     } else {
                         let state = enter(child, state.clone());
-                        self.look(child, &state, &mut group.back);
-                        self.inside(child, &state, group, positioned);
+                        if style.display == crate::style::Display::Cell {
+                            self.look_back(child, &state, &mut group.back);
+                            self.inside(child, &state, group, positioned);
+                            self.look_border(child, &state, &mut group.front);
+                        } else {
+                            self.look(child, &state, &mut group.back);
+                            self.inside(child, &state, group, positioned);
+                        }
                     }
                 }
                 Piece::Inline(style, rect, border, bg_offset) => {
@@ -1767,20 +1822,20 @@ fn spread(
 }
 
 /// The borders of a box.
-fn borders<'a>(style: &Style, rect: Rect, border: [f64; 4], state: &State, out: &mut Vec<Op<'a>>) {
+fn border_paths(
+    rect: Rect,
+    border: [f64; 4],
+    colors: [[u8; 4]; 4],
+    styles: [BorderStyle; 4],
+    round: [(f64, f64); 4],
+    writing_mode: WritingMode,
+) -> Vec<(BezPath, [u8; 4])> {
     if border == [0.0; 4] {
-        return;
+        return Vec::new();
     }
-    let mut add = |what| {
-        out.push(Op {
-            place: state.place,
-            clips: Rc::clone(&state.clips),
-            what,
-        });
-    };
+    let mut out = Vec::new();
     let whole = area(rect);
-    let round = style.corners((rect.width, rect.height));
-    let is_round = style.is_round();
+    let is_round = round.iter().any(|&(x, y)| x > 0.0 && y > 0.0);
     // What is left of a box without a part of its borders, from its outside.
     let inset = |part: f64| {
         let [top, right, bottom, left] = border.map(|side| side * part);
@@ -1797,7 +1852,6 @@ fn borders<'a>(style: &Style, rect: Rect, border: [f64; 4], state: &State, out: 
         }
         (area, corners)
     };
-    let (colors, styles) = (style.border_colors(), style.border_styles());
     let there: Vec<usize> = (0..4).filter(|&side| border[side] > 0.0).collect();
     let (color, look) = (colors[there[0]], styles[there[0]]);
     let all_same = there.iter().all(|&side| colors[side] == color);
@@ -1832,8 +1886,8 @@ fn borders<'a>(style: &Style, rect: Rect, border: [f64; 4], state: &State, out: 
             }
             _ => ring(0.0, 1.0),
         };
-        add(What::Shape(path, color));
-        return;
+        out.push((path, color));
+        return out;
     }
 
     // The corners of a box from the top left one, each cut in two where the borders next to it meet.
@@ -1887,7 +1941,7 @@ fn borders<'a>(style: &Style, rect: Rect, border: [f64; 4], state: &State, out: 
             path
         };
         // The light is at the top left of the page as it is seen.
-        let seen = match style.writing_mode {
+        let seen = match writing_mode {
             WritingMode::Horizontal => side,
             WritingMode::SidewaysLeft => (side + 3) % 4,
             _ => next,
@@ -1920,28 +1974,45 @@ fn borders<'a>(style: &Style, rect: Rect, border: [f64; 4], state: &State, out: 
                 path.extend(band(1.0 - line, 1.0));
             }
             style @ (BorderStyle::Inset | BorderStyle::Outset) => {
-                add(What::Shape(
-                    band(0.0, 1.0),
-                    shade(style == BorderStyle::Inset),
-                ));
+                out.push((band(0.0, 1.0), shade(style == BorderStyle::Inset)));
             }
             // One that is thinner has no room for both halves.
             style @ (BorderStyle::Groove | BorderStyle::Ridge) if border[side] >= 2.0 => {
                 let is_groove = style == BorderStyle::Groove;
                 let half = (border[side] / 2.0).ceil() / border[side];
-                add(What::Shape(band(0.0, half), shade(is_groove)));
-                add(What::Shape(band(half, 1.0), shade(!is_groove)));
+                out.push((band(0.0, half), shade(is_groove)));
+                out.push((band(half, 1.0), shade(!is_groove)));
             }
             _ => path.extend(band(0.0, 1.0)),
         }
         // As one shape, the sides have no line where they meet.
         if !all_same {
             let path = std::mem::take(&mut path);
-            add(What::Shape(path, colors[side]));
+            out.push((path, colors[side]));
         }
     }
     if all_same && color[3] > 0 {
-        add(What::Shape(path, color));
+        out.push((path, color));
+    }
+    out
+}
+
+/// Draws the borders of a box, using the same path construction as HTML boxes.
+fn borders<'a>(style: &Style, rect: Rect, border: [f64; 4], state: &State, out: &mut Vec<Op<'a>>) {
+    let paths = border_paths(
+        rect,
+        border,
+        style.border_colors(),
+        style.border_styles(),
+        style.corners((rect.width, rect.height)),
+        style.writing_mode,
+    );
+    for (path, color) in paths {
+        out.push(Op {
+            place: state.place,
+            clips: Rc::clone(&state.clips),
+            what: What::Shape(path, color),
+        });
     }
 }
 
@@ -2126,6 +2197,27 @@ fn mix(mode: BlendMode) -> Mix {
     }
 }
 
+/// Snap an axis-aligned fill rectangle to whole device pixels, as box
+/// backgrounds are rasterized in browsers. Other transforms keep their shape.
+fn snap_fill(area: Area, transform: Affine) -> Option<Area> {
+    let [a, b, c, d, _, _] = transform.as_coeffs();
+    if b.abs() > 1e-9 || c.abs() > 1e-9 || a <= 0.0 || d <= 0.0 || (a - d).abs() > 1e-9 {
+        return None;
+    }
+    let (p0, p1) = (
+        transform * Point::new(area.x0, area.y0),
+        transform * Point::new(area.x1, area.y1),
+    );
+    let (x0, y0, x1, y1) = (p0.x.round(), p0.y.round(), p1.x.round(), p1.y.round());
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let inv = transform.inverse();
+    let q0 = inv * Point::new(x0, y0);
+    let q1 = inv * Point::new(x1, y1);
+    Some(Area::new(q0.x, q0.y, q1.x, q1.y))
+}
+
 fn render_ops(
     context: &mut RenderContext,
     ops: &[Op],
@@ -2154,11 +2246,13 @@ fn render_ops(
             }
             context.set_fill_rule(Fill::NonZero);
         }
-        context.set_transform(view * op.place);
+        let place = view * op.place;
+        context.set_transform(place);
         match &op.what {
             What::Fill(area, color) => {
                 context.set_paint(paint(*color));
-                context.fill_rect(area);
+                let snapped = snap_fill(*area, place).unwrap_or(*area);
+                context.fill_rect(&snapped);
             }
             What::Shape(path, color) => {
                 context.set_paint(paint(*color));
@@ -2268,7 +2362,7 @@ fn render_ops(
                 drawing.draw(context, book.1, view * op.place * place)?;
                 context.pop_clip();
             }
-            What::Math(math, rect, color) => render_math(context, math, *rect, *color),
+            What::Math(math, rect, color) => render_math(context, math, *rect, *color, place),
             What::Text(text) => render_text(context, text),
             What::Together(opacity, ops) => {
                 context.push_opacity_layer(*opacity as f32);
@@ -2590,14 +2684,64 @@ fn render_lines(context: &mut RenderContext, text: &Text, path: &BezPath, throug
     }
 }
 
-fn render_math(context: &mut RenderContext, math: &math::Math, rect: Rect, inherited: [u8; 4]) {
+fn render_math(
+    context: &mut RenderContext,
+    math: &math::Math,
+    rect: Rect,
+    inherited: [u8; 4],
+    place: Affine,
+) {
     let scale = match (math.width > 0.0, rect.width > 0.0) {
         (true, true) => rect.width / math.width,
         _ => 1.0,
     };
     let top = rect.y + math.ascent * scale;
-    for item in &math.items {
-        match *item {
+    let area = |x: f64, y: f64, width: f64, height: f64| {
+        Area::new(
+            rect.x + x * scale,
+            top + y * scale,
+            rect.x + (x + width) * scale,
+            top + (y + height) * scale,
+        )
+    };
+    let fill_area = |x: f64, y: f64, width: f64, height: f64| {
+        let raw = area(x, y, width, height);
+        snap_fill(raw, place).unwrap_or(raw)
+    };
+    let mut background: Option<([u8; 4], BezPath)> = None;
+    let flush = |context: &mut RenderContext, background: &mut Option<([u8; 4], BezPath)>| {
+        if let Some((color, path)) = background.take() {
+            context.set_paint(paint(color));
+            context.fill_path(&path);
+        }
+    };
+    let mut at = 0;
+    while at < math.items.len() {
+        if let Some(border) = math_border_box(&math.items[at..], inherited) {
+            flush(context, &mut background);
+            let local = Rect {
+                x: rect.x + border.x * scale,
+                y: top + border.y * scale,
+                width: border.width * scale,
+                height: border.height * scale,
+            };
+            let widths = border.sides.map(|side| side * scale);
+            let paths = border_paths(
+                local,
+                widths,
+                border.colors,
+                border.styles,
+                [(0.0, 0.0); 4],
+                WritingMode::Horizontal,
+            );
+            for (path, color) in paths {
+                context.set_paint(paint(color));
+                context.fill_path(&path);
+            }
+            at += 4;
+            continue;
+        }
+        match math.items[at] {
             MathItem::Background {
                 x,
                 y,
@@ -2605,13 +2749,14 @@ fn render_math(context: &mut RenderContext, math: &math::Math, rect: Rect, inher
                 height,
                 color,
             } => {
-                context.set_paint(paint(color));
-                context.fill_rect(&Area::new(
-                    rect.x + x * scale,
-                    top + y * scale,
-                    rect.x + (x + width) * scale,
-                    top + (y + height) * scale,
-                ));
+                let area = fill_area(x, y, width, height);
+                match &mut background {
+                    Some((same, path)) if *same == color => path.extend(area.to_path(0.1)),
+                    _ => {
+                        flush(context, &mut background);
+                        background = Some((color, area.to_path(0.1)));
+                    }
+                }
             }
             MathItem::Rule {
                 x,
@@ -2620,13 +2765,9 @@ fn render_math(context: &mut RenderContext, math: &math::Math, rect: Rect, inher
                 height,
                 color,
             } => {
+                flush(context, &mut background);
                 context.set_paint(paint(color.unwrap_or(inherited)));
-                context.fill_rect(&Area::new(
-                    rect.x + x * scale,
-                    top + y * scale,
-                    rect.x + (x + width) * scale,
-                    top + (y + height) * scale,
-                ));
+                context.fill_rect(&area(x, y, width, height));
             }
             MathItem::Glyph {
                 glyph,
@@ -2638,6 +2779,7 @@ fn render_math(context: &mut RenderContext, math: &math::Math, rect: Rect, inher
                 color,
                 mirrored,
             } => {
+                flush(context, &mut background);
                 let mut path = BezPath::new();
                 math.faces[usize::from(face)].outline_math(
                     glyph,
@@ -2650,8 +2792,128 @@ fn render_math(context: &mut RenderContext, math: &math::Math, rect: Rect, inher
                 context.set_paint(paint(color.unwrap_or(inherited)));
                 context.fill_path(&path);
             }
+            MathItem::Border {
+                x,
+                y,
+                width,
+                height,
+                color,
+                ..
+            } => {
+                flush(context, &mut background);
+                context.set_paint(paint(color.unwrap_or(inherited)));
+                context.fill_rect(&area(x, y, width, height));
+            }
+        }
+        at += 1;
+    }
+    flush(context, &mut background);
+}
+
+/// Four consecutive border-side items forming a rectangle.
+struct BorderBox {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    sides: [f64; 4],
+    colors: [[u8; 4]; 4],
+    styles: [BorderStyle; 4],
+}
+
+fn math_border_box(items: &[MathItem], inherited: [u8; 4]) -> Option<BorderBox> {
+    if items.len() < 4 {
+        return None;
+    }
+    let near = |one: f64, other: f64| (one - other).abs() < 1e-3;
+    let mut rules = [(
+        0.0_f64,
+        0.0_f64,
+        0.0_f64,
+        0.0_f64,
+        [0u8; 4],
+        BorderStyle::Solid,
+    ); 4];
+    for (at, rule) in rules.iter_mut().enumerate() {
+        match items[at] {
+            MathItem::Rule {
+                x,
+                y,
+                width,
+                height,
+                color,
+            } if width > 0.0 && height > 0.0 => {
+                *rule = (
+                    x,
+                    y,
+                    width,
+                    height,
+                    color.unwrap_or(inherited),
+                    BorderStyle::Solid,
+                );
+            }
+            MathItem::Border {
+                x,
+                y,
+                width,
+                height,
+                color,
+                style,
+            } if width > 0.0 && height > 0.0 => {
+                *rule = (x, y, width, height, color.unwrap_or(inherited), style);
+            }
+            _ => return None,
         }
     }
+    let x = rules.iter().map(|r| r.0).fold(f64::INFINITY, f64::min);
+    let y = rules.iter().map(|r| r.1).fold(f64::INFINITY, f64::min);
+    let right = rules
+        .iter()
+        .map(|r| r.0 + r.2)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let bottom = rules
+        .iter()
+        .map(|r| r.1 + r.3)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let (width, height) = (right - x, bottom - y);
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let mut sides = [None; 4];
+    let mut colors = [[0u8; 4]; 4];
+    let mut styles = [BorderStyle::Solid; 4];
+    for &(rx, ry, rw, rh, color, style) in &rules {
+        let side = if near(rx, x) && near(rw, width) && near(ry, y) && rh < height {
+            Some(0)
+        } else if near(rx, x) && near(rw, width) && near(ry + rh, bottom) && rh < height {
+            Some(2)
+        } else if near(ry, y) && near(rh, height) && near(rx, x) && rw < width {
+            Some(3)
+        } else if near(ry, y) && near(rh, height) && near(rx + rw, right) && rw < width {
+            Some(1)
+        } else {
+            None
+        };
+        let side = side?;
+        if sides[side]
+            .replace(if side == 0 || side == 2 { rh } else { rw })
+            .is_some()
+        {
+            return None;
+        }
+        colors[side] = color;
+        styles[side] = style;
+    }
+    let sides = sides.map(|one| one.unwrap_or(0.0));
+    Some(BorderBox {
+        x,
+        y,
+        width,
+        height,
+        sides,
+        colors,
+        styles,
+    })
 }
 
 fn render_text(context: &mut RenderContext, text: &Text) {

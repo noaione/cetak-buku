@@ -121,6 +121,7 @@ pub struct MathFont<'a> {
     ascent: f32,
     descent: f32,
     x_height: Option<f32>,
+    cap_height: Option<f32>,
     charmap: Charmap<'a>,
     metrics: GlyphMetrics<'a>,
     outlines: OutlineGlyphCollection<'a>,
@@ -261,6 +262,7 @@ impl<'a> MathFont<'a> {
             ascent: metrics.ascent,
             descent: -metrics.descent,
             x_height: metrics.x_height,
+            cap_height: metrics.cap_height,
             charmap: font.charmap(),
             metrics: font.glyph_metrics(Size::unscaled(), LocationRef::default()),
             outlines: font.outline_glyphs(),
@@ -639,6 +641,12 @@ impl<'a> MathFont<'a> {
             }
         }
         kern.kern(index).map_or(0.0, |v| f32::from(v.value))
+    }
+
+    /// Cap height in design units, with a common fallback when the OS/2 table
+    /// doesn't provide one.
+    pub(crate) fn cap_height(&self) -> f32 {
+        self.cap_height.unwrap_or(self.units_per_em * 0.7)
     }
 
     /// x-height in design units, with a common fallback when the OS/2 table

@@ -29,7 +29,7 @@ use crate::style::{
     ReflectSide, Repeat, ShapeBase, ShapeCommand, Style, Visibility, WritingMode, fitting, px,
 };
 use crate::svg::Svg;
-use crate::{PaintError, Word};
+use crate::{Files, PaintError, Word};
 
 /// The longest side of a page.
 pub const MAX_SIDE: u32 = 16_384;
@@ -87,8 +87,8 @@ enum What<'a> {
     Together(f64, Vec<Op<'a>>),
     /// Drawn through a CSS `mix-blend-mode`.
     Blend(BlendMode, Vec<Op<'a>>),
-    /// Drawn through supported CSS `filter` operations.
-    Filtered(Rc<[FilterOp]>, &'a Style, Vec<Op<'a>>),
+    /// Drawn through supported CSS `filter` operations, for the size of its box.
+    Filtered(Rc<[FilterOp]>, &'a Style, (f64, f64), Vec<Op<'a>>),
     /// Drawn through CSS mask layers.
     Masked {
         layers: Vec<MaskLayer<'a>>,
@@ -453,8 +453,8 @@ impl AsSvg<'_> {
                     *color,
                     *inset,
                 ),
-                What::Filtered(ops_list, style, ops) => {
-                    let id = self.filter_from_ops(ops_list, style);
+                What::Filtered(ops_list, style, _, ops) => {
+                    let id = self.filter_from_ops(ops_list, style)?;
                     let _ = write!(self.body, "<g filter=\"url(#{id})\">");
                     opened += 1;
                     self.emit_ops(ops)?;
@@ -1083,7 +1083,11 @@ impl AsSvg<'_> {
         }
     }
 
-    fn filter_from_ops(&mut self, ops_list: &[FilterOp], style: &Style) -> String {
+    fn filter_from_ops(
+        &mut self,
+        ops_list: &[FilterOp],
+        style: &Style,
+    ) -> Result<String, PaintError> {
         let id = self.next_id();
         let mut def = format!(
             "<filter id=\"{id}\" filterUnits=\"userSpaceOnUse\" x=\"-100000\" y=\"-100000\" width=\"200000\" height=\"200000\">"
@@ -1115,6 +1119,9 @@ impl AsSvg<'_> {
                         amount.clamp(0.0, 1.0)
                     );
                 }
+                FilterOp::Svg { .. } | FilterOp::Url { .. } => {
+                    return Err(self.unsupported("a CSS `filter: url()` in HTML"));
+                }
                 other => {
                     if let Some(matrix) = filter_matrix(other) {
                         let values: Vec<String> =
@@ -1130,7 +1137,7 @@ impl AsSvg<'_> {
         }
         def.push_str("</filter>");
         self.defs.push_str(&def);
-        id
+        Ok(id)
     }
 }
 
@@ -1158,7 +1165,7 @@ fn text_order(fragment: &Fragment, order: &mut HashMap<usize, usize>) {
 fn find_words(ops: &[Op], order: &HashMap<usize, usize>, all: &mut Vec<(usize, Word)>) {
     for op in ops {
         match &op.what {
-            What::Together(_, ops) | What::Blend(_, ops) | What::Filtered(_, _, ops) => {
+            What::Together(_, ops) | What::Blend(_, ops) | What::Filtered(_, _, _, ops) => {
                 find_words(ops, order, all)
             }
             What::Masked { body, .. } | What::Reflected { body, .. } => {
@@ -1390,6 +1397,7 @@ pub fn draw(
     page: &Fragment,
     images: &[Loaded],
     bg_images: &BgMap,
+    files: &Files,
     (library, spare): (&dyn Images, &Spare),
     scale: Scale,
 ) -> Result<Drawn, PaintError> {
@@ -1403,7 +1411,11 @@ pub fn draw(
     } else {
         Some(render(
             &ops,
-            (images, library),
+            Book {
+                images,
+                library,
+                files,
+            },
             (size, spare),
             view,
             under.is_none(),
@@ -1469,7 +1481,7 @@ fn is_moved(place: Affine) -> bool {
 fn sharpest(ops: &[Op], images: &[Loaded], most: &mut f64) {
     for op in ops {
         match &op.what {
-            What::Together(_, ops) | What::Blend(_, ops) | What::Filtered(_, _, ops) => {
+            What::Together(_, ops) | What::Blend(_, ops) | What::Filtered(_, _, _, ops) => {
                 sharpest(ops, images, most);
             }
             What::Masked { body, .. } | What::Reflected { body, .. } => {
@@ -1561,7 +1573,7 @@ fn ops<'a>(page: &'a Fragment, bg_images: &'a BgMap) -> Vec<Op<'a>> {
 fn has_blend(ops: &[Op]) -> bool {
     ops.iter().any(|op| match &op.what {
         What::Blend(..) => true,
-        What::Together(_, inner) | What::Filtered(_, _, inner) => has_blend(inner),
+        What::Together(_, inner) | What::Filtered(_, _, _, inner) => has_blend(inner),
         What::Masked { body, .. } | What::Reflected { body, .. } => has_blend(body),
         _ => false,
     })
@@ -1902,7 +1914,12 @@ impl Collect<'_> {
             all = vec![Op {
                 place,
                 clips: Rc::default(),
-                what: What::Filtered(Rc::clone(&style.filter), style, all),
+                what: What::Filtered(
+                    Rc::clone(&style.filter),
+                    style,
+                    (fragment.rect.width, fragment.rect.height),
+                    all,
+                ),
             }];
         }
         let layers = mask_layers(fragment, style, state, self.page, self.bg_images);
@@ -3724,7 +3741,12 @@ fn dashed(line: &BezPath, width: f64, style: BorderStyle) -> BezPath {
 }
 
 /// The images of a page by their number, and what resizes them.
-type Book<'a> = (&'a [Loaded], &'a dyn Images);
+#[derive(Clone, Copy)]
+struct Book<'a> {
+    images: &'a [Loaded],
+    library: &'a dyn Images,
+    files: &'a Files<'a>,
+}
 
 /// The memory of pages that are done.
 pub type Spare = Mutex<Vec<Vec<u8>>>;
@@ -4029,11 +4051,13 @@ fn apply_opacity(pixmap: Pixmap, width: u16, height: u16, amount: f64) -> Pixmap
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_filtered_pixels(
     context: &mut RenderContext,
     ops_list: &[FilterOp],
     style: &Style,
     ops: &[Op],
+    size: (f64, f64),
     book: Book,
     view: Affine,
     place: Affine,
@@ -4076,6 +4100,22 @@ fn render_filtered_pixels(
                             edge_mode: EdgeMode::None,
                         }),
                     )
+                }
+                FilterOp::Svg { defs, id, base } => crate::svg::apply_css_filter(
+                    pixmap,
+                    defs,
+                    id,
+                    base,
+                    size,
+                    place,
+                    book.files,
+                    book.library,
+                )?,
+                FilterOp::Url { .. } => {
+                    return Err(PaintError::Unsupported {
+                        what: "a CSS `filter: url()`".into(),
+                        element: "HTML".into(),
+                    });
                 }
                 _ => pixmap,
             }
@@ -4157,14 +4197,14 @@ fn render_ops(
                 context.pop_clip();
             }
             What::BgPicture(shape, tile, repeat, idx, part) => {
-                let image = &*book.0[*idx].1;
+                let image = &*book.images[*idx].1;
                 let image = match part {
                     Some(part) => &Made(cut_out(image, *part)?),
                     None => image,
                 };
                 context.push_clip_path(shape);
                 let inside = shape.bounding_box();
-                let image = (image, book.1);
+                let image = (image, book.library);
                 render_bg_picture(context, inside, *tile, *repeat, image, view * op.place)?;
                 context.pop_clip();
             }
@@ -4233,7 +4273,7 @@ fn render_ops(
                 let clip = picture.clip.map_or(rect, area);
                 pixmap(
                     context,
-                    (&*book.0[picture.image].1, book.1),
+                    (&*book.images[picture.image].1, book.library),
                     &mut None,
                     rect,
                     clip,
@@ -4243,7 +4283,7 @@ fn render_ops(
             What::Svg(drawing, rect, clip) => {
                 context.push_clip_path(&clip.to_path(0.1));
                 let place = Affine::translate(rect.origin().to_vec2());
-                drawing.draw(context, book.1, view * op.place * place)?;
+                drawing.draw(context, book.library, view * op.place * place)?;
                 context.pop_clip();
             }
             What::Math(math, rect, color) => render_math(context, math, *rect, *color, place),
@@ -4254,9 +4294,14 @@ fn render_ops(
                 context.pop_layer();
             }
             What::Blend(_, ops) => render_ops(context, ops, book, view)?,
-            What::Filtered(ops_list, style, ops) => {
-                if ops_list.iter().any(has_color_matrix) {
-                    render_filtered_pixels(context, ops_list, style, ops, book, view, place)?;
+            What::Filtered(ops_list, style, size, ops) => {
+                if ops_list
+                    .iter()
+                    .any(|op| has_color_matrix(op) || matches!(op, FilterOp::Svg { .. }))
+                {
+                    render_filtered_pixels(
+                        context, ops_list, style, ops, *size, book, view, place,
+                    )?;
                 } else {
                     // One that does nothing still keeps what is in it apart from the rest.
                     context.push_opacity_layer(1.0);

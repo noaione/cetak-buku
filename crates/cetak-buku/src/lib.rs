@@ -225,6 +225,7 @@ impl Painter {
                 page,
                 images,
                 bg,
+                files,
                 (&*self.images, &self.spare),
                 options.scale,
             )?;
@@ -303,7 +304,7 @@ impl Painter {
                     continue;
                 }
                 let page = pages::page(column, part, whole, (margin, margin));
-                let drawn = paint::draw(&page, images, bg, library, scale)?;
+                let drawn = paint::draw(&page, images, bg, files, library, scale)?;
                 let page = Page {
                     under: drawn.under,
                     over: drawn.over,
@@ -416,6 +417,7 @@ impl Painter {
                     page,
                     images,
                     bg,
+                    files,
                     (&*self.images, &self.spare),
                     Scale::Times(1.0),
                 )
@@ -522,8 +524,15 @@ impl Painter {
             } else {
                 base_document.take().unwrap()
             };
-            let mut styles =
-                style::styles(&document, &sheets.rules, room, &containers, files, &measure)?;
+            let mut styles = style::styles(
+                &document,
+                &sheets.rules,
+                room,
+                &containers,
+                files,
+                path,
+                &measure,
+            )?;
             if !has_containers {
                 has_containers = styles.iter().any(|s| {
                     s.as_ref()
@@ -534,8 +543,15 @@ impl Painter {
             let letters = style::first_letters(&document, &sheets.rules, &styles);
             if !letters.is_empty() {
                 document = document.split(letters);
-                styles =
-                    style::styles(&document, &sheets.rules, room, &containers, files, &measure)?;
+                styles = style::styles(
+                    &document,
+                    &sheets.rules,
+                    room,
+                    &containers,
+                    files,
+                    path,
+                    &measure,
+                )?;
             }
             style::lift(&mut document, &mut styles);
             let document = &document;

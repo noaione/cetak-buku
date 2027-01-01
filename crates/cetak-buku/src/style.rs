@@ -536,6 +536,17 @@ pub enum FilterOp {
     Invert(f64),
     Saturate(f64),
     Sepia(f64),
+    /// A reference to an SVG filter, before its document is looked at.
+    Url {
+        link: Rc<str>,
+        base: Rc<str>,
+    },
+    /// An SVG filter with the elements that it refers to, as SVG markup.
+    Svg {
+        defs: Rc<str>,
+        id: Rc<str>,
+        base: Rc<str>,
+    },
 }
 
 impl Compute for FilterOp {
@@ -2273,6 +2284,7 @@ pub fn styles(
     view: (f64, f64),
     containers: &HashMap<usize, (f64, f64)>,
     files: &Files,
+    path: &str,
     measure: &Measure,
 ) -> Result<Styles, PaintError> {
     let mut all: Styles = Vec::with_capacity(document.nodes.len());
@@ -2641,6 +2653,7 @@ pub fn styles(
         all.push(Some(Rc::new(style)));
     }
     resolve_clip_paths(document, files, &mut all)?;
+    resolve_filters(document, path, files, &mut all)?;
     Ok(all)
 }
 
@@ -3690,6 +3703,132 @@ fn clip_transform(element: &Element) -> Result<Affine, PaintError> {
         what: format!("a `transform` of `{text}`"),
         element: format!("<{}>", element.name),
     })
+}
+
+fn write_svg_markup(document: &Document, at: usize, out: &mut String) {
+    match &document.nodes[at].kind {
+        Kind::Text(text) => {
+            out.push_str(&quick_xml::escape::escape(text));
+        }
+        Kind::Element(element) => {
+            out.push('<');
+            out.push_str(&element.name);
+            for (name, value) in &element.attributes {
+                out.push(' ');
+                out.push_str(name);
+                out.push_str("=\"");
+                out.push_str(&quick_xml::escape::escape(value));
+                out.push('"');
+            }
+            if document.nodes[at].children.is_empty() {
+                out.push_str("/>");
+            } else {
+                out.push('>');
+                for &child in &document.nodes[at].children {
+                    write_svg_markup(document, child, out);
+                }
+                out.push_str("</");
+                out.push_str(&element.name);
+                out.push('>');
+            }
+        }
+    }
+}
+
+fn resolve_one_filter(
+    document: &Document,
+    path: &str,
+    files: &Files,
+    link: &str,
+    base: &str,
+) -> Result<Option<FilterOp>, PaintError> {
+    let Some((file, id)) = link.split_once('#') else {
+        return Ok(None);
+    };
+    let loaded;
+    let (source, source_base) = if file.is_empty() {
+        (document, path.to_owned())
+    } else {
+        let file = open(files, base, file)
+            .ok_or_else(|| PaintError::File(format!("the filter {link} cannot be read")))?;
+        loaded = Document::read(&String::from_utf8_lossy(&file.data))?;
+        (&loaded, file.path)
+    };
+    let mut ids: HashMap<String, usize> = HashMap::new();
+    for at in 0..source.nodes.len() {
+        if let Some(element) = source.element(at)
+            && let Some(found) = element.get("id")
+        {
+            ids.entry(found.to_owned()).or_insert(at);
+        }
+    }
+    let Some(&target_at) = ids.get(id) else {
+        return Ok(None);
+    };
+    let Some(target) = source.element(target_at) else {
+        return Ok(None);
+    };
+    if !target.name.eq_ignore_ascii_case("filter") {
+        return Ok(None);
+    }
+    let Some(own_id) = target.get("id") else {
+        return Ok(None);
+    };
+    let svg = std::iter::successors(Some(target_at), |&at| source.nodes[at].parent).find(|&at| {
+        source
+            .element(at)
+            .is_some_and(|one| one.name.eq_ignore_ascii_case("svg"))
+    });
+    let mut defs = String::new();
+    match svg {
+        Some(root) => {
+            for &child in &source.nodes[root].children {
+                write_svg_markup(source, child, &mut defs);
+            }
+        }
+        None => write_svg_markup(source, target_at, &mut defs),
+    }
+    Ok(Some(FilterOp::Svg {
+        defs: Rc::from(defs),
+        id: Rc::from(own_id),
+        base: Rc::from(source_base),
+    }))
+}
+
+fn resolve_filters(
+    document: &Document,
+    path: &str,
+    files: &Files,
+    all: &mut Styles,
+) -> Result<(), PaintError> {
+    for slot in all.iter_mut() {
+        let Some(style) = slot.as_deref() else {
+            continue;
+        };
+        if !style
+            .filter
+            .iter()
+            .any(|op| matches!(op, FilterOp::Url { .. }))
+        {
+            continue;
+        }
+        let mut resolved = Vec::with_capacity(style.filter.len());
+        for op in style.filter.iter() {
+            match op {
+                FilterOp::Url { link, base } => {
+                    if let Some(found) = resolve_one_filter(document, path, files, link, base)? {
+                        resolved.push(found);
+                    }
+                }
+                other => resolved.push(other.clone()),
+            }
+        }
+        let Some(style) = slot.as_mut() else {
+            continue;
+        };
+        Rc::make_mut(style).filter = resolved.into();
+    }
+    Ok(())
 }
 
 fn resolve_clip_paths(

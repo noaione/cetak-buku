@@ -49,7 +49,7 @@ impl Raster {
         }
     }
 
-    fn to_pixmap(&self) -> Pixmap {
+    pub(super) fn to_pixmap(&self) -> Pixmap {
         Pixmap::from_parts(
             self.data.clone(),
             self.width,
@@ -403,13 +403,7 @@ fn apply_one(
                 lighting(&input(0), LightSpec::Specular(found), place, view, linear)?
             }
         };
-        clip_subregion(
-            &mut result,
-            &node.subregion,
-            &subregions[results.len()],
-            place,
-            view,
-        );
+        clip_subregion(&mut result, &subregions[results.len()], place, view);
         results.push(Rc::new(result));
     }
     let Some(last) = results.pop() else {
@@ -969,18 +963,10 @@ fn unsupported(what: &str) -> PaintError {
 
 fn clip_subregion(
     result: &mut Raster,
-    subregion: &usvg::filtra_types::Subregion,
     bounds: &usvg::filtra_types::Rect,
     place: &Affine,
     view: &View,
 ) {
-    if subregion.x.is_none()
-        && subregion.y.is_none()
-        && subregion.width.is_none()
-        && subregion.height.is_none()
-    {
-        return;
-    }
     let x = f64::from(bounds.x);
     let y = f64::from(bounds.y);
     let w = f64::from(bounds.width);

@@ -293,12 +293,13 @@ fn layout_foreign(
     let frames: HashMap<String, Pixels> = HashMap::new();
     for pass in 0..5 {
         let mut document = base_document.clone();
-        let mut styles = style::styles(&document, &rules, view, &containers, files, &measure)?;
+        let mut styles =
+            style::styles(&document, &rules, view, &containers, files, path, &measure)?;
         style::say(&mut document, &styles, language);
         let letters = style::first_letters(&document, &rules, &styles);
         if !letters.is_empty() {
             document = document.split(letters);
-            styles = style::styles(&document, &rules, view, &containers, files, &measure)?;
+            styles = style::styles(&document, &rules, view, &containers, files, path, &measure)?;
         }
         style::lift(&mut document, &mut styles);
         let _vertical = style::turn(&document, &mut styles)?;

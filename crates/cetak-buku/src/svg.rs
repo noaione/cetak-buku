@@ -444,7 +444,7 @@ fn parse_text(
     resolvers.image_href.resolve_data = Box::new(|kind, data, _, _| {
         let found = match kind {
             "image/svg+xml" => nested(&data, base, book, depth),
-            _ => raster(data.to_vec(), "a `data:` link", book),
+            _ => raster(data.to_vec(), "a `data:` link", book.images),
         };
         found.map_or_else(
             |error| {
@@ -491,6 +491,119 @@ fn parse_text(
     tree.map_err(|error| PaintError::Svg(error.to_string()))
 }
 
+fn parse_filter_tree(
+    text: &str,
+    base: &str,
+    files: &Files,
+    images: &dyn Images,
+    depth: usize,
+) -> Result<Tree, PaintError> {
+    if depth >= MAX_NESTED {
+        return Err(PaintError::Svg(format!(
+            "{base} has too many in each other"
+        )));
+    }
+    let problem: Mutex<Option<PaintError>> = Mutex::new(None);
+    let say = |error| {
+        let mut problem = problem.lock().unwrap_or_else(PoisonError::into_inner);
+        problem.get_or_insert(error);
+    };
+    let mut resolvers = Resolvers::default();
+    resolvers.image_href.resolve_string = Box::new(|link, _, _| {
+        let found = (|| -> Result<ImageKind, PaintError> {
+            let file = open(files, base, link)
+                .ok_or_else(|| PaintError::File(format!("the image {link} cannot be read")))?;
+            match is_svg(&file.data) {
+                true => parse_filter_tree(
+                    &String::from_utf8_lossy(&file.data),
+                    &file.path,
+                    files,
+                    images,
+                    depth + 1,
+                )
+                .map(ImageKind::SVG),
+                false => raster(file.data, &file.path, images),
+            }
+        })();
+        found.map_or_else(
+            |error| {
+                say(error);
+                None
+            },
+            Some,
+        )
+    });
+    resolvers.image_href.resolve_data = Box::new(|kind, data, _, _| {
+        let found = match kind {
+            "image/svg+xml" => parse_filter_tree(
+                &String::from_utf8_lossy(&data),
+                base,
+                files,
+                images,
+                depth + 1,
+            )
+            .map(ImageKind::SVG),
+            _ => raster(data.to_vec(), "a `data:` link", images),
+        };
+        found.map_or_else(
+            |error| {
+                say(error);
+                None
+            },
+            Some,
+        )
+    });
+    let options = Options::default();
+    let tree = Tree::from_str(text, &options, &resolvers);
+    drop(resolvers);
+    if let Some(problem) = problem.into_inner().unwrap_or_else(PoisonError::into_inner) {
+        return Err(problem);
+    }
+    tree.map_err(|error| PaintError::Svg(error.to_string()))
+}
+
+fn first_filter(group: &Group) -> Option<Arc<usvg::filter::Filter>> {
+    for child in group.children() {
+        if let Node::Group(child) = child {
+            if let Some(filter) = child.filters().first() {
+                return Some(Arc::clone(filter));
+            }
+            if let Some(filter) = first_filter(child) {
+                return Some(filter);
+            }
+        }
+    }
+    None
+}
+
+/// Applies an SVG filter to pixels of a CSS box, given the SVG markup that defines it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_css_filter(
+    pixmap: Pixmap,
+    defs: &str,
+    id: &str,
+    base: &str,
+    (width, height): (f64, f64),
+    place: Affine,
+    files: &Files,
+    library: &dyn Images,
+) -> Result<Pixmap, PaintError> {
+    let width = width.max(1e-3);
+    let height = height.max(1e-3);
+    let id = quick_xml::escape::escape(id);
+    let text = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" width=\"{width}\" height=\"{height}\" viewBox=\"0 0 {width} {height}\"><defs>{defs}</defs><g filter=\"url(#{id})\"><rect width=\"{width}\" height=\"{height}\" fill=\"black\"/></g></svg>"
+    );
+    let tree = parse_filter_tree(&text, base, files, library, 0)?;
+    let Some(filter) = first_filter(tree.root()) else {
+        return Ok(pixmap);
+    };
+    let source = filter::Raster::from_pixmap(pixmap);
+    let result = filter::apply(source, &[filter], place, (0.0, 0.0), library)?;
+    Ok(result.to_pixmap())
+}
+
+/// A part of one text node that one font draws.
 /// A part of one text node that one font draws.
 struct TextPiece {
     text: String,
@@ -803,7 +916,7 @@ fn image(link: &str, base: &str, book: Book, depth: usize) -> Result<ImageKind, 
     let file = open(book.files, base, link).ok_or_else(missing)?;
     match is_svg(&file.data) {
         true => nested(&file.data, &file.path, book, depth),
-        false => raster(file.data, &file.path, book),
+        false => raster(file.data, &file.path, book.images),
     }
 }
 
@@ -812,8 +925,8 @@ const PNG: [u8; 16] = *b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR";
 
 /// `usvg` wants one of its formats, but only reads the size. So it gets the start of a PNG with that, and
 /// then the file as it is.
-fn raster(data: Vec<u8>, path: &str, book: Book) -> Result<ImageKind, PaintError> {
-    let image = book.images.open(data.clone());
+fn raster(data: Vec<u8>, path: &str, images: &dyn Images) -> Result<ImageKind, PaintError> {
+    let image = images.open(data.clone());
     let (width, height) = match image {
         Ok(image) => image.size(),
         Err(error) => {

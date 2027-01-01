@@ -2229,7 +2229,7 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
         "text-stroke-color" => Set::TextStrokeColor(color(input)?),
         "text-fill-color" => Set::TextFillColor(Some(color(input)?)),
         "overflow" => Set::Overflow(word(input, Overflow::parse)?),
-        "filter" => Set::Filter(filter_ops(input)?),
+        "filter" => Set::Filter(filter_ops(input, base)?),
         "mask-box-image-source" => {
             Set::MaskBoxImageSource(none_or_image(input, base)?.map(Box::new))
         }
@@ -3820,7 +3820,7 @@ fn amount(input: &mut Parser, none: f64) -> Parsed<f64> {
     }
 }
 
-fn filter_ops(input: &mut Parser) -> Parsed<Rc<[FilterOp]>> {
+fn filter_ops(input: &mut Parser, base: &str) -> Parsed<Rc<[FilterOp]>> {
     if input
         .try_parse(|input| input.expect_ident_matching("none"))
         .is_ok()
@@ -3829,6 +3829,13 @@ fn filter_ops(input: &mut Parser) -> Parsed<Rc<[FilterOp]>> {
     }
     let mut ops = Vec::new();
     while !input.is_exhausted() {
+        if let Ok(url) = input.try_parse(|input| input.expect_url()) {
+            ops.push(FilterOp::Url {
+                link: Rc::from(url.as_ref()),
+                base: Rc::from(base),
+            });
+            continue;
+        }
         let name = input.expect_function()?.to_ascii_lowercase();
         let op = input.parse_nested_block(|input| match name.as_str() {
             "blur" => {

@@ -70,6 +70,7 @@ fn draw_as(view: &str, css: &str, body: &str) -> Result<Page, PaintError> {
             "square.ttf" | "small.woff" | "small.woff2" => fs::read(tests().join(link)).ok()?,
             "a.svg" => format!("<?xml version=\"1.0\"?>\n{SVG}").into_bytes(),
             "clip.svg" => b"<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><clipPath id=\"half\" transform=\"translate(10 0)\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"40\"/></clipPath><clipPath id=\"turned\"><rect x=\"0\" y=\"0\" width=\"40\" height=\"20\" transform=\"rotate(90 20 20)\"/></clipPath></defs></svg>".to_vec(),
+            "filter.svg" => b"<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><filter id=\"gray\"><feColorMatrix type=\"saturate\" values=\"0\"/></filter></defs></svg>".to_vec(),
             "math.otf" => {
                 fs::read(tests().join("../../formulary/fonts/STIXTwoMath-Regular.otf")).ok()?
             }
@@ -445,11 +446,6 @@ fn a_page_says_what_it_cannot_draw() {
              background-size: 0.1px 0.1px }",
             "<div/>",
             "a gradient that is there so often",
-        ),
-        (
-            "p::first-letter { filter: url(#x) }",
-            "<p>x</p>",
-            "in `::first-letter` of <p>",
         ),
         (
             "p { counter-reset: reversed(a) 4 }",
@@ -4993,6 +4989,31 @@ fn color_matrix_filters_match_css() {
         &at("grayscale(1) drop-shadow(10px 0 blue)", "red"),
         "<div/>",
         &[(20, 20, [54, 54, 54]), (45, 20, [0, 0, 255])],
+    );
+}
+
+#[test]
+fn a_css_filter_can_be_an_svg_filter() {
+    let defs = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"0\" height=\"0\"><defs>\
+        <filter id=\"gray\"><feColorMatrix type=\"saturate\" values=\"0\"/></filter>\
+        </defs></svg>";
+    let css = "body { margin: 0 } div { width: 40px; height: 20px; background: red; filter: ";
+    let gray = [127, 127, 127];
+    check(
+        &format!("{css} url(#gray) }}"),
+        &format!("<div/>{defs}"),
+        &[(10, 10, gray), (30, 10, gray)],
+    );
+    check(
+        &format!("{css} url(filter.svg#gray) }}"),
+        "<div/>",
+        &[(10, 10, gray)],
+    );
+    // A reference that is not there is ignored, as browsers do.
+    check(
+        &format!("{css} url(#missing) }}"),
+        &format!("<div/>{defs}"),
+        &[(10, 10, RED)],
     );
 }
 

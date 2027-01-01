@@ -1,6 +1,7 @@
 //! Draws an SVG: `usvg` makes it simple, and this puts the paths and images that are left on a page.
 
 mod filter;
+mod foreign;
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -169,6 +170,17 @@ struct WriteMode<'a> {
     splits: Option<&'a HashMap<usize, Vec<SplitRun>>>,
 }
 
+/// What is around the SVG root, for the HTML inside a `foreignObject`.
+#[derive(Clone, Copy)]
+struct WriteContext<'a> {
+    css: &'a str,
+    faces: &'a [FontFace],
+    path: &'a str,
+    book: Book<'a>,
+    root: usize,
+    root_size: (f64, f64),
+}
+
 fn text_id(document: &Document, node: usize) -> String {
     let own = document
         .element(node)
@@ -195,6 +207,7 @@ fn write_node(
     first: Option<First>,
     out: &mut String,
     mode: WriteMode,
+    context: WriteContext,
 ) -> Result<(), PaintError> {
     let element = match &document.nodes[node].kind {
         Kind::Element(element) => element,
@@ -223,22 +236,33 @@ fn write_node(
             return Ok(());
         }
     };
-    // `usvg` leaves out HTML inside `foreignObject`; simple colored boxes
-    // can be written as ordinary SVG rectangles instead.
+    // `usvg` leaves out HTML inside `foreignObject`, so it is laid out and written as shapes.
     if element.name == "foreignObject" {
-        let mut wrote = false;
-        let mut body = String::new();
-        for &child in &document.nodes[node].children {
-            wrote |= foreign_box(document, child, &mut body)?;
+        let prefix = format!("__cetak_fo_{node}");
+        let markup = foreign::render(
+            document,
+            node,
+            context.root,
+            context.root_size,
+            (context.css, context.faces),
+            context.path,
+            context.book,
+            &prefix,
+        )?;
+        out.push_str("<g");
+        for (name, value) in &element.attributes {
+            let name = match name.as_str() {
+                "x" | "y" | "width" | "height" | "xmlns" => continue,
+                "xlink:href" if element.get("href").is_none() => "href",
+                "requiredExtensions" if extensions_supported(value) => continue,
+                "xml:space" | "xml:lang" => name,
+                name if name.contains(':') => continue,
+                name => name,
+            };
+            let _ = write!(out, " {name}=\"{}\"", quick_xml::escape::escape(value));
         }
-        if !wrote {
-            return Err(PaintError::Unsupported {
-                what: "a part of an SVG that is not one".into(),
-                element: document.tag(node),
-            });
-        }
-        out.push_str("<g>");
-        out.push_str(&body);
+        out.push('>');
+        out.push_str(&markup);
         out.push_str("</g>");
         return Ok(());
     }
@@ -274,93 +298,10 @@ fn write_node(
     }
     out.push('>');
     for &child in &document.nodes[node].children {
-        write_node(document, child, None, out, mode)?;
+        write_node(document, child, None, out, mode, context)?;
     }
     let _ = write!(out, "</{}>", element.name);
     Ok(())
-}
-
-/// A simple HTML box inside an SVG `foreignObject`: explicit size and background.
-fn foreign_box(document: &Document, node: usize, out: &mut String) -> Result<bool, PaintError> {
-    let unsupported = || PaintError::Unsupported {
-        what: "a part of an SVG that is not one".into(),
-        element: document.tag(node),
-    };
-    let Some(element) = document.element(node) else {
-        if matches!(&document.nodes[node].kind, Kind::Text(text) if !text.trim().is_empty()) {
-            return Err(unsupported());
-        }
-        return Ok(false);
-    };
-    if element.name != "div" && element.name != "span" {
-        return Err(unsupported());
-    }
-    let style = element.get("style").unwrap_or("");
-    let (mut width, mut height, mut background) = (None, None, None);
-    for declaration in style.split(';') {
-        let Some((name, value)) = declaration.split_once(':') else {
-            continue;
-        };
-        let (name, value) = (name.trim(), value.trim());
-        match name {
-            "width" | "height" => {
-                if let Ok(number) = value
-                    .strip_suffix("px")
-                    .unwrap_or(value)
-                    .trim()
-                    .parse::<f64>()
-                {
-                    if name == "width" {
-                        width = Some(number);
-                    } else {
-                        height = Some(number);
-                    }
-                }
-            }
-            "background" | "background-color" => background = svg_color(value),
-            _ => {}
-        }
-    }
-    if document.nodes[node]
-        .children
-        .iter()
-        .any(|&child| document.element(child).is_some() || !document.text(child).trim().is_empty())
-    {
-        return Err(unsupported());
-    }
-    match (width, height, background) {
-        (Some(width), Some(height), Some(fill)) => {
-            let _ = write!(
-                out,
-                r#"<rect x="0" y="0" width="{width}" height="{height}" fill="{fill}"/>"#
-            );
-            Ok(true)
-        }
-        _ => Err(unsupported()),
-    }
-}
-
-fn svg_color(value: &str) -> Option<&str> {
-    let value = value.trim();
-    let known = matches!(
-        value,
-        "green"
-            | "red"
-            | "blue"
-            | "black"
-            | "white"
-            | "yellow"
-            | "cyan"
-            | "magenta"
-            | "gray"
-            | "grey"
-            | "transparent"
-    );
-    if known || value.starts_with('#') || value.starts_with("rgb(") {
-        Some(value)
-    } else {
-        None
-    }
 }
 
 /// Reads the SVG at `root` of `document`. A text whose characters need more than one font is split
@@ -375,12 +316,24 @@ fn read_node(
     depth: usize,
 ) -> Result<Tree, PaintError> {
     let chosen = Chosen::new(book.fonts, faces, book.files, book.text);
+    let root_size = first.as_ref().map_or_else(
+        || size_of(document),
+        |((width, height), _)| (*width, *height),
+    );
+    let context = WriteContext {
+        css,
+        faces,
+        path: base,
+        book,
+        root,
+        root_size,
+    };
     let mut written = String::new();
     let mode = WriteMode {
         ids: true,
         splits: None,
     };
-    write_node(document, root, first.clone(), &mut written, mode)?;
+    write_node(document, root, first.clone(), &mut written, mode, context)?;
     let tree = parse_text(&written, css, base, book, depth, &chosen)?;
     let splits = analyze_text(document, &tree, &chosen);
     let tree = if splits.is_empty() {
@@ -393,7 +346,7 @@ fn read_node(
             ids: true,
             splits: Some(&splits),
         };
-        write_node(document, root, first, &mut written, mode)?;
+        write_node(document, root, first, &mut written, mode, context)?;
         parse_text(&written, css, base, book, depth, &chosen)?
     };
     if let Some(problem) = chosen.problem() {

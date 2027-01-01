@@ -474,7 +474,7 @@ fn a_page_says_what_it_cannot_draw() {
         (
             "",
             "<svg viewBox=\"0 0 1 1\"><foreignObject/></svg>",
-            "a part of an SVG that is not one in <foreignObject>",
+            "a `<foreignObject>` without a width and height",
         ),
         (
             "",
@@ -485,6 +485,13 @@ fn a_page_says_what_it_cannot_draw() {
             "@font-face { font-family: S; src: url(square.ttf) } text { font: bold 9px S }",
             "<svg viewBox=\"0 0 9 9\"><text>一</text></svg>",
             "bold or slanted text with a font that has no such letters in an SVG",
+        ),
+        (
+            "",
+            "<svg viewBox=\"0 0 20 20\"><foreignObject width=\"10\" height=\"10\">\
+             <div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"width:100%;height:100%;\
+             background:linear-gradient(red,blue)\"/></foreignObject></svg>",
+            "a gradient or tiled background in <foreignObject>",
         ),
         (
             "",
@@ -728,6 +735,34 @@ fn an_svg_switch_takes_the_first_child_whose_needs_are_met() {
         "<rect width=\"20\" height=\"20\" fill=\"red\" requiredExtensions=\"urn:x\"/>\
                 <rect width=\"20\" height=\"20\" fill=\"lime\" requiredExtensions=\"http://www.w3.org/1998/Math/MathML\"/>",
         GREEN,
+    );
+}
+
+#[test]
+fn an_svg_foreign_object_draws_its_html() {
+    let css = "@font-face { font-family: S; src: url(square.ttf) } svg { display: block }";
+    let body = "<svg viewBox=\"0 0 100 100\">\
+        <foreignObject x=\"10\" y=\"10\" width=\"60\" height=\"25\">\
+        <div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"width:100%;height:100%;\
+        box-sizing:border-box;background:#cde;border:2px solid #36c;color:red;\
+        font:20px S\">一</div></foreignObject>\
+        <foreignObject x=\"10\" y=\"60\" width=\"40\" height=\"20\">\
+        <div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"width:100%;height:100px;\
+        background:#c33\"/></foreignObject></svg>";
+    check(
+        css,
+        body,
+        &[
+            (10, 10, [0x33, 0x66, 0xcc]),
+            (11, 11, [0x33, 0x66, 0xcc]),
+            (40, 20, [0xcc, 0xdd, 0xee]),
+            (20, 20, RED),
+            (20, 34, [0x33, 0x66, 0xcc]),
+            (20, 36, WHITE),
+            (20, 79, [204, 51, 51]),
+            (20, 80, WHITE),
+            (51, 65, WHITE),
+        ],
     );
 }
 

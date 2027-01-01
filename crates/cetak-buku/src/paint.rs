@@ -2,6 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -150,6 +151,246 @@ pub fn words(page: &Fragment) -> Vec<Word> {
     // What is drawn later is not always what is read later.
     all.sort_by_key(|(at, _)| *at);
     all.into_iter().map(|(_, word)| word).collect()
+}
+
+/// Turns the operations of an HTML document inside an SVG `foreignObject` into SVG elements.
+/// Everything that cannot be said as shapes and text is refused.
+pub(crate) fn svg_fragment(
+    page: &Fragment,
+    bg_images: &BgMap,
+    prefix: &str,
+    element: &str,
+) -> Result<String, PaintError> {
+    let all = ops(page, bg_images);
+    let mut out = AsSvg {
+        prefix,
+        element,
+        next: 0,
+        defs: String::new(),
+        body: String::new(),
+    };
+    out.emit_ops(&all)?;
+    let mut text = String::new();
+    if !out.defs.is_empty() {
+        text.push_str("<defs>");
+        text.push_str(&out.defs);
+        text.push_str("</defs>");
+    }
+    text.push_str(&out.body);
+    Ok(text)
+}
+
+struct AsSvg<'a> {
+    prefix: &'a str,
+    element: &'a str,
+    next: usize,
+    defs: String,
+    body: String,
+}
+
+fn color_attr(name: &str, color: [u8; 4]) -> String {
+    if color[3] == 0 {
+        return format!(" {name}=\"none\"");
+    }
+    let mut out = format!(
+        " {name}=\"#{:02x}{:02x}{:02x}\"",
+        color[0], color[1], color[2]
+    );
+    if color[3] < 255 {
+        let _ = write!(out, " {name}-opacity=\"{}\"", f64::from(color[3]) / 255.0);
+    }
+    out
+}
+
+impl AsSvg<'_> {
+    fn unsupported(&self, what: &str) -> PaintError {
+        PaintError::Unsupported {
+            what: what.to_owned(),
+            element: self.element.to_owned(),
+        }
+    }
+
+    fn emit_ops<'a>(&mut self, all: &[Op<'a>]) -> Result<(), PaintError> {
+        for op in all {
+            self.emit_op(op)?;
+        }
+        Ok(())
+    }
+
+    fn clip_path(&mut self, clip: &(Affine, Clip)) -> String {
+        let id = format!("{}-{}", self.prefix, self.next);
+        self.next += 1;
+        let (place, shape) = clip;
+        let mut path = match shape {
+            Clip::Rect(rect) => rect.to_path(0.1),
+            Clip::Path(path, _) => path.clone(),
+        };
+        path.apply_affine(*place);
+        let rule = match shape {
+            Clip::Path(_, Fill::EvenOdd) => " fill-rule=\"evenodd\"",
+            _ => "",
+        };
+        let _ = write!(
+            self.defs,
+            "<clipPath id=\"{id}\" clipPathUnits=\"userSpaceOnUse\"><path d=\"{}\"{rule}/></clipPath>",
+            path.to_svg()
+        );
+        id
+    }
+
+    fn emit_op<'a>(&mut self, op: &Op<'a>) -> Result<(), PaintError> {
+        let mut open = 0;
+        for clip in op.clips.iter() {
+            let id = self.clip_path(clip);
+            let _ = write!(self.body, "<g clip-path=\"url(#{id})\">");
+            open += 1;
+        }
+        let coeffs = op.place.as_coeffs();
+        let is_identity = coeffs[0] == 1.0
+            && coeffs[1] == 0.0
+            && coeffs[2] == 0.0
+            && coeffs[3] == 1.0
+            && coeffs[4] == 0.0
+            && coeffs[5] == 0.0;
+        if !is_identity {
+            let _ = write!(
+                self.body,
+                "<g transform=\"matrix({} {} {} {} {} {})\">",
+                coeffs[0], coeffs[1], coeffs[2], coeffs[3], coeffs[4], coeffs[5]
+            );
+            open += 1;
+        }
+        let mut opened = 0;
+        let result = (|| -> Result<(), PaintError> {
+            match &op.what {
+                What::Fill(rect, color) => {
+                    if color[3] == 0 {
+                        return Ok(());
+                    }
+                    let _ = write!(
+                        self.body,
+                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"{}",
+                        rect.x0,
+                        rect.y0,
+                        rect.width(),
+                        rect.height(),
+                        color_attr("fill", *color)
+                    );
+                    self.body.push_str("/>");
+                }
+                What::Shape(path, color) => {
+                    if color[3] == 0 || path.elements().is_empty() {
+                        return Ok(());
+                    }
+                    let _ = write!(
+                        self.body,
+                        "<path d=\"{}\"{}/>",
+                        path.to_svg(),
+                        color_attr("fill", *color)
+                    );
+                }
+                What::Ring(path, color) => {
+                    if color[3] == 0 || path.elements().is_empty() {
+                        return Ok(());
+                    }
+                    let _ = write!(
+                        self.body,
+                        "<path d=\"{}\" fill=\"none\"{} stroke-width=\"1\"/>",
+                        path.to_svg(),
+                        color_attr("stroke", *color)
+                    );
+                }
+                What::Text(text) => self.emit_text(text)?,
+                What::Together(opacity, ops) => {
+                    let has_opacity = *opacity < 1.0;
+                    if has_opacity {
+                        let _ = write!(self.body, "<g opacity=\"{}\">", opacity);
+                        opened += 1;
+                    }
+                    self.emit_ops(ops)?;
+                }
+                What::Tiles(..) => return Err(self.unsupported("a gradient or tiled background")),
+                What::BgPicture(..) => return Err(self.unsupported("a background image")),
+                What::Picture(_) => return Err(self.unsupported("an image")),
+                What::Svg(..) => return Err(self.unsupported("an SVG inside HTML")),
+                What::Math(..) => return Err(self.unsupported("a formula")),
+                What::BoxShadow { .. } => return Err(self.unsupported("a box shadow")),
+                What::Filtered(..) => return Err(self.unsupported("a filter")),
+                What::Masked { .. } => return Err(self.unsupported("a mask")),
+                What::Reflected { .. } => return Err(self.unsupported("a reflection")),
+                What::Blend(..) => return Err(self.unsupported("a blend mode")),
+            }
+            Ok(())
+        })();
+        for _ in 0..opened {
+            self.body.push_str("</g>");
+        }
+        for _ in 0..open {
+            self.body.push_str("</g>");
+        }
+        result
+    }
+
+    fn emit_text(&mut self, text: &Text) -> Result<(), PaintError> {
+        if text.style.visibility != Visibility::Visible {
+            return Ok(());
+        }
+        if text.style.text_decoration.iter().any(|&line| line) {
+            return Err(self.unsupported("a text decoration in HTML"));
+        }
+        if !text.style.text_shadow.is_empty() {
+            return Err(self.unsupported("a text shadow in HTML"));
+        }
+        let mut path = BezPath::new();
+        for &(glyph, x, y) in &text.glyphs {
+            text.face
+                .outline(glyph, text.size, (x, y), text.stand, &mut path);
+        }
+        if path.elements().is_empty() {
+            return Ok(());
+        }
+        let data = path.to_svg();
+        let fill_color = text
+            .style
+            .rgba(text.style.text_fill_color.unwrap_or(text.style.color));
+        let stroke_color = text.style.rgba(text.style.text_stroke_color);
+        let stroke_width = text.style.text_stroke_width.value.clamp(0.0, 512.0);
+        let draw_fill = |out: &mut String| {
+            let _ = write!(
+                out,
+                "<path d=\"{data}\"{}/>",
+                color_attr("fill", fill_color)
+            );
+        };
+        let draw_stroke = |out: &mut String| {
+            if stroke_width > 0.0 && stroke_color[3] > 0 {
+                let _ = write!(
+                    out,
+                    "<path d=\"{data}\" fill=\"none\"{} stroke-width=\"{stroke_width}\"/>",
+                    color_attr("stroke", stroke_color)
+                );
+            }
+        };
+        let mut body = String::new();
+        if text.style.paint_order_stroke {
+            draw_stroke(&mut body);
+            draw_fill(&mut body);
+        } else {
+            draw_fill(&mut body);
+            draw_stroke(&mut body);
+        }
+        if let Some(thick) = text.face.bolder(text.size)
+            && fill_color[3] > 0
+        {
+            let _ = write!(
+                body,
+                "<path d=\"{data}\" fill=\"none\"{} stroke-width=\"{thick}\"/>",
+                color_attr("stroke", fill_color)
+            );
+        }
+        self.body.push_str(&body);
+        Ok(())
+    }
 }
 
 /// The number of each text on a page in the order of the document.

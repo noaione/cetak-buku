@@ -5061,6 +5061,26 @@ fn a_box_can_reflect_below_and_above() {
 }
 
 #[test]
+fn clip_path_can_be_a_shape_function() {
+    let css = "div { width: 40px; height: 40px; background: red; \
+               clip-path: shape(from 0 0, line to 100% 0, line to 0 100%, close) }";
+    check(
+        css,
+        "<div/>",
+        &[
+            (5, 30, RED),
+            (20, 15, RED),
+            (20, 5, RED),
+            (35, 35, WHITE),
+            (35, 5, WHITE),
+        ],
+    );
+    let wave = "div { width: 60px; height: 40px; background: blue; \
+                clip-path: shape(from 0 100%, hline by 50px, vline by -30px, hline by -50px, close) }";
+    check(wave, "<div/>", &[(10, 20, BLUE), (55, 20, WHITE)]);
+}
+
+#[test]
 fn clip_path_can_reference_an_svg_clip_path() {
     let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"0\" height=\"0\">\
         <defs>\

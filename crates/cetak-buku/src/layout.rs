@@ -7370,7 +7370,8 @@ fn shape_span(shape: &BasicShape, rect: Rect, y0: f64, y1: f64) -> Option<(f64, 
         BasicShape::None
         | BasicShape::Path(..)
         | BasicShape::PathIn(..)
-        | BasicShape::Reference { .. } => Some((rect.x, rect.x + rect.width)),
+        | BasicShape::Reference { .. }
+        | BasicShape::Shape { .. } => Some((rect.x, rect.x + rect.width)),
         BasicShape::Circle { radius, center } => {
             let cx = rect.x + center[0].of(rect.width);
             let cy = rect.y + center[1].of(rect.height);

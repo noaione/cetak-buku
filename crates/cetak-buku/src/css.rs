@@ -25,7 +25,8 @@ use crate::style::{
     ImageSide, ImageSlice, LIGHTER, Layers, Length, LineBreak, LineHeight, LineStyle, ListPlace,
     ListStyle, MaskComposite, MaskMode, MathDepth, MathShift, MathStyle, Matrix, ObjectFit,
     Overflow, OverflowWrap, Place, Position, Property, Quotes, RadialSize, Radius, ReflectSide,
-    Repeat, RubyAlign, RubyMerge, RubyOverhang, RubyPosition, Say, Set, Shadow, Shape, SkipInk,
+    Repeat, RubyAlign, RubyMerge, RubyOverhang, RubyPosition, Say, Set, Shadow, Shape, ShapeBase,
+    ShapeCommand, ShapeControl, SkipInk,
     TabSize, TableLayout, TextAlign, TextAutospace, TextCombine, TextDirection, TextOrientation,
     TextSpacingTrim, TextTransform, TextWrapMode, TextWrapStyle, Thickness, Toward, Transform,
     UnicodeBidi, Unit, VerticalAlign, Visibility, WhiteSpace, WordBreak, WritingMode, matrix, px,
@@ -3946,7 +3947,240 @@ fn basic_shape(input: &mut Parser) -> Parsed<BasicShape> {
             let path = path.ok_or_else(|| input.new_error_for_next_token())?;
             Ok(BasicShape::Path(rule, path))
         }
+        "shape" => parse_shape(input),
         _ => Err(input.new_error_for_next_token()),
+    })
+}
+
+fn shape_ident(input: &mut Parser, names: &[&'static str]) -> Parsed<&'static str> {
+    let start = input.state();
+    let ident = input.expect_ident()?.to_ascii_lowercase();
+    input.reset(&start);
+    for &name in names {
+        if name == ident {
+            input.expect_ident()?;
+            return Ok(name);
+        }
+    }
+    Err(input.new_error_for_next_token())
+}
+
+fn shape_position(input: &mut Parser) -> Parsed<[Length; 2]> {
+    #[derive(Clone, Copy)]
+    enum Part {
+        Length(Length),
+        Keyword(&'static str),
+    }
+    let keywords: [&'static str; 5] = ["left", "right", "top", "bottom", "center"];
+    let parse_part = |input: &mut Parser| -> Parsed<Part> {
+        if let Ok(length) = input.try_parse(length) {
+            return Ok(Part::Length(length));
+        }
+        shape_ident(input, &keywords).map(Part::Keyword)
+    };
+    let first = parse_part(input)?;
+    if let Ok(second) = input.try_parse(parse_part) {
+        let horizontal = |keyword: &str| match keyword {
+            "left" => Some(part(0.0)),
+            "right" => Some(part(1.0)),
+            "center" => Some(part(0.5)),
+            _ => None,
+        };
+        let vertical = |keyword: &str| match keyword {
+            "top" => Some(part(0.0)),
+            "bottom" => Some(part(1.0)),
+            "center" => Some(part(0.5)),
+            _ => None,
+        };
+        match (first, second) {
+            (Part::Length(x), Part::Length(y)) => Ok([x, y]),
+            (Part::Keyword(one), Part::Keyword(two)) => {
+                let (x, y) = if let (Some(x), Some(y)) = (horizontal(one), vertical(two)) {
+                    (x, y)
+                } else if let (Some(y), Some(x)) = (vertical(one), horizontal(two)) {
+                    (x, y)
+                } else if one == "center" && two == "center" {
+                    (part(0.5), part(0.5))
+                } else if let Some(x) = horizontal(one).or_else(|| horizontal(two)) {
+                    (x, part(0.5))
+                } else if let Some(y) = vertical(one).or_else(|| vertical(two)) {
+                    (part(0.5), y)
+                } else {
+                    return Err(input.new_error_for_next_token());
+                };
+                Ok([x, y])
+            }
+            (Part::Keyword(keyword), Part::Length(value))
+            | (Part::Length(value), Part::Keyword(keyword)) => {
+                if let Some(x) = horizontal(keyword) {
+                    Ok([x, value])
+                } else if let Some(y) = vertical(keyword) {
+                    Ok([value, y])
+                } else {
+                    Err(input.new_error_for_next_token())
+                }
+            }
+        }
+    } else {
+        match first {
+            Part::Length(_) => Err(input.new_error_for_next_token()),
+            Part::Keyword("top") => Ok([part(0.5), part(0.0)]),
+            Part::Keyword("bottom") => Ok([part(0.5), part(1.0)]),
+            Part::Keyword("left") => Ok([part(0.0), part(0.5)]),
+            Part::Keyword("right") => Ok([part(1.0), part(0.5)]),
+            Part::Keyword("center") => Ok([part(0.5), part(0.5)]),
+            Part::Keyword(_) => Err(input.new_error_for_next_token()),
+        }
+    }
+}
+
+fn shape_control(input: &mut Parser, relative: bool) -> Parsed<ShapeControl> {
+    let point = shape_position(input)?;
+    let base = if input.try_parse(|input| input.expect_ident_matching("from")).is_ok() {
+        match shape_ident(input, &["start", "end", "origin"])? {
+            "start" => ShapeBase::Start,
+            "end" => ShapeBase::End,
+            _ => ShapeBase::Origin,
+        }
+    } else if relative {
+        ShapeBase::Start
+    } else {
+        ShapeBase::Origin
+    };
+    Ok(ShapeControl { point, base })
+}
+
+fn parse_shape(input: &mut Parser) -> Parsed<BasicShape> {
+    let mut rule = false;
+    if input.try_parse(|input| input.expect_ident_matching("evenodd")).is_ok() {
+        rule = true;
+        let _ = input.try_parse(|input| input.expect_comma());
+    } else if input.try_parse(|input| input.expect_ident_matching("nonzero")).is_ok() {
+        let _ = input.try_parse(|input| input.expect_comma());
+    }
+    input.expect_ident_matching("from")?;
+    let from = shape_position(input)?;
+    let mut commands = Vec::new();
+    while !input.is_exhausted() {
+        input.expect_comma()?;
+        let name = input.expect_ident()?.to_ascii_lowercase();
+        let direction = |input: &mut Parser| -> Parsed<bool> {
+            if input.try_parse(|input| input.expect_ident_matching("by")).is_ok() {
+                Ok(true)
+            } else {
+                input.expect_ident_matching("to")?;
+                Ok(false)
+            }
+        };
+        let command = match name.as_str() {
+            "move" => ShapeCommand::Move {
+                relative: direction(input)?,
+                point: shape_position(input)?,
+            },
+            "line" => ShapeCommand::Line {
+                relative: direction(input)?,
+                point: shape_position(input)?,
+            },
+            "hline" | "vline" => {
+                let relative = direction(input)?;
+                let keywords: [&'static str; 3] = if name == "hline" {
+                    ["left", "right", "center"]
+                } else {
+                    ["top", "bottom", "center"]
+                };
+                let value: Length = input
+                    .try_parse(length)
+                    .or_else(|_| {
+                        let word = shape_ident(input, &keywords)?;
+                        Ok::<_, ParseError<()>>(match (name.as_str(), word) {
+                            ("hline", "left") | ("vline", "top") => px(0.0),
+                            ("hline", "right") | ("vline", "bottom") => part(1.0),
+                            _ => part(0.5),
+                        })
+                    })?;
+                if name == "hline" {
+                    ShapeCommand::Hline { relative, value }
+                } else {
+                    ShapeCommand::Vline { relative, value }
+                }
+            }
+            "curve" => {
+                let relative = direction(input)?;
+                let end = shape_position(input)?;
+                input.expect_ident_matching("with")?;
+                let first = shape_control(input, relative)?;
+                let second = if input.try_parse(|input| input.expect_delim('/')).is_ok() {
+                    Some(shape_control(input, relative)?)
+                } else {
+                    None
+                };
+                ShapeCommand::Curve {
+                    relative,
+                    end,
+                    first,
+                    second,
+                }
+            }
+            "smooth" => {
+                let relative = direction(input)?;
+                let end = shape_position(input)?;
+                let control = if input.try_parse(|input| input.expect_ident_matching("with")).is_ok() {
+                    Some(shape_control(input, relative)?)
+                } else {
+                    None
+                };
+                ShapeCommand::Smooth {
+                    relative,
+                    end,
+                    control,
+                }
+            }
+            "arc" => {
+                let relative = direction(input)?;
+                let end = shape_position(input)?;
+                input.expect_ident_matching("of")?;
+                let rx = length(input)?;
+                let second = input.try_parse(length).ok();
+                let two_radii = second.is_some();
+                let ry = second.unwrap_or(rx);
+                let (mut large, mut sweep) = (false, true);
+                let mut rotation = 0.0;
+                loop {
+                    let start = input.state();
+                    if input.try_parse(|input| input.expect_ident_matching("large")).is_ok() {
+                        large = true;
+                    } else if input.try_parse(|input| input.expect_ident_matching("small")).is_ok() {
+                        large = false;
+                    } else if input.try_parse(|input| input.expect_ident_matching("cw")).is_ok() {
+                        sweep = true;
+                    } else if input.try_parse(|input| input.expect_ident_matching("ccw")).is_ok() {
+                        sweep = false;
+                    } else if input.try_parse(|input| input.expect_ident_matching("rotate")).is_ok() {
+                        rotation = angle(input)?.to_degrees();
+                    } else {
+                        input.reset(&start);
+                        break;
+                    }
+                }
+                ShapeCommand::Arc {
+                    relative,
+                    end,
+                    radii: [rx, ry],
+                    two_radii,
+                    rotation,
+                    large,
+                    sweep,
+                }
+            }
+            "close" => ShapeCommand::Close,
+            _ => return Err(input.new_error_for_next_token()),
+        };
+        commands.push(command);
+    }
+    Ok(BasicShape::Shape {
+        even_odd: rule,
+        from,
+        commands,
     })
 }
 
@@ -3956,9 +4190,10 @@ fn shape_outside(input: &mut Parser) -> Parsed<BasicShape> {
     }
     match basic_shape(input)? {
         // Text only knows how to go around the others.
-        BasicShape::Path(..) | BasicShape::PathIn(..) | BasicShape::Reference { .. } => {
-            Err(input.new_error_for_next_token())
-        }
+        BasicShape::Path(..)
+        | BasicShape::PathIn(..)
+        | BasicShape::Reference { .. }
+        | BasicShape::Shape { .. } => Err(input.new_error_for_next_token()),
         shape => Ok(shape),
     }
 }

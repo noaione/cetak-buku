@@ -25,6 +25,7 @@ use crate::math::{self, Item as MathItem};
 use crate::pixels::{self, Drawn as Made, Images, Loaded, Pixels};
 use crate::style::{
     BasicShape, BgBox, BgImage, BgSize, BlendMode, BorderStyle, BoxReflect, ClipPath, Color,
+    ShapeBase, ShapeCommand,
     FilterOp, GradientKind, ImageSide, Length, LineStyle, ListStyle, MaskComposite, MaskMode,
     ReflectSide, Repeat, Style, Visibility, WritingMode, fitting, px,
 };
@@ -1582,6 +1583,195 @@ fn enter(fragment: &Fragment, state: State) -> State {
     State { place, ..state }
 }
 
+fn shape_path(
+    from: &[crate::style::Length; 2],
+    commands: &[ShapeCommand],
+    width: f64,
+    height: f64,
+) -> BezPath {
+    let point = |p: &[crate::style::Length; 2]| [p[0].of(width), p[1].of(height)];
+    let current = point(from);
+    let mut d = format!("M {} {}", current[0], current[1]);
+    let (mut cur, mut start) = (current, current);
+    enum Last {
+        None,
+        Quad([f64; 2]),
+        Cubic([f64; 2]),
+    }
+    let mut last = Last::None;
+    let control = |control: &crate::style::ShapeControl,
+                   start: [f64; 2],
+                   end: [f64; 2]| {
+        let p = point(&control.point);
+        let base = match control.base {
+            ShapeBase::Origin => [0.0, 0.0],
+            ShapeBase::Start => start,
+            ShapeBase::End => end,
+        };
+        [p[0] + base[0], p[1] + base[1]]
+    };
+    for command in commands {
+        match command {
+            ShapeCommand::Move { relative, point: p } => {
+                let target = point(p);
+                let target = if *relative {
+                    [cur[0] + target[0], cur[1] + target[1]]
+                } else {
+                    target
+                };
+                let _ = write!(d, " M {} {}", target[0], target[1]);
+                cur = target;
+                start = target;
+                last = Last::None;
+            }
+            ShapeCommand::Line { relative, point: p } => {
+                let target = point(p);
+                let target = if *relative {
+                    [cur[0] + target[0], cur[1] + target[1]]
+                } else {
+                    target
+                };
+                let _ = write!(d, " L {} {}", target[0], target[1]);
+                cur = target;
+                last = Last::None;
+            }
+            ShapeCommand::Hline { relative, value } => {
+                let x = if *relative {
+                    cur[0] + value.of(width)
+                } else {
+                    value.of(width)
+                };
+                let _ = write!(d, " L {} {}", x, cur[1]);
+                cur[0] = x;
+                last = Last::None;
+            }
+            ShapeCommand::Vline { relative, value } => {
+                let y = if *relative {
+                    cur[1] + value.of(height)
+                } else {
+                    value.of(height)
+                };
+                let _ = write!(d, " L {} {}", cur[0], y);
+                cur[1] = y;
+                last = Last::None;
+            }
+            ShapeCommand::Curve {
+                relative,
+                end,
+                first,
+                second,
+            } => {
+                let end = point(end);
+                let end = if *relative {
+                    [cur[0] + end[0], cur[1] + end[1]]
+                } else {
+                    end
+                };
+                let first = control(first, cur, end);
+                if let Some(second) = second {
+                    let second = control(second, cur, end);
+                    let _ = write!(
+                        d,
+                        " C {} {} {} {} {} {}",
+                        first[0], first[1], second[0], second[1], end[0], end[1]
+                    );
+                    last = Last::Cubic(second);
+                } else {
+                    let _ = write!(d, " Q {} {} {} {}", first[0], first[1], end[0], end[1]);
+                    last = Last::Quad(first);
+                }
+                cur = end;
+            }
+            ShapeCommand::Smooth {
+                relative,
+                end,
+                control: given,
+            } => {
+                let end = point(end);
+                let end = if *relative {
+                    [cur[0] + end[0], cur[1] + end[1]]
+                } else {
+                    end
+                };
+                match last {
+                    Last::Quad(previous) => {
+                        let reflected = if let Some(given) = given {
+                            control(given, cur, end)
+                        } else {
+                            [2.0 * cur[0] - previous[0], 2.0 * cur[1] - previous[1]]
+                        };
+                        let _ = write!(
+                            d,
+                            " Q {} {} {} {}",
+                            reflected[0], reflected[1], end[0], end[1]
+                        );
+                        last = Last::Quad(reflected);
+                    }
+                    Last::Cubic(previous) => {
+                        let first = [2.0 * cur[0] - previous[0], 2.0 * cur[1] - previous[1]];
+                        let second = given
+                            .as_ref()
+                            .map_or(end, |given| control(given, cur, end));
+                        let _ = write!(
+                            d,
+                            " C {} {} {} {} {} {}",
+                            first[0], first[1], second[0], second[1], end[0], end[1]
+                        );
+                        last = Last::Cubic(second);
+                    }
+                    Last::None => {
+                        let _ = write!(d, " L {} {}", end[0], end[1]);
+                        last = Last::None;
+                    }
+                }
+                cur = end;
+            }
+            ShapeCommand::Arc {
+                relative,
+                end,
+                radii,
+                two_radii,
+                rotation,
+                large,
+                sweep,
+            } => {
+                let end = point(end);
+                let end = if *relative {
+                    [cur[0] + end[0], cur[1] + end[1]]
+                } else {
+                    end
+                };
+                let (rx, ry) = if *two_radii {
+                    (radii[0].of(width).abs(), radii[1].of(height).abs())
+                } else {
+                    let direction = (width * width + height * height).sqrt() / std::f64::consts::SQRT_2;
+                    let radius = radii[0].of(direction).abs();
+                    (radius, radius)
+                };
+                let _ = write!(
+                    d,
+                    " A {} {} {} {} {} {} {}",
+                    rx,
+                    ry,
+                    rotation,
+                    u8::from(*large),
+                    u8::from(*sweep),
+                    end[0],
+                    end[1]
+                );
+                cur = end;
+                last = Last::None;
+            }
+            ShapeCommand::Close => {
+                d.push_str(" Z");
+                cur = start;
+                last = Last::None;
+            }
+        }
+    }
+    BezPath::from_svg(&d).ok().filter(BezPath::is_finite).unwrap_or_default()
+}
+
 /// What `clip-path` leaves of a box, in its coordinates.
 fn clip_path(fragment: &Fragment) -> Option<Clip> {
     let style = &fragment.style;
@@ -1655,6 +1845,15 @@ fn clip_path(fragment: &Fragment) -> Option<Clip> {
             Affine::new([width, 0.0, 0.0, height, x, y]) * path.clone(),
             rule_of(*is_even_odd),
         ),
+        BasicShape::Shape {
+            even_odd,
+            from,
+            commands,
+        } => {
+            let mut path = shape_path(from, commands, width, height);
+            path.apply_affine(Affine::translate((x, y)));
+            (path, rule_of(*even_odd))
+        }
         BasicShape::Reference { .. } => return None,
     };
     path.apply_affine(turn);

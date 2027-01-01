@@ -615,12 +615,118 @@ pub enum BasicShape {
     Reference {
         link: Rc<str>,
     },
+    /// A shape drawn with CSS `shape()`, in lengths from the box.
+    Shape {
+        even_odd: bool,
+        from: [Length; 2],
+        commands: Vec<ShapeCommand>,
+    },
+}
+
+/// Where a relative control point is measured from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShapeBase {
+    Origin,
+    Start,
+    End,
+}
+
+/// A control point of a curve in `shape()`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShapeControl {
+    pub point: [Length; 2],
+    pub base: ShapeBase,
+}
+
+/// One command of CSS `shape()`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ShapeCommand {
+    Move {
+        relative: bool,
+        point: [Length; 2],
+    },
+    Line {
+        relative: bool,
+        point: [Length; 2],
+    },
+    Hline {
+        relative: bool,
+        value: Length,
+    },
+    Vline {
+        relative: bool,
+        value: Length,
+    },
+    Curve {
+        relative: bool,
+        end: [Length; 2],
+        first: ShapeControl,
+        second: Option<ShapeControl>,
+    },
+    Smooth {
+        relative: bool,
+        end: [Length; 2],
+        control: Option<ShapeControl>,
+    },
+    Arc {
+        relative: bool,
+        end: [Length; 2],
+        radii: [Length; 2],
+        two_radii: bool,
+        /// Degrees.
+        rotation: f64,
+        large: bool,
+        sweep: bool,
+    },
+    Close,
+}
+
+impl Compute for ShapeControl {
+    fn compute(&mut self, units: &Units) {
+        self.point.compute(units);
+    }
+}
+
+impl Compute for ShapeCommand {
+    fn compute(&mut self, units: &Units) {
+        match self {
+            Self::Move { point, .. } | Self::Line { point, .. } => point.compute(units),
+            Self::Hline { value, .. } | Self::Vline { value, .. } => value.compute(units),
+            Self::Curve {
+                end,
+                first,
+                second,
+                ..
+            } => {
+                end.compute(units);
+                first.compute(units);
+                second.compute(units);
+            }
+            Self::Smooth { end, control, .. } => {
+                end.compute(units);
+                control.compute(units);
+            }
+            Self::Arc {
+                end, radii, ..
+            } => {
+                end.compute(units);
+                radii.compute(units);
+            }
+            Self::Close => {}
+        }
+    }
 }
 
 impl Compute for BasicShape {
     fn compute(&mut self, units: &Units) {
         match self {
             Self::None | Self::Path(..) | Self::PathIn(..) | Self::Reference { .. } => {}
+            Self::Shape { from, commands, .. } => {
+                from.compute(units);
+                for command in commands {
+                    command.compute(units);
+                }
+            }
             Self::Circle { radius, center } => {
                 radius.compute(units);
                 center.compute(units);

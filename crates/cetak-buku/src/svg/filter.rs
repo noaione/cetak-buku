@@ -1,19 +1,21 @@
 //! Applies SVG filters to a rendered group of shapes, in page pixels.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use usvg::filtra_types::{
     Blend, BlendMode as FilterBlend, Color, ColorChannel, ColorInterpolation, ColorMatrix,
-    ComponentTransfer, Composite, CompositeOperator, ConvolveMatrix, DisplacementMap, DropShadow,
-    EdgeMode, Flood, GaussianBlur, Input, Morphology, MorphologyOperator, Primitive,
-    TransferFunction,
+    ComponentTransfer, Composite, CompositeOperator, ConvolveMatrix, DiffuseLighting,
+    DisplacementMap, DropShadow, EdgeMode, Flood, GaussianBlur, Input, LightSource, Morphology,
+    MorphologyOperator, Primitive, SpecularLighting, TransferFunction, Turbulence, TurbulenceType,
 };
 use vello_cpu::filter_effects::{EdgeMode as VelloEdge, Filter as VelloFilter, FilterPrimitive};
 use vello_cpu::kurbo::{Affine, Point, Rect};
 use vello_cpu::peniko::{Extend, ImageAlphaType, ImageQuality, ImageSampler};
 use vello_cpu::{Image as Brush, ImageSource, PixelMetadata, Pixmap, RenderContext, Resources};
 
+use crate::pixels::Images;
 use crate::PaintError;
 
 /// Most pixels of a filter primitive before it is refused, so a bad file cannot take long.
@@ -231,17 +233,46 @@ pub(super) fn bounds(
     ))
 }
 
+thread_local! {
+    static DEPTH: Cell<u32> = const { Cell::new(0) };
+}
+
 /// Applies each filter of a chain, one after the other.
 pub(super) fn apply(
     source: Raster,
     filters: &[Arc<usvg::filter::Filter>],
     place: Affine,
     origin: (f64, f64),
+    library: &dyn Images,
+) -> Result<Raster, PaintError> {
+    let depth = DEPTH.with(|cell| {
+        let now = cell.get();
+        cell.set(now + 1);
+        now
+    });
+    let result = if depth >= 32 {
+        Err(PaintError::Unsupported {
+            what: "filters inside each other more than 32 times".into(),
+            element: "an SVG".into(),
+        })
+    } else {
+        apply_chain(source, filters, place, origin, library)
+    };
+    DEPTH.with(|cell| cell.set(cell.get() - 1));
+    result
+}
+
+fn apply_chain(
+    source: Raster,
+    filters: &[Arc<usvg::filter::Filter>],
+    place: Affine,
+    origin: (f64, f64),
+    library: &dyn Images,
 ) -> Result<Raster, PaintError> {
     let view = View::new(place, origin);
     let mut current = Rc::new(source);
     for filter in filters {
-        let next = apply_one(&current, filter, &place, &view)?;
+        let next = apply_one(&current, filter, &place, &view, library)?;
         current = Rc::new(next);
     }
     Ok(Rc::try_unwrap(current).unwrap_or_else(|one| (*one).clone()))
@@ -274,6 +305,7 @@ fn apply_one(
     filter: &usvg::filter::Filter,
     place: &Affine,
     view: &View,
+    library: &dyn Images,
 ) -> Result<Raster, PaintError> {
     let width = source.width;
     let height = source.height;
@@ -339,11 +371,25 @@ fn apply_one(
             Primitive::DisplacementMap(found) => {
                 displacement(&input(0), &input(1), found, place, view, linear)
             }
-            Primitive::Tile(_) => return Err(unsupported("a `feTile`")),
-            Primitive::Image(_) => return Err(unsupported("a `feImage`")),
-            Primitive::Turbulence(_) => return Err(unsupported("a `feTurbulence`")),
-            Primitive::DiffuseLighting(_) => return Err(unsupported("a `feDiffuseLighting`")),
-            Primitive::SpecularLighting(_) => return Err(unsupported("a `feSpecularLighting`")),
+            Primitive::Tile(_) => {
+                let cell = match node.inputs.first().copied() {
+                    Some(Input::Result(at)) if at < subregions.len() => subregions[at],
+                    _ => filter.region,
+                };
+                tile(&input(0), &cell, place, view)
+            }
+            Primitive::Image(root) => {
+                image(root, &subregions[results.len()], place, view, width, height, library)?
+            }
+            Primitive::Turbulence(found) => {
+                turbulence(found, &subregions[results.len()], place, view, width, height, linear)
+            }
+            Primitive::DiffuseLighting(found) => {
+                lighting(&input(0), LightSpec::Diffuse(found), place, view, linear)?
+            }
+            Primitive::SpecularLighting(found) => {
+                lighting(&input(0), LightSpec::Specular(found), place, view, linear)?
+            }
         };
         clip_subregion(
             &mut result,
@@ -358,6 +404,565 @@ fn apply_one(
         return Ok(Raster::new(width, height));
     };
     Ok((*last).clone())
+}
+
+fn tile(input: &Raster, cell: &usvg::filtra_types::Rect, place: &Affine, view: &View) -> Raster {
+    let mut out = Raster::new(input.width, input.height);
+    if cell.width <= 0.0 || cell.height <= 0.0 {
+        return out;
+    }
+    let inverse = place.inverse();
+    let origin = Point::new(view.origin.0, view.origin.1);
+    let (cx, cy, cw, ch) = (
+        f64::from(cell.x),
+        f64::from(cell.y),
+        f64::from(cell.width),
+        f64::from(cell.height),
+    );
+    for y in 0..i32::from(out.height) {
+        for x in 0..i32::from(out.width) {
+            let point = inverse * (origin + Point::new(f64::from(x), f64::from(y)).to_vec2());
+            let local = Point::new(
+                cx + (point.x - cx).rem_euclid(cw),
+                cy + (point.y - cy).rem_euclid(ch),
+            );
+            let device = *place * local - origin.to_vec2();
+            let sample = input.sample(device.x, device.y, EdgeMode::None);
+            let at = out.at(x, y).unwrap();
+            out.set(at, to_straight(sample));
+        }
+    }
+    out
+}
+
+fn image(
+    root: &usvg::Group,
+    cell: &usvg::filtra_types::Rect,
+    place: &Affine,
+    view: &View,
+    width: u16,
+    height: u16,
+    library: &dyn Images,
+) -> Result<Raster, PaintError> {
+    let mut context = RenderContext::new(width, height);
+    let to_buffer = Affine::translate((-view.origin.0, -view.origin.1))
+        * *place
+        * Affine::translate((f64::from(cell.x), f64::from(cell.y)));
+    super::group(&mut context, library, root, to_buffer)?;
+    context.flush();
+    let mut pixels = Pixmap::new(width, height);
+    context.render(&mut pixels, &mut Resources::default());
+    Ok(Raster::from_pixmap(pixels))
+}
+
+const TURBULENCE_B_SIZE: usize = 0x100;
+const TURBULENCE_PERLIN_N: f64 = 4096.0;
+const RAND_M: i64 = 2147483647;
+const RAND_A: i64 = 16807;
+const RAND_Q: i64 = 127773;
+const RAND_R: i64 = 2836;
+
+struct TurbulenceLattice {
+    selector: [u8; TURBULENCE_B_SIZE],
+    gradients: [[f32; 8]; TURBULENCE_B_SIZE],
+}
+
+fn turbulence_seed(seed: i64) -> i64 {
+    let seed = if seed <= 0 {
+        -(seed % (RAND_M - 1)) + 1
+    } else {
+        seed
+    };
+    seed.min(RAND_M - 1)
+}
+
+fn turbulence_random(seed: i64) -> i64 {
+    let result = RAND_A * (seed % RAND_Q) - RAND_R * (seed / RAND_Q);
+    if result <= 0 {
+        result + RAND_M
+    } else {
+        result
+    }
+}
+
+impl TurbulenceLattice {
+    fn new(seed: i64) -> Self {
+        let mut seed = turbulence_seed(seed);
+        let mut next = || {
+            seed = turbulence_random(seed);
+            seed
+        };
+        let mut component =
+            || ((next() % (2 * TURBULENCE_B_SIZE as i64)) - TURBULENCE_B_SIZE as i64) as f64
+                / TURBULENCE_B_SIZE as f64;
+        let mut gradients = [[0.0f32; 8]; TURBULENCE_B_SIZE];
+        for channel in 0..4 {
+            for gradient in &mut gradients {
+                let (mut x, mut y) = (component(), component());
+                let length = (x * x + y * y).sqrt();
+                if length > 0.0 {
+                    x /= length;
+                    y /= length;
+                }
+                gradient[channel] = x as f32;
+                gradient[channel + 4] = y as f32;
+            }
+        }
+        let mut selector = std::array::from_fn(|i| i as u8);
+        for i in (1..TURBULENCE_B_SIZE).rev() {
+            let j = (next() % TURBULENCE_B_SIZE as i64) as usize;
+            selector.swap(i, j);
+        }
+        Self {
+            selector,
+            gradients,
+        }
+    }
+}
+
+fn turbulence_cell(value: f64) -> (i64, f32) {
+    let cell = value.trunc();
+    let offset = if value.is_finite() { value - cell } else { 0.0 };
+    (cell as i64, offset as f32)
+}
+
+fn turbulence_s_curve(value: f32) -> f32 {
+    value * value * (3.0 - 2.0 * value)
+}
+
+fn turbulence_wrap(cell: i64, wrap: i64, size: i64) -> i64 {
+    if cell >= wrap {
+        cell.wrapping_sub(size)
+    } else {
+        cell
+    }
+}
+
+fn stitch_frequency(frequency: f64, size: f64) -> f64 {
+    if frequency == 0.0 || size <= 0.0 {
+        return frequency;
+    }
+    let low = (size * frequency).floor() / size;
+    let high = (size * frequency).ceil() / size;
+    if frequency / low < high / frequency {
+        low
+    } else {
+        high
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TurbulenceStitch {
+    width: i64,
+    height: i64,
+    wrap_x: i64,
+    wrap_y: i64,
+}
+
+fn turbulence(
+    found: &Turbulence,
+    cell: &usvg::filtra_types::Rect,
+    place: &Affine,
+    view: &View,
+    width: u16,
+    height: u16,
+    linear: bool,
+) -> Raster {
+    let mut out = Raster::new(width, height);
+    let octaves = if found.num_octaves < 0 {
+        1
+    } else {
+        found.num_octaves.min(24)
+    } as usize;
+    if octaves == 0 {
+        return out;
+    }
+    let base = if found.base_frequency_x < 0.0 || found.base_frequency_y < 0.0 {
+        [0.0, 0.0]
+    } else {
+        [
+            f64::from(found.base_frequency_x),
+            f64::from(found.base_frequency_y),
+        ]
+    };
+    let mut frequency = base;
+    let cell_w = f64::from(cell.width);
+    let cell_h = f64::from(cell.height);
+    let mut stitches: Vec<Option<TurbulenceStitch>> = vec![None; octaves];
+    if found.stitch_tiles && cell_w > 0.0 && cell_h > 0.0 {
+        frequency = [
+            stitch_frequency(frequency[0].abs(), cell_w).copysign(frequency[0]),
+            stitch_frequency(frequency[1].abs(), cell_h).copysign(frequency[1]),
+        ];
+        let start = [
+            f64::from(cell.x) * frequency[0],
+            f64::from(cell.y) * frequency[1],
+        ];
+        let tile_w = (cell_w * frequency[0].abs() + 0.5) as i64;
+        let tile_h = (cell_h * frequency[1].abs() + 0.5) as i64;
+        let mut stitch = TurbulenceStitch {
+            width: tile_w,
+            height: tile_h,
+            wrap_x: (start[0] + TURBULENCE_PERLIN_N + tile_w as f64) as i64,
+            wrap_y: (start[1] + TURBULENCE_PERLIN_N + tile_h as f64) as i64,
+        };
+        for octave in &mut stitches {
+            *octave = Some(stitch);
+            stitch = TurbulenceStitch {
+                width: stitch.width.wrapping_mul(2),
+                height: stitch.height.wrapping_mul(2),
+                wrap_x: stitch
+                    .wrap_x
+                    .wrapping_mul(2)
+                    .wrapping_sub(TURBULENCE_PERLIN_N as i64),
+                wrap_y: stitch
+                    .wrap_y
+                    .wrapping_mul(2)
+                    .wrapping_sub(TURBULENCE_PERLIN_N as i64),
+            };
+        }
+    }
+    let fractal = found.kind == TurbulenceType::FractalNoise;
+    let lattice = TurbulenceLattice::new(found.seed.trunc() as i64);
+    let inverse = place.inverse();
+    let zero = Point::new(0.0, 0.0);
+    let origin = inverse * Point::new(view.origin.0, view.origin.1);
+    let step_x = inverse * Point::new(1.0, 0.0) - inverse * zero;
+    let step_y = inverse * Point::new(0.0, 1.0) - inverse * zero;
+    let select = |b: u8| lattice.selector[usize::from(b)];
+    for y in 0..i32::from(height) {
+        for x in 0..i32::from(width) {
+            let local_x = origin.x + step_x.x * f64::from(x) + step_y.x * f64::from(y);
+            let local_y = origin.y + step_x.y * f64::from(x) + step_y.y * f64::from(y);
+            let mut sums = [0.0f64; 4];
+            let mut factor = 1.0f64;
+            for octave in 0..octaves {
+                let point_x = local_x * frequency[0] * factor;
+                let point_y = local_y * frequency[1] * factor;
+                let (mut bx0, rx0) = turbulence_cell(point_x + TURBULENCE_PERLIN_N);
+                let (mut by0, ry0) = turbulence_cell(point_y + TURBULENCE_PERLIN_N);
+                let mut bx1 = bx0.wrapping_add(1);
+                let mut by1 = by0.wrapping_add(1);
+                if let Some(stitch) = stitches[octave] {
+                    bx0 = turbulence_wrap(bx0, stitch.wrap_x, stitch.width);
+                    bx1 = turbulence_wrap(bx1, stitch.wrap_x, stitch.width);
+                    by0 = turbulence_wrap(by0, stitch.wrap_y, stitch.height);
+                    by1 = turbulence_wrap(by1, stitch.wrap_y, stitch.height);
+                }
+                let (bx0u, bx1u, by0u, by1u) =
+                    (bx0 as u8, bx1 as u8, by0 as u8, by1 as u8);
+                let (i, j) = (select(bx0u), select(bx1u));
+                let (rx1, ry1) = (rx0 - 1.0, ry0 - 1.0);
+                let sx = turbulence_s_curve(rx0);
+                let sy = turbulence_s_curve(ry0);
+                for channel in 0..4 {
+                    let g = |i: u8, b: u8| {
+                        let gradient = &lattice.gradients[usize::from(select(i.wrapping_add(b)))];
+                        (f64::from(gradient[channel]), f64::from(gradient[channel + 4]))
+                    };
+                    let d = |i: u8, b: u8, rx: f32, ry: f32| {
+                        let (gx, gy) = g(i, b);
+                        gx * f64::from(rx) + gy * f64::from(ry)
+                    };
+                    let d00 = d(i, by0u, rx0, ry0);
+                    let d10 = d(j, by0u, rx1, ry0);
+                    let d01 = d(i, by1u, rx0, ry1);
+                    let d11 = d(j, by1u, rx1, ry1);
+                    let top = d00 + (d10 - d00) * f64::from(sx);
+                    let bottom = d01 + (d11 - d01) * f64::from(sx);
+                    let value = top + (bottom - top) * f64::from(sy);
+                    let value = if fractal { value } else { value.abs() };
+                    sums[channel] += value / factor;
+                }
+                factor *= 2.0;
+            }
+            let channels = sums.map(|value| {
+                let value = if fractal { (value + 1.0) * 0.5 } else { value };
+                value.clamp(0.0, 1.0)
+            });
+            let at = out.at(x, y).unwrap();
+            write_working(&mut out, at, channels, linear);
+        }
+    }
+    out
+}
+
+enum LightSpec<'a> {
+    Diffuse(&'a DiffuseLighting),
+    Specular(&'a SpecularLighting),
+}
+
+enum Light {
+    Distant([f64; 3]),
+    Point([f64; 3]),
+    Spot {
+        position: [f64; 3],
+        direction: [f64; 3],
+        exponent: f64,
+        cone: Option<f64>,
+    },
+}
+
+fn convert_light(source: LightSource) -> Light {
+    match source {
+        LightSource::Distant(light) => {
+            let (azimuth, elevation) = (
+                f64::from(light.azimuth).to_radians(),
+                f64::from(light.elevation).to_radians(),
+            );
+            Light::Distant([
+                azimuth.cos() * elevation.cos(),
+                azimuth.sin() * elevation.cos(),
+                elevation.sin(),
+            ])
+        }
+        LightSource::Point(light) => Light::Point([
+            f64::from(light.x),
+            f64::from(light.y),
+            f64::from(light.z),
+        ]),
+        LightSource::Spot(light) => {
+            let position = [
+                f64::from(light.x),
+                f64::from(light.y),
+                f64::from(light.z),
+            ];
+            let axis = [
+                f64::from(light.points_at_x) - position[0],
+                f64::from(light.points_at_y) - position[1],
+                f64::from(light.points_at_z) - position[2],
+            ];
+            let length = (axis[0] * axis[0] + axis[1] * axis[1] + axis[2] * axis[2]).sqrt();
+            let direction = if length == 0.0 {
+                [0.0; 3]
+            } else {
+                axis.map(|v| v / length)
+            };
+            Light::Spot {
+                position,
+                direction,
+                exponent: f64::from(light.specular_exponent),
+                cone: light
+                    .limiting_cone_angle
+                    .map(|angle| f64::from(angle).to_radians().cos()),
+            }
+        }
+    }
+}
+
+fn color_working(color: &Color, linear: bool) -> [f64; 3] {
+    let clamp = |value: f64| value.clamp(0.0, 1.0);
+    [color.r, color.g, color.b].map(|value| {
+        let value = clamp(f64::from(value));
+        if linear {
+            srgb_to_linear(value)
+        } else {
+            value
+        }
+    })
+}
+
+fn lighting(
+    input: &Raster,
+    kind: LightSpec<'_>,
+    place: &Affine,
+    view: &View,
+    linear: bool,
+) -> Result<Raster, PaintError> {
+    let coeffs = place.as_coeffs();
+    if coeffs[1].abs() > 1e-6 || coeffs[2].abs() > 1e-6 {
+        return Err(unsupported("a rotated lighting"));
+    }
+    let (scale_x, scale_y) = (coeffs[0], coeffs[3]);
+    if scale_x == 0.0 || scale_y == 0.0 {
+        return Ok(Raster::new(input.width, input.height));
+    }
+    let (surface_scale, reflection, color, source, constant, exponent) = match kind {
+        LightSpec::Diffuse(found) => (
+            f64::from(found.surface_scale),
+            0,
+            color_working(&found.lighting_color, linear),
+            convert_light(found.light_source),
+            f64::from(found.diffuse_constant),
+            0.0,
+        ),
+        LightSpec::Specular(found) => (
+            f64::from(found.surface_scale),
+            1,
+            color_working(&found.lighting_color, linear),
+            convert_light(found.light_source),
+            f64::from(found.specular_constant),
+            f64::from(found.specular_exponent),
+        ),
+    };
+    let width = usize::from(input.width);
+    let height = usize::from(input.height);
+    let alpha_at = |x: usize, y: usize| -> f64 {
+        let at = (y * width + x) * 4;
+        f64::from(input.data[at + 3]) / 255.0
+    };
+    let padded = |y: usize| -> Vec<f64> {
+        let mut row = vec![0.0; width + 2];
+        for x in 0..width {
+            row[x + 1] = alpha_at(x, y);
+        }
+        if width > 1 {
+            row[0] = 2.0 * row[1] - row[2];
+            row[width + 1] = 2.0 * row[width] - row[width - 1];
+        } else if width == 1 {
+            row[0] = row[1];
+            row[2] = row[1];
+        }
+        row
+    };
+    let mut rows: [Vec<f64>; 3] = [
+        vec![0.0; width + 2],
+        vec![0.0; width + 2],
+        vec![0.0; width + 2],
+    ];
+    if height > 0 {
+        rows[1] = padded(0);
+    }
+    if height > 1 {
+        rows[2] = padded(1);
+    }
+    let mut out = Raster::new(input.width, input.height);
+    for y in 0..height {
+        if y > 0 {
+            rows.rotate_left(1);
+            if y + 1 < height {
+                rows[2] = padded(y + 1);
+            }
+        }
+        let has_above = y > 0;
+        let has_below = y + 1 < height;
+        let above_w = f64::from(has_above);
+        let below_w = f64::from(has_below);
+        let rows_scale = 1.0 / (above_w + 2.0 + below_w);
+        let span = above_w + below_w;
+        let difference_scale = if span > 0.0 { 2.0 / span } else { 0.0 };
+        let above = if has_above { rows[0].clone() } else { rows[1].clone() };
+        let center = &rows[1];
+        let below = if has_below { rows[2].clone() } else { rows[1].clone() };
+        let column_difference = |x: usize| {
+            difference_scale * (below[x + 1] - above[x + 1])
+        };
+        for x in 0..width {
+            let horizontal = |row: &[f64]| row[x + 2] - row[x];
+            let x_sum = horizontal(&above) * above_w
+                + horizontal(center) * 2.0
+                + horizontal(&below) * below_w;
+            let slope_x = x_sum * rows_scale;
+            let vertical = |offset: usize| {
+                (below[x + offset] - above[x + offset]) * difference_scale
+            };
+            let mut slope_y = (vertical(0) + 2.0 * vertical(1) + vertical(2)) * 0.25;
+            if width == 1 {
+                slope_y = column_difference(0);
+            } else if x == 0 {
+                slope_y = (2.0 * column_difference(0) + column_difference(1)) / 3.0;
+            } else if x + 1 == width {
+                slope_y = (2.0 * column_difference(width - 1) + column_difference(width - 2)) / 3.0;
+            }
+            let nx = -surface_scale * scale_x * slope_x;
+            let ny = -surface_scale * scale_y * slope_y;
+            let length = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
+            let normal = [nx * length, ny * length, length];
+            let user_x = (view.origin.0 + x as f64 - coeffs[4]) / scale_x;
+            let user_y = (view.origin.1 + y as f64 - coeffs[5]) / scale_y;
+            let point = [
+                user_x,
+                user_y,
+                center[x + 1] * surface_scale,
+            ];
+            let (to_light, intensity) = match source {
+                Light::Distant(direction) => (direction, 1.0),
+                Light::Point(position) => {
+                    let dx = position[0] - point[0];
+                    let dy = position[1] - point[1];
+                    let dz = position[2] - point[2];
+                    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let inverse = if distance > 0.0 { 1.0 / distance } else { 0.0 };
+                    ([dx * inverse, dy * inverse, dz * inverse], 1.0)
+                }
+                Light::Spot {
+                    position,
+                    direction,
+                    exponent: spot_exponent,
+                    cone,
+                } => {
+                    let dx = position[0] - point[0];
+                    let dy = position[1] - point[1];
+                    let dz = position[2] - point[2];
+                    let distance = (dx * dx + dy * dy + dz * dz).sqrt();
+                    let inverse = if distance > 0.0 { 1.0 / distance } else { 0.0 };
+                    let to_light = [dx * inverse, dy * inverse, dz * inverse];
+                    let cosine = -(
+                        to_light[0] * direction[0]
+                            + to_light[1] * direction[1]
+                            + to_light[2] * direction[2]
+                    );
+                    let lit = if cosine > 0.0 {
+                        cosine.powf(spot_exponent)
+                    } else {
+                        0.0
+                    };
+                    let intensity = match cone {
+                        Some(limit) => {
+                            let sx = (cosine * to_light[0] + direction[0])
+                                * inverse
+                                / scale_x;
+                            let sy = (cosine * to_light[1] + direction[1])
+                                * inverse
+                                / scale_y;
+                            let change = (sx * sx + sy * sy).sqrt();
+                            let coverage = if change > 0.0 {
+                                ((cosine - limit) / change + 0.5).clamp(0.0, 1.0)
+                            } else {
+                                f64::from(cosine >= limit)
+                            };
+                            lit * coverage
+                        }
+                        None => lit,
+                    };
+                    (to_light, intensity)
+                }
+            };
+            let [lx, ly, lz] = to_light;
+            let [nx, ny, nz] = normal;
+            let at = out.at(x as i32, y as i32).unwrap();
+            if reflection == 0 {
+                let factor =
+                    (nx * lx + ny * ly + nz * lz) * intensity * constant;
+                let channel = |value: f64| (factor * value).clamp(0.0, 1.0);
+                write_working(
+                    &mut out,
+                    at,
+                    [channel(color[0]), channel(color[1]), channel(color[2]), 1.0],
+                    linear,
+                );
+            } else {
+                let hz = lz + 1.0;
+                let length = 1.0 / (lx * lx + ly * ly + hz * hz).sqrt();
+                let cosine = (nx * lx + ny * ly + nz * hz) * length;
+                let factor = cosine.max(0.0).powf(exponent) * intensity * constant;
+                let channel = |value: f64| (factor * value).clamp(0.0, 1.0);
+                let (r, g, b) = (channel(color[0]), channel(color[1]), channel(color[2]));
+                let alpha = r.max(g).max(b);
+                if alpha > 0.0 {
+                    write_working(
+                        &mut out,
+                        at,
+                        [r / alpha, g / alpha, b / alpha, alpha],
+                        linear,
+                    );
+                } else {
+                    out.set(at, [0.0; 4]);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn unsupported(what: &str) -> PaintError {

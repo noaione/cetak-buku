@@ -493,12 +493,6 @@ fn a_page_says_what_it_cannot_draw() {
              background:linear-gradient(red,blue)\"/></foreignObject></svg>",
             "a gradient or tiled background in <foreignObject>",
         ),
-        (
-            "",
-            "<svg viewBox=\"0 0 9 9\"><filter id=\"f\"><feTurbulence/></filter>\
-             <rect width=\"9\" height=\"9\" filter=\"url(#f)\"/></svg>",
-            "`feTurbulence` filter primitive in an SVG",
-        ),
         ("", "<video/>", "the element in <video>"),
         ("", "<img src=\"none.png\"/>", "the image none.png"),
         ("@import 'none.css';", "", "the style sheet none.css"),

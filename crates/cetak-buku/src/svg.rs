@@ -969,7 +969,7 @@ fn filtered(
     let mut pixels = Pixmap::new(width, height);
     inner.render(&mut pixels, &mut Resources::default());
     let source = filter::Raster::from_pixmap(pixels);
-    let result = filter::apply(source, filters, place, (x0 as f64, y0 as f64))?;
+    let result = filter::apply(source, filters, place, (x0 as f64, y0 as f64), library)?;
     let mut layers = 0;
     if let Some(clip) = found.clip_path() {
         context.push_mask_layer(clip_mask(context, library, clip, place)?);

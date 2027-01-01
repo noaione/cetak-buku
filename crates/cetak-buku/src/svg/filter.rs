@@ -15,8 +15,8 @@ use vello_cpu::kurbo::{Affine, Point, Rect};
 use vello_cpu::peniko::{Extend, ImageAlphaType, ImageQuality, ImageSampler};
 use vello_cpu::{Image as Brush, ImageSource, PixelMetadata, Pixmap, RenderContext, Resources};
 
-use crate::pixels::Images;
 use crate::PaintError;
+use crate::pixels::Images;
 
 /// Most pixels of a filter primitive before it is refused, so a bad file cannot take long.
 const MAX_KERNEL: i32 = 32;
@@ -378,12 +378,24 @@ fn apply_one(
                 };
                 tile(&input(0), &cell, place, view)
             }
-            Primitive::Image(root) => {
-                image(root, &subregions[results.len()], place, view, width, height, library)?
-            }
-            Primitive::Turbulence(found) => {
-                turbulence(found, &subregions[results.len()], place, view, width, height, linear)
-            }
+            Primitive::Image(root) => image(
+                root,
+                &subregions[results.len()],
+                place,
+                view,
+                width,
+                height,
+                library,
+            )?,
+            Primitive::Turbulence(found) => turbulence(
+                found,
+                &subregions[results.len()],
+                place,
+                view,
+                width,
+                height,
+                linear,
+            ),
             Primitive::DiffuseLighting(found) => {
                 lighting(&input(0), LightSpec::Diffuse(found), place, view, linear)?
             }
@@ -478,11 +490,7 @@ fn turbulence_seed(seed: i64) -> i64 {
 
 fn turbulence_random(seed: i64) -> i64 {
     let result = RAND_A * (seed % RAND_Q) - RAND_R * (seed / RAND_Q);
-    if result <= 0 {
-        result + RAND_M
-    } else {
-        result
-    }
+    if result <= 0 { result + RAND_M } else { result }
 }
 
 impl TurbulenceLattice {
@@ -492,9 +500,10 @@ impl TurbulenceLattice {
             seed = turbulence_random(seed);
             seed
         };
-        let mut component =
-            || ((next() % (2 * TURBULENCE_B_SIZE as i64)) - TURBULENCE_B_SIZE as i64) as f64
-                / TURBULENCE_B_SIZE as f64;
+        let mut component = || {
+            ((next() % (2 * TURBULENCE_B_SIZE as i64)) - TURBULENCE_B_SIZE as i64) as f64
+                / TURBULENCE_B_SIZE as f64
+        };
         let mut gradients = [[0.0f32; 8]; TURBULENCE_B_SIZE];
         for channel in 0..4 {
             for gradient in &mut gradients {
@@ -636,21 +645,20 @@ fn turbulence(
             let local_y = origin.y + step_x.y * f64::from(x) + step_y.y * f64::from(y);
             let mut sums = [0.0f64; 4];
             let mut factor = 1.0f64;
-            for octave in 0..octaves {
+            for stitch in stitches.iter().take(octaves) {
                 let point_x = local_x * frequency[0] * factor;
                 let point_y = local_y * frequency[1] * factor;
                 let (mut bx0, rx0) = turbulence_cell(point_x + TURBULENCE_PERLIN_N);
                 let (mut by0, ry0) = turbulence_cell(point_y + TURBULENCE_PERLIN_N);
                 let mut bx1 = bx0.wrapping_add(1);
                 let mut by1 = by0.wrapping_add(1);
-                if let Some(stitch) = stitches[octave] {
+                if let Some(stitch) = stitch {
                     bx0 = turbulence_wrap(bx0, stitch.wrap_x, stitch.width);
                     bx1 = turbulence_wrap(bx1, stitch.wrap_x, stitch.width);
                     by0 = turbulence_wrap(by0, stitch.wrap_y, stitch.height);
                     by1 = turbulence_wrap(by1, stitch.wrap_y, stitch.height);
                 }
-                let (bx0u, bx1u, by0u, by1u) =
-                    (bx0 as u8, bx1 as u8, by0 as u8, by1 as u8);
+                let (bx0u, bx1u, by0u, by1u) = (bx0 as u8, bx1 as u8, by0 as u8, by1 as u8);
                 let (i, j) = (select(bx0u), select(bx1u));
                 let (rx1, ry1) = (rx0 - 1.0, ry0 - 1.0);
                 let sx = turbulence_s_curve(rx0);
@@ -658,7 +666,10 @@ fn turbulence(
                 for channel in 0..4 {
                     let g = |i: u8, b: u8| {
                         let gradient = &lattice.gradients[usize::from(select(i.wrapping_add(b)))];
-                        (f64::from(gradient[channel]), f64::from(gradient[channel + 4]))
+                        (
+                            f64::from(gradient[channel]),
+                            f64::from(gradient[channel + 4]),
+                        )
                     };
                     let d = |i: u8, b: u8, rx: f32, ry: f32| {
                         let (gx, gy) = g(i, b);
@@ -716,17 +727,11 @@ fn convert_light(source: LightSource) -> Light {
                 elevation.sin(),
             ])
         }
-        LightSource::Point(light) => Light::Point([
-            f64::from(light.x),
-            f64::from(light.y),
-            f64::from(light.z),
-        ]),
+        LightSource::Point(light) => {
+            Light::Point([f64::from(light.x), f64::from(light.y), f64::from(light.z)])
+        }
         LightSource::Spot(light) => {
-            let position = [
-                f64::from(light.x),
-                f64::from(light.y),
-                f64::from(light.z),
-            ];
+            let position = [f64::from(light.x), f64::from(light.y), f64::from(light.z)];
             let axis = [
                 f64::from(light.points_at_x) - position[0],
                 f64::from(light.points_at_y) - position[1],
@@ -754,11 +759,7 @@ fn color_working(color: &Color, linear: bool) -> [f64; 3] {
     let clamp = |value: f64| value.clamp(0.0, 1.0);
     [color.r, color.g, color.b].map(|value| {
         let value = clamp(f64::from(value));
-        if linear {
-            srgb_to_linear(value)
-        } else {
-            value
-        }
+        if linear { srgb_to_linear(value) } else { value }
     })
 }
 
@@ -841,21 +842,26 @@ fn lighting(
         let rows_scale = 1.0 / (above_w + 2.0 + below_w);
         let span = above_w + below_w;
         let difference_scale = if span > 0.0 { 2.0 / span } else { 0.0 };
-        let above = if has_above { rows[0].clone() } else { rows[1].clone() };
-        let center = &rows[1];
-        let below = if has_below { rows[2].clone() } else { rows[1].clone() };
-        let column_difference = |x: usize| {
-            difference_scale * (below[x + 1] - above[x + 1])
+        let above = if has_above {
+            rows[0].clone()
+        } else {
+            rows[1].clone()
         };
+        let center = &rows[1];
+        let below = if has_below {
+            rows[2].clone()
+        } else {
+            rows[1].clone()
+        };
+        let column_difference = |x: usize| difference_scale * (below[x + 1] - above[x + 1]);
         for x in 0..width {
             let horizontal = |row: &[f64]| row[x + 2] - row[x];
             let x_sum = horizontal(&above) * above_w
                 + horizontal(center) * 2.0
                 + horizontal(&below) * below_w;
             let slope_x = x_sum * rows_scale;
-            let vertical = |offset: usize| {
-                (below[x + offset] - above[x + offset]) * difference_scale
-            };
+            let vertical =
+                |offset: usize| (below[x + offset] - above[x + offset]) * difference_scale;
             let mut slope_y = (vertical(0) + 2.0 * vertical(1) + vertical(2)) * 0.25;
             if width == 1 {
                 slope_y = column_difference(0);
@@ -870,11 +876,7 @@ fn lighting(
             let normal = [nx * length, ny * length, length];
             let user_x = (view.origin.0 + x as f64 - coeffs[4]) / scale_x;
             let user_y = (view.origin.1 + y as f64 - coeffs[5]) / scale_y;
-            let point = [
-                user_x,
-                user_y,
-                center[x + 1] * surface_scale,
-            ];
+            let point = [user_x, user_y, center[x + 1] * surface_scale];
             let (to_light, intensity) = match source {
                 Light::Distant(direction) => (direction, 1.0),
                 Light::Point(position) => {
@@ -897,11 +899,9 @@ fn lighting(
                     let distance = (dx * dx + dy * dy + dz * dz).sqrt();
                     let inverse = if distance > 0.0 { 1.0 / distance } else { 0.0 };
                     let to_light = [dx * inverse, dy * inverse, dz * inverse];
-                    let cosine = -(
-                        to_light[0] * direction[0]
-                            + to_light[1] * direction[1]
-                            + to_light[2] * direction[2]
-                    );
+                    let cosine = -(to_light[0] * direction[0]
+                        + to_light[1] * direction[1]
+                        + to_light[2] * direction[2]);
                     let lit = if cosine > 0.0 {
                         cosine.powf(spot_exponent)
                     } else {
@@ -909,12 +909,8 @@ fn lighting(
                     };
                     let intensity = match cone {
                         Some(limit) => {
-                            let sx = (cosine * to_light[0] + direction[0])
-                                * inverse
-                                / scale_x;
-                            let sy = (cosine * to_light[1] + direction[1])
-                                * inverse
-                                / scale_y;
+                            let sx = (cosine * to_light[0] + direction[0]) * inverse / scale_x;
+                            let sy = (cosine * to_light[1] + direction[1]) * inverse / scale_y;
                             let change = (sx * sx + sy * sy).sqrt();
                             let coverage = if change > 0.0 {
                                 ((cosine - limit) / change + 0.5).clamp(0.0, 1.0)
@@ -932,8 +928,7 @@ fn lighting(
             let [nx, ny, nz] = normal;
             let at = out.at(x as i32, y as i32).unwrap();
             if reflection == 0 {
-                let factor =
-                    (nx * lx + ny * ly + nz * lz) * intensity * constant;
+                let factor = (nx * lx + ny * ly + nz * lz) * intensity * constant;
                 let channel = |value: f64| (factor * value).clamp(0.0, 1.0);
                 write_working(
                     &mut out,

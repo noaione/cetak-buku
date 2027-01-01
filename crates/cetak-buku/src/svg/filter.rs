@@ -148,6 +148,8 @@ fn to_straight(premul: [f64; 4]) -> [f64; 4] {
 /// The transform from the filtered element's coordinates to page pixels.
 struct View {
     origin: (f64, f64),
+    /// The linear part of the transform, as `[a, b, c, d]`.
+    linear: [f64; 4],
     axis: Option<(f64, f64)>,
     uniform: Option<f64>,
 }
@@ -164,6 +166,7 @@ impl View {
         let uniform = (same && right).then(|| x.hypot().max(1e-12));
         Self {
             origin,
+            linear: [x.x, x.y, y.x, y.y],
             axis,
             uniform,
         }
@@ -175,18 +178,16 @@ impl View {
         (point.x - zero.x, point.y - zero.y)
     }
 
-    fn blur_signals(&self, x: f64, y: f64) -> Result<(f64, f64), PaintError> {
+    /// How the two blur radii of a Gaussian are in page pixels, if it is axis aligned or round.
+    fn blur_signals(&self, x: f64, y: f64) -> Option<(f64, f64)> {
         if let Some((sx, sy)) = self.axis {
-            Ok((x * sx, y * sy))
+            Some((x * sx, y * sy))
         } else if (x - y).abs() <= 1e-6 * x.max(y).max(1.0)
             && let Some(scale) = self.uniform
         {
-            Ok((x * scale, y * scale))
+            Some((x * scale, y * scale))
         } else {
-            Err(PaintError::Unsupported {
-                what: "a rotated or skewed blur in an SVG `filter`".into(),
-                element: "an SVG".into(),
-            })
+            None
         }
     }
 }
@@ -765,13 +766,12 @@ fn lighting(
     linear: bool,
 ) -> Result<Raster, PaintError> {
     let coeffs = place.as_coeffs();
-    if coeffs[1].abs() > 1e-6 || coeffs[2].abs() > 1e-6 {
-        return Err(unsupported("a rotated lighting"));
-    }
-    let (scale_x, scale_y) = (coeffs[0], coeffs[3]);
-    if scale_x == 0.0 || scale_y == 0.0 {
+    let [a, b, c, d] = [coeffs[0], coeffs[1], coeffs[2], coeffs[3]];
+    if place.determinant().abs() < 1e-12 {
         return Ok(Raster::new(input.width, input.height));
     }
+    let back = place.inverse();
+    let back_coeffs = back.as_coeffs();
     let (surface_scale, reflection, color, source, constant, exponent) = match kind {
         LightSpec::Diffuse(found) => (
             f64::from(found.surface_scale),
@@ -864,13 +864,12 @@ fn lighting(
             } else if x + 1 == width {
                 slope_y = (2.0 * column_difference(width - 1) + column_difference(width - 2)) / 3.0;
             }
-            let nx = -surface_scale * scale_x * slope_x;
-            let ny = -surface_scale * scale_y * slope_y;
+            let nx = -surface_scale * (a * slope_x + b * slope_y);
+            let ny = -surface_scale * (c * slope_x + d * slope_y);
             let length = 1.0 / (nx * nx + ny * ny + 1.0).sqrt();
             let normal = [nx * length, ny * length, length];
-            let user_x = (view.origin.0 + x as f64 - coeffs[4]) / scale_x;
-            let user_y = (view.origin.1 + y as f64 - coeffs[5]) / scale_y;
-            let point = [user_x, user_y, center[x + 1] * surface_scale];
+            let user = back * Point::new(view.origin.0 + x as f64, view.origin.1 + y as f64);
+            let point = [user.x, user.y, center[x + 1] * surface_scale];
             let (to_light, intensity) = match source {
                 Light::Distant(direction) => (direction, 1.0),
                 Light::Point(position) => {
@@ -903,9 +902,11 @@ fn lighting(
                     };
                     let intensity = match cone {
                         Some(limit) => {
-                            let sx = (cosine * to_light[0] + direction[0]) * inverse / scale_x;
-                            let sy = (cosine * to_light[1] + direction[1]) * inverse / scale_y;
-                            let change = (sx * sx + sy * sy).sqrt();
+                            let vx = (cosine * to_light[0] + direction[0]) * inverse;
+                            let vy = (cosine * to_light[1] + direction[1]) * inverse;
+                            let dx = back_coeffs[0] * vx + back_coeffs[2] * vy;
+                            let dy = back_coeffs[1] * vx + back_coeffs[3] * vy;
+                            let change = (dx * dx + dy * dy).sqrt();
                             let coverage = if change > 0.0 {
                                 ((cosine - limit) / change + 0.5).clamp(0.0, 1.0)
                             } else {
@@ -971,26 +972,47 @@ fn clip_subregion(
     let y = f64::from(bounds.y);
     let w = f64::from(bounds.width);
     let h = f64::from(bounds.height);
-    let corners = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)];
-    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
-    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
-    for (cx, cy) in corners {
-        let point = *place * Point::new(cx, cy);
-        min_x = min_x.min(point.x);
-        max_x = max_x.max(point.x);
-        min_y = min_y.min(point.y);
-        max_y = max_y.max(point.y);
+    let coeffs = place.as_coeffs();
+    let is_straight = coeffs[1].abs() < 1e-9 && coeffs[2].abs() < 1e-9;
+    if is_straight {
+        let corners = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)];
+        let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+        let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+        for (cx, cy) in corners {
+            let point = *place * Point::new(cx, cy);
+            min_x = min_x.min(point.x);
+            max_x = max_x.max(point.x);
+            min_y = min_y.min(point.y);
+            max_y = max_y.max(point.y);
+        }
+        let left = (min_x - view.origin.0).floor() as i32;
+        let top = (min_y - view.origin.1).floor() as i32;
+        let right = (max_x - view.origin.0).ceil() as i32;
+        let bottom = (max_y - view.origin.1).ceil() as i32;
+        for row in 0..i32::from(result.height) {
+            for column in 0..i32::from(result.width) {
+                if column >= left && column < right && row >= top && row < bottom {
+                    continue;
+                }
+                if let Some(at) = result.at(column, row) {
+                    result.data[at..at + 4].fill(0);
+                }
+            }
+        }
+        return;
     }
-    let left = (min_x - view.origin.0).floor() as i32;
-    let top = (min_y - view.origin.1).floor() as i32;
-    let right = (max_x - view.origin.0).ceil() as i32;
-    let bottom = (max_y - view.origin.1).ceil() as i32;
-    for y in 0..i32::from(result.height) {
-        for x in 0..i32::from(result.width) {
-            if x >= left && x < right && y >= top && y < bottom {
+    let back = place.inverse();
+    for row in 0..i32::from(result.height) {
+        for column in 0..i32::from(result.width) {
+            let point = back
+                * Point::new(
+                    view.origin.0 + f64::from(column),
+                    view.origin.1 + f64::from(row),
+                );
+            if point.x >= x && point.x <= x + w && point.y >= y && point.y <= y + h {
                 continue;
             }
-            if let Some(at) = result.at(x, y) {
+            if let Some(at) = result.at(column, row) {
                 result.data[at..at + 4].fill(0);
             }
         }
@@ -1109,13 +1131,18 @@ fn blur(
     view: &View,
     linear: bool,
 ) -> Result<Raster, PaintError> {
-    let (sx, sy) = view.blur_signals(f64::from(found.std_dev_x), f64::from(found.std_dev_y))?;
+    let xs = f64::from(found.std_dev_x);
+    let ys = f64::from(found.std_dev_y);
     let working = if linear {
         convert_space(input, true)
     } else {
         input.clone()
     };
-    let blurred = spatial_blur(&working, sx, sy);
+    let blurred = if let Some((sx, sy)) = view.blur_signals(xs, ys) {
+        spatial_blur(&working, sx, sy)
+    } else {
+        general_blur(&working, xs, ys, view.linear)?
+    };
     Ok(if linear {
         convert_space(&blurred, false)
     } else {
@@ -1154,6 +1181,88 @@ fn spatial_blur(input: &Raster, sx: f64, sy: f64) -> Raster {
     Raster::from_pixmap(out)
 }
 
+fn general_blur(
+    input: &Raster,
+    xs: f64,
+    ys: f64,
+    [a, b, c, d]: [f64; 4],
+) -> Result<Raster, PaintError> {
+    let (xs, ys) = (xs.abs(), ys.abs());
+    let cxx = xs * xs * a * a + ys * ys * c * c;
+    let cxy = xs * xs * a * b + ys * ys * c * d;
+    let cyy = xs * xs * b * b + ys * ys * d * d;
+    let trace = cxx + cyy;
+    let spread = ((cxx - cyy) * (cxx - cyy) + 4.0 * cxy * cxy).sqrt();
+    let large = (trace + spread) * 0.5;
+    if large <= 1e-12 {
+        return Ok(input.clone());
+    }
+    let det = cxx * cyy - cxy * cxy;
+    let (inv_xx, inv_xy, inv_yy) = if det > 1e-12 * large * large {
+        (cyy / det, -cxy / det, cxx / det)
+    } else {
+        let (px, py) = if cxx >= cyy {
+            (1.0, cxy / cxx.max(1e-12))
+        } else {
+            (cxy / cyy.max(1e-12), 1.0)
+        };
+        let norm = px * px + py * py;
+        let scale = large * norm;
+        (px * px / scale, px * py / scale, py * py / scale)
+    };
+    let radius = (3.0 * large.sqrt()).ceil() as i32;
+    if radius > 64 {
+        return Err(PaintError::Unsupported {
+            what: "a very wide rotated or skewed blur in an SVG `filter`".into(),
+            element: "an SVG".into(),
+        });
+    }
+    let (width, height) = (input.width, input.height);
+    let mut out = Raster::new(width, height);
+    let mut kernel = Vec::new();
+    let mut weight_sum = 0.0;
+    for dy in -radius..=radius {
+        for dx in -radius..=radius {
+            let (x, y) = (f64::from(dx), f64::from(dy));
+            let exponent = 0.5 * (inv_xx * x * x + 2.0 * inv_xy * x * y + inv_yy * y * y);
+            let weight = (-exponent).exp();
+            weight_sum += weight;
+            if weight > 1e-6 {
+                kernel.push((dx, dy, weight));
+            }
+        }
+    }
+    for y in 0..i32::from(height) {
+        for x in 0..i32::from(width) {
+            let mut sum = [0.0f64; 4];
+            for &(ox, oy, w) in &kernel {
+                let Some(at) = input.at(x + ox, y + oy) else {
+                    continue;
+                };
+                let [r, g, b, a] = input.pixel(at);
+                sum[0] += r * a * w;
+                sum[1] += g * a * w;
+                sum[2] += b * a * w;
+                sum[3] += a * w;
+            }
+            let alpha = sum[3] / weight_sum.max(1e-12);
+            let value = if alpha <= 1e-6 {
+                [0.0; 4]
+            } else {
+                [
+                    sum[0] / weight_sum / alpha,
+                    sum[1] / weight_sum / alpha,
+                    sum[2] / weight_sum / alpha,
+                    alpha,
+                ]
+            };
+            let at = out.at(x, y).unwrap();
+            out.set(at, value);
+        }
+    }
+    Ok(out)
+}
+
 fn tint(alpha: &Raster, color: [f64; 4]) -> Raster {
     let mut out = Raster::new(alpha.width, alpha.height);
     for (at, pixel) in out.data.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -1173,10 +1282,15 @@ fn drop_shadow(
     view: &View,
     linear: bool,
 ) -> Result<Raster, PaintError> {
-    let (sx, sy) = view.blur_signals(f64::from(found.std_dev_x), f64::from(found.std_dev_y))?;
+    let xs = f64::from(found.std_dev_x);
+    let ys = f64::from(found.std_dev_y);
     let color = convert_color(&found.color, found.opacity, linear);
     let shadow = tint(input, color);
-    let shadow = spatial_blur(&shadow, sx, sy);
+    let shadow = if let Some((sx, sy)) = view.blur_signals(xs, ys) {
+        spatial_blur(&shadow, sx, sy)
+    } else {
+        general_blur(&shadow, xs, ys, view.linear)?
+    };
     let (dx, dy) = view.vector(place, f64::from(found.dx), f64::from(found.dy));
     let moved = offset_raw(&shadow, dx, dy);
     let moved = if linear {
@@ -1577,28 +1691,14 @@ fn morphology(
     view: &View,
     linear: bool,
 ) -> Result<Raster, PaintError> {
-    let (sx, sy) = match view.axis {
-        Some((sx, sy)) => (sx, sy),
-        None => match view.uniform {
-            Some(scale) if (found.radius_x - found.radius_y).abs() <= 1e-6 => (scale, scale),
-            _ => {
-                return Err(PaintError::Unsupported {
-                    what: "a rotated `feMorphology`".into(),
-                    element: "an SVG".into(),
-                });
-            }
-        },
-    };
-    let radius_x = (f64::from(found.radius_x) * sx).round().max(0.0) as i32;
-    let radius_y = (f64::from(found.radius_y) * sy).round().max(0.0) as i32;
-    if radius_x > MAX_KERNEL || radius_y > MAX_KERNEL {
-        return Err(unsupported("a wide `feMorphology`"));
-    }
-    if radius_x == 0 && radius_y == 0 {
+    let rx = f64::from(found.radius_x).abs();
+    let ry = f64::from(found.radius_y).abs();
+    if rx == 0.0 && ry == 0.0 {
         return Ok(input.clone());
     }
+    let (width, height) = (input.width, input.height);
     let dilate = found.operator == MorphologyOperator::Dilate;
-    let mut premul = Raster::new(input.width, input.height);
+    let mut premul = Raster::new(width, height);
     for (at, _) in input.data.as_chunks::<4>().0.iter().enumerate() {
         let index = at * 4;
         let c = read_working(input, index, linear);
@@ -1607,42 +1707,109 @@ fn morphology(
             premul.data[index + i] = (p[i].clamp(0.0, 1.0) * 255.0).round() as u8;
         }
     }
-    let (width, height) = (input.width, input.height);
-    let mut horizontal = Raster::new(width, height);
-    for y in 0..i32::from(height) {
-        for x in 0..i32::from(width) {
-            let mut best = if dilate { [0u8; 4] } else { [255u8; 4] };
-            for dx in -radius_x..=radius_x {
-                let sx = (x + dx).clamp(0, i32::from(width) - 1) as usize;
-                let at = (usize::try_from(y).unwrap() * usize::from(width) + sx) * 4;
-                let pixel = &premul.data[at..at + 4];
-                for i in 0..4 {
-                    if dilate {
-                        best[i] = best[i].max(pixel[i]);
-                    } else {
-                        best[i] = best[i].min(pixel[i]);
+    let mut out = Raster::new(width, height);
+    if let Some((sx, sy)) = view.axis {
+        let radius_x = (rx * sx).round().max(0.0) as i32;
+        let radius_y = (ry * sy).round().max(0.0) as i32;
+        if radius_x > MAX_KERNEL || radius_y > MAX_KERNEL {
+            return Err(unsupported("a wide `feMorphology`"));
+        }
+        if radius_x == 0 && radius_y == 0 {
+            return Ok(input.clone());
+        }
+        let mut horizontal = Raster::new(width, height);
+        for y in 0..i32::from(height) {
+            for x in 0..i32::from(width) {
+                let mut best = if dilate { [0u8; 4] } else { [255u8; 4] };
+                for dx in -radius_x..=radius_x {
+                    let sx = (x + dx).clamp(0, i32::from(width) - 1) as usize;
+                    let at = (usize::try_from(y).unwrap() * usize::from(width) + sx) * 4;
+                    let pixel = &premul.data[at..at + 4];
+                    for i in 0..4 {
+                        if dilate {
+                            best[i] = best[i].max(pixel[i]);
+                        } else {
+                            best[i] = best[i].min(pixel[i]);
+                        }
                     }
                 }
+                let at = (usize::try_from(y).unwrap() * usize::from(width)
+                    + usize::try_from(x).unwrap())
+                    * 4;
+                horizontal.data[at..at + 4].copy_from_slice(&best);
             }
-            let at = (usize::try_from(y).unwrap() * usize::from(width)
-                + usize::try_from(x).unwrap())
-                * 4;
-            horizontal.data[at..at + 4].copy_from_slice(&best);
         }
+        for y in 0..i32::from(height) {
+            for x in 0..i32::from(width) {
+                let mut best = if dilate { [0u8; 4] } else { [255u8; 4] };
+                for dy in -radius_y..=radius_y {
+                    let sy = (y + dy).clamp(0, i32::from(height) - 1) as usize;
+                    let at = (sy * usize::from(width) + usize::try_from(x).unwrap()) * 4;
+                    let pixel = &horizontal.data[at..at + 4];
+                    for i in 0..4 {
+                        if dilate {
+                            best[i] = best[i].max(pixel[i]);
+                        } else {
+                            best[i] = best[i].min(pixel[i]);
+                        }
+                    }
+                }
+                let at = (usize::try_from(y).unwrap() * usize::from(width)
+                    + usize::try_from(x).unwrap())
+                    * 4;
+                let premul = [
+                    f64::from(best[0]) / 255.0,
+                    f64::from(best[1]) / 255.0,
+                    f64::from(best[2]) / 255.0,
+                    f64::from(best[3]) / 255.0,
+                ];
+                let alpha = premul[3];
+                let straight = if alpha <= 1.0 / 512.0 {
+                    [0.0; 4]
+                } else {
+                    [
+                        premul[0] / alpha,
+                        premul[1] / alpha,
+                        premul[2] / alpha,
+                        alpha,
+                    ]
+                };
+                write_working(&mut out, at, straight, linear);
+            }
+        }
+        return Ok(out);
     }
-    let mut out = Raster::new(width, height);
+    let [a, b, c, d] = view.linear;
+    let inverse = a * d - b * c;
+    if inverse.abs() < 1e-12 {
+        return Ok(Raster::new(width, height));
+    }
+    let (ia, ib, ic, id) = (d / inverse, -b / inverse, -c / inverse, a / inverse);
+    let radius_x = (rx * a.abs() + ry * c.abs()).ceil() as i32;
+    let radius_y = (rx * b.abs() + ry * d.abs()).ceil() as i32;
+    if radius_x > MAX_KERNEL || radius_y > MAX_KERNEL {
+        return Err(unsupported("a wide `feMorphology`"));
+    }
     for y in 0..i32::from(height) {
         for x in 0..i32::from(width) {
             let mut best = if dilate { [0u8; 4] } else { [255u8; 4] };
-            for dy in -radius_y..=radius_y {
-                let sy = (y + dy).clamp(0, i32::from(height) - 1) as usize;
-                let at = (sy * usize::from(width) + usize::try_from(x).unwrap()) * 4;
-                let pixel = &horizontal.data[at..at + 4];
-                for i in 0..4 {
-                    if dilate {
-                        best[i] = best[i].max(pixel[i]);
-                    } else {
-                        best[i] = best[i].min(pixel[i]);
+            for oy in -radius_y..=radius_y {
+                for ox in -radius_x..=radius_x {
+                    let ux = ia * f64::from(ox) + ic * f64::from(oy);
+                    let uy = ib * f64::from(ox) + id * f64::from(oy);
+                    if ux.abs() > rx + 1e-9 || uy.abs() > ry + 1e-9 {
+                        continue;
+                    }
+                    let sx = (x + ox).clamp(0, i32::from(width) - 1) as usize;
+                    let sy = (y + oy).clamp(0, i32::from(height) - 1) as usize;
+                    let at = (sy * usize::from(width) + sx) * 4;
+                    let pixel = &premul.data[at..at + 4];
+                    for i in 0..4 {
+                        if dilate {
+                            best[i] = best[i].max(pixel[i]);
+                        } else {
+                            best[i] = best[i].min(pixel[i]);
+                        }
                     }
                 }
             }

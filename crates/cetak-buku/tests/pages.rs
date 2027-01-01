@@ -810,6 +810,38 @@ fn an_svg_foreign_object_draws_its_html() {
 }
 
 #[test]
+fn rotated_and_skewed_svg_filters_are_drawn() {
+    let body = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\
+        <defs>\
+        <filter id=\"b\" x=\"-30%\" y=\"-30%\" width=\"160%\" height=\"160%\">\
+        <feGaussianBlur stdDeviation=\"2 4\"/></filter>\
+        <filter id=\"l\" x=\"-30%\" y=\"-30%\" width=\"160%\" height=\"160%\">\
+        <feDiffuseLighting surfaceScale=\"4\" lighting-color=\"#fff\">\
+        <feDistantLight azimuth=\"45\" elevation=\"45\"/></feDiffuseLighting></filter>\
+        <filter id=\"m\" x=\"-30%\" y=\"-30%\" width=\"160%\" height=\"160%\">\
+        <feMorphology operator=\"dilate\" radius=\"1 3\"/></filter>\
+        </defs>\
+        <g filter=\"url(#b)\" transform=\"rotate(25 25 25)\">\
+        <rect x=\"15\" y=\"15\" width=\"20\" height=\"20\" fill=\"red\"/></g>\
+        <g filter=\"url(#l)\" transform=\"translate(55 10) skewX(15)\">\
+        <circle cx=\"20\" cy=\"20\" r=\"10\" fill=\"#fff\"/></g>\
+        <g filter=\"url(#m)\" transform=\"translate(10 55) rotate(20)\">\
+        <rect width=\"20\" height=\"20\" fill=\"blue\"/></g>\
+        </svg>";
+    let page = draw("", body).unwrap();
+    let (pixels, _) = rgb8(&page.image().unwrap());
+    let mut red = false;
+    let mut blue = false;
+    let mut lit = false;
+    for &pixel in pixels.as_chunks::<3>().0 {
+        red |= pixel[0] > 150 && pixel[1] < 120 && pixel[2] < 120;
+        blue |= pixel[2] > 150 && pixel[0] < 120 && pixel[1] < 120;
+        lit |= pixel != [255, 255, 255] && pixel[0] < 250;
+    }
+    assert!(red && blue && lit, "{red} {blue} {lit}");
+}
+
+#[test]
 fn an_svg_filter_changes_what_its_group_draws() {
     let css = "svg { display: block }";
     let body = "<svg viewBox=\"0 0 100 100\"><defs>\

@@ -108,6 +108,11 @@ impl Svg {
     pub(crate) fn words(&self) -> &[Word] {
         &self.words
     }
+
+    /// The SVG markup of it, with text as paths.
+    pub(crate) fn markup(&self) -> String {
+        self.tree.to_string(&usvg::WriteOptions::default())
+    }
 }
 
 fn of_file(

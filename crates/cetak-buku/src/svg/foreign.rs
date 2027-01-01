@@ -326,13 +326,29 @@ fn layout_foreign(
                 continue;
             }
         }
-        let markup = paint::svg_fragment(
+        let markup = match paint::svg_fragment(
             &page,
             &layout.bg_images,
             &layout.images,
             prefix,
             "<foreignObject>",
-        )?;
+        ) {
+            Ok(markup) => markup,
+            Err(PaintError::Unsupported { .. }) => {
+                let data = paint::fragment_png(
+                    &page,
+                    &layout.bg_images,
+                    &layout.images,
+                    files,
+                    book.images,
+                )?;
+                format!(
+                    "<image x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"{data}\"/>",
+                    view.0, view.1
+                )
+            }
+            Err(error) => return Err(error),
+        };
         let mut found = paint::words(&page);
         for word in &mut found {
             word.x += at.0;

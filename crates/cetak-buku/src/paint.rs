@@ -288,6 +288,65 @@ fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
     out.extend_from_slice(&crc32(&out[start..]).to_be_bytes());
 }
 
+fn gradient_png(gradient: &Gradient, xform: Affine, tile: Area) -> Result<String, PaintError> {
+    let (width, height) = (tile.width(), tile.height());
+    if width <= 0.0 || height <= 0.0 {
+        return Ok(String::new());
+    }
+    let area = width * height;
+    let factor = (4.0_f64)
+        .min((4_000_000.0 / area.max(1.0)).sqrt())
+        .max(0.01);
+    let across = ((width * factor).ceil() as u32)
+        .max(1)
+        .min(u32::from(u16::MAX)) as u16;
+    let down = ((height * factor).ceil() as u32)
+        .max(1)
+        .min(u32::from(u16::MAX)) as u16;
+    let mut context = RenderContext::new(across, down);
+    context.set_transform(Affine::scale_non_uniform(
+        f64::from(across) / width,
+        f64::from(down) / height,
+    ));
+    context.set_paint(gradient.clone());
+    context.set_paint_transform(xform);
+    context.fill_rect(&Area::new(0.0, 0.0, width, height));
+    context.flush();
+    let mut pixmap = Pixmap::new(across, down);
+    context.render(&mut pixmap, &mut Resources::default());
+    Ok(png_data_url(Pixels {
+        data: pixmap.take_rgba8(vello_cpu::peniko::ImageAlphaType::Alpha),
+        size: (u32::from(across), u32::from(down)),
+    }))
+}
+
+/// Draws a whole fragment to a PNG, for HTML that SVG cannot say as shapes.
+pub(crate) fn fragment_png(
+    page: &Fragment,
+    bg_images: &BgMap,
+    images: &[Loaded],
+    files: &Files,
+    library: &dyn Images,
+) -> Result<String, PaintError> {
+    let (width, height) = (page.rect.width.max(1.0), page.rect.height.max(1.0));
+    let factor = (8.0_f64)
+        .min((16_000_000.0 / (width * height)).sqrt())
+        .max(0.01);
+    let size = (
+        ((width * factor).round().max(1.0) as u32).min(u32::from(u16::MAX)),
+        ((height * factor).round().max(1.0) as u32).min(u32::from(u16::MAX)),
+    );
+    let ops = ops(page, bg_images);
+    let spare = Spare::default();
+    let book = Book {
+        images,
+        library,
+        files,
+    };
+    let pixels = render(&ops, book, (size, &spare), Affine::scale(factor), false)?;
+    Ok(png_data_url(pixels))
+}
+
 fn png_data_url(pixels: Pixels) -> String {
     let (width, height) = pixels.size;
     let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
@@ -475,8 +534,17 @@ impl AsSvg<'_> {
                     self.emit_bg_picture(shape, *tile, *steps, *idx, *part)?;
                 }
                 What::Picture(picture) => self.emit_picture(picture)?,
-                What::Svg(..) => return Err(self.unsupported("an SVG inside HTML")),
-                What::Math(..) => return Err(self.unsupported("a formula")),
+                What::Svg(drawing, rect, clip) => {
+                    let clip_id = self.add_rect_clip(*clip);
+                    let _ = write!(
+                        self.body,
+                        "<g clip-path=\"url(#{clip_id})\"><g transform=\"matrix(1 0 0 1 {} {})\">",
+                        rect.x0, rect.y0
+                    );
+                    self.body.push_str(&drawing.markup());
+                    self.body.push_str("</g></g>");
+                }
+                What::Math(math, rect, color) => self.emit_math(math, *rect, *color)?,
                 What::Masked {
                     layers,
                     composites,
@@ -768,6 +836,18 @@ impl AsSvg<'_> {
                 );
             }
             vello_cpu::peniko::GradientKind::Sweep(_) => {}
+        }
+        if matches!(moved.kind, vello_cpu::peniko::GradientKind::Sweep(_)) {
+            let data = gradient_png(&moved, relative, tile)?;
+            return self.emit_tiled(shape, tile, steps, |_, ox, oy, out| {
+                let _ = write!(
+                    out,
+                    "<g transform=\"matrix(1 0 0 1 {ox} {oy})\"><image x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"{data}\"/></g>",
+                    tile.width(),
+                    tile.height()
+                );
+                Ok(())
+            });
         }
         let id = self.add_gradient(&moved, relative)?;
         self.emit_tiled(shape, tile, steps, |this, ox, oy, out| {
@@ -1081,6 +1161,131 @@ impl AsSvg<'_> {
                 filter
             );
         }
+    }
+
+    fn emit_math(
+        &mut self,
+        math: &math::Math,
+        rect: Rect,
+        inherited: [u8; 4],
+    ) -> Result<(), PaintError> {
+        let scale = match (math.width > 0.0, rect.width > 0.0) {
+            (true, true) => rect.width / math.width,
+            _ => 1.0,
+        };
+        let top = rect.y + math.ascent * scale;
+        let area = |x: f64, y: f64, width: f64, height: f64| {
+            Area::new(
+                rect.x + x * scale,
+                top + y * scale,
+                rect.x + (x + width) * scale,
+                top + (y + height) * scale,
+            )
+        };
+        let fill = |out: &mut String, area: Area, color: [u8; 4]| {
+            let _ = write!(
+                out,
+                "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"{}/>",
+                area.x0,
+                area.y0,
+                area.width(),
+                area.height(),
+                color_attr("fill", color)
+            );
+        };
+        let mut at = 0;
+        while at < math.items.len() {
+            if let Some(border) = math_border_box(&math.items[at..], inherited) {
+                let local = Rect {
+                    x: rect.x + border.x * scale,
+                    y: top + border.y * scale,
+                    width: border.width * scale,
+                    height: border.height * scale,
+                };
+                let widths = border.sides.map(|side| side * scale);
+                let paths = border_paths(
+                    local,
+                    widths,
+                    border.colors,
+                    border.styles,
+                    [(0.0, 0.0); 4],
+                    WritingMode::Horizontal,
+                );
+                for (path, color) in paths {
+                    let _ = write!(
+                        self.body,
+                        "<path d=\"{}\"{}/>",
+                        path.to_svg(),
+                        color_attr("fill", color)
+                    );
+                }
+                at += 4;
+                continue;
+            }
+            match math.items[at] {
+                MathItem::Background {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color,
+                }
+                | MathItem::Rule {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color: Some(color),
+                } => fill(&mut self.body, area(x, y, width, height), color),
+                MathItem::Rule {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color: None,
+                } => fill(&mut self.body, area(x, y, width, height), inherited),
+                MathItem::Glyph {
+                    glyph,
+                    face,
+                    x,
+                    y,
+                    size,
+                    advance,
+                    color,
+                    mirrored,
+                } => {
+                    let mut path = BezPath::new();
+                    math.faces[usize::from(face)].outline_math(
+                        glyph,
+                        size * scale,
+                        (rect.x + x * scale, top + y * scale),
+                        mirrored,
+                        advance * scale,
+                        &mut path,
+                    );
+                    let _ = write!(
+                        self.body,
+                        "<path d=\"{}\"{}/>",
+                        path.to_svg(),
+                        color_attr("fill", color.unwrap_or(inherited))
+                    );
+                }
+                MathItem::Border {
+                    x,
+                    y,
+                    width,
+                    height,
+                    color,
+                    ..
+                } => fill(
+                    &mut self.body,
+                    area(x, y, width, height),
+                    color.unwrap_or(inherited),
+                ),
+            }
+            at += 1;
+        }
+        Ok(())
     }
 
     fn filter_from_ops(

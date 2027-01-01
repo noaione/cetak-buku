@@ -763,6 +763,25 @@ fn an_svg_foreign_object_draws_css_effects() {
 }
 
 #[test]
+fn an_svg_foreign_object_draws_nested_svg_and_math() {
+    let body = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 100 100\">\
+        <foreignObject x=\"5\" y=\"5\" width=\"90\" height=\"50\">\
+        <div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"width:100%;height:100%;background:#fff\">\
+        <svg xmlns=\"http://www.w3.org/2000/svg\" width=\"20\" height=\"20\" \
+        style=\"display:inline-block\"><rect width=\"20\" height=\"20\" fill=\"red\"/></svg>\
+        <math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mtext>ab</mtext></math>\
+        </div></foreignObject></svg>";
+    let page = draw("", body).unwrap();
+    let image = page.image().unwrap();
+    assert_eq!(color(&image, 10, 10), RED);
+    assert!(
+        page.words.iter().any(|word| word.text == "ab"),
+        "{:?}",
+        page.words
+    );
+}
+
+#[test]
 fn an_svg_foreign_object_draws_its_html() {
     let css = "@font-face { font-family: S; src: url(square.ttf) } svg { display: block }";
     let body = "<svg viewBox=\"0 0 100 100\">\

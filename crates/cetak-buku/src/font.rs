@@ -15,7 +15,7 @@ use usvg::{FontData, FontFamily, FontKey, FontResolver};
 use vello_cpu::kurbo::BezPath;
 
 use crate::css::{FontFace, Source};
-use crate::style::{Caps, FontStyle, FontUnit, LineHeight, LineStyle, Style, Thickness};
+use crate::style::{Caps, FontStyle, FontUnit, LineHeight, LineStyle, Property, Style, Thickness};
 use crate::{Files, PaintError, open};
 use formulary::MathFont;
 
@@ -843,7 +843,11 @@ impl Fonts {
                     .clone()
             })
             .ok_or_else(|| PaintError::Font("no math font is installed or bundled".into()))?;
-        let glyph = if !style.font_family.is_empty() {
+        // A font-family inherited from the surrounding HTML does not replace
+        // the math font: MathML Core's UA rule gives math its own font. Only
+        // a CSS font-family declared on the math element itself chooses the
+        // glyph face even when it lacks a MATH table.
+        let glyph = if style.specified(Property::FontFamily) {
             stack.first().cloned().unwrap_or_else(|| Arc::clone(&math))
         } else {
             Arc::clone(&math)

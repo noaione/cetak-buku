@@ -400,9 +400,9 @@ fn a_page_says_what_it_cannot_draw() {
             "`display: -webkit-box` in <p class=\"a\">",
         ),
         (
-            "p { -webkit-box-reflect: below 2px }",
+            "p { -webkit-box-reflect: below 2px -webkit-gradient(linear, left top, left bottom) }",
             "<p/>",
-            "`box-reflect: below 2px`",
+            "`box-reflect: below 2px",
         ),
         (
             "p { -webkit-mask-box-image: url(a.png) }",
@@ -4882,5 +4882,34 @@ fn masks_clip_with_alpha_luminance_and_composites() {
          mask: linear-gradient(to right, black 50%, transparent 50%) }",
         "<div/>",
         &places,
+    );
+}
+
+#[test]
+fn a_box_can_reflect_below_and_above() {
+    check(
+        "body { margin: 0 } div { width: 20px; height: 10px; background: red; \
+         -webkit-box-reflect: below 5px }",
+        "<div/>",
+        &[(10, 5, RED), (10, 12, WHITE), (10, 20, RED)],
+    );
+    // The gradient is mirrored with the copy.
+    check(
+        "body { margin: 0 } div { width: 20px; height: 10px; background: red; \
+         -webkit-box-reflect: below 0 linear-gradient(transparent 50%, black 50%) }",
+        "<div/>",
+        &[(10, 5, RED), (10, 12, RED), (10, 18, WHITE)],
+    );
+    check(
+        "body { margin: 0 } div { width: 20px; height: 10px; background: red; \
+         -webkit-box-reflect: right 5px }",
+        "<div/>",
+        &[(10, 5, RED), (22, 5, WHITE), (30, 5, RED)],
+    );
+    check(
+        "body { margin: 0 } div { width: 20px; height: 10px; margin-left: 30px; background: red; \
+         -webkit-box-reflect: left 3px }",
+        "<div/>",
+        &[(10, 5, RED), (28, 5, WHITE), (40, 5, RED)],
     );
 }

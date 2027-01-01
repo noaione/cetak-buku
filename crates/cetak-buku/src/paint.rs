@@ -23,9 +23,9 @@ use crate::layout::{Fragment, Picture, Piece, Rect, Text};
 use crate::math::{self, Item as MathItem};
 use crate::pixels::{self, Drawn as Made, Images, Loaded, Pixels};
 use crate::style::{
-    BasicShape, BgBox, BgImage, BgSize, BlendMode, BorderStyle, ClipPath, Color, FilterOp,
-    GradientKind, ImageSide, Length, LineStyle, ListStyle, MaskComposite, MaskMode, Repeat, Style,
-    Visibility, WritingMode, fitting, px,
+    BasicShape, BgBox, BgImage, BgSize, BlendMode, BorderStyle, BoxReflect, ClipPath, Color,
+    FilterOp, GradientKind, ImageSide, Length, LineStyle, ListStyle, MaskComposite, MaskMode,
+    ReflectSide, Repeat, Style, Visibility, WritingMode, fitting, px,
 };
 use crate::svg::Svg;
 use crate::{PaintError, Word};
@@ -92,6 +92,14 @@ enum What<'a> {
     Masked {
         layers: Vec<MaskLayer<'a>>,
         composites: Rc<Vec<MaskComposite>>,
+        body: Vec<Op<'a>>,
+    },
+    /// A mirrored copy beside the box, `-webkit-box-reflect`.
+    Reflected {
+        reflect: BoxReflect,
+        width: f64,
+        height: f64,
+        mask_ops: Vec<Op<'a>>,
         body: Vec<Op<'a>>,
     },
 }
@@ -168,7 +176,9 @@ fn find_words(ops: &[Op], order: &HashMap<usize, usize>, all: &mut Vec<(usize, W
             What::Together(_, ops) | What::Blend(_, ops) | What::Filtered(_, _, ops) => {
                 find_words(ops, order, all)
             }
-            What::Masked { body, .. } => find_words(body, order, all),
+            What::Masked { body, .. } | What::Reflected { body, .. } => {
+                find_words(body, order, all)
+            }
             What::Text(text) => {
                 let top = text.baseline - text.metrics.ascent;
                 let height = text.metrics.ascent + text.metrics.descent;
@@ -456,7 +466,9 @@ fn sharpest(ops: &[Op], images: &[Loaded], most: &mut f64) {
             What::Together(_, ops) | What::Blend(_, ops) | What::Filtered(_, _, ops) => {
                 sharpest(ops, images, most);
             }
-            What::Masked { body, .. } => sharpest(body, images, most),
+            What::Masked { body, .. } | What::Reflected { body, .. } => {
+                sharpest(body, images, most)
+            }
             What::Picture(picture) if picture.rect.width >= 1.0 => {
                 let times = op.place.determinant().abs().sqrt();
                 let width = f64::from(images[picture.image].1.size().0);
@@ -542,7 +554,7 @@ fn has_blend(ops: &[Op]) -> bool {
     ops.iter().any(|op| match &op.what {
         What::Blend(..) => true,
         What::Together(_, inner) | What::Filtered(_, _, inner) => has_blend(inner),
-        What::Masked { body, .. } => has_blend(body),
+        What::Masked { body, .. } | What::Reflected { body, .. } => has_blend(body),
         _ => false,
     })
 }
@@ -878,6 +890,27 @@ impl Collect<'_> {
                 what: What::Masked {
                     layers,
                     composites: Rc::clone(&style.mask_composite),
+                    body: all,
+                },
+            }];
+        }
+        if let Some(reflect) = &style.box_reflect {
+            let (width, height) = (fragment.rect.width, fragment.rect.height);
+            let mask_ops = reflect
+                .mask
+                .as_ref()
+                .map(|mask| {
+                    reflect_mask_ops(mask, reflect, width, height, style, &state, self.bg_images)
+                })
+                .unwrap_or_default();
+            all = vec![Op {
+                place: state.place,
+                clips: Rc::default(),
+                what: What::Reflected {
+                    reflect: reflect.clone(),
+                    width,
+                    height,
+                    mask_ops,
                     body: all,
                 },
             }];
@@ -1566,6 +1599,42 @@ fn mask_layers<'a>(
         .map(|(_, mode, op)| MaskLayer {
             mode,
             ops: vec![op],
+        })
+        .collect()
+}
+
+fn reflection_transform(reflect: &BoxReflect, width: f64, height: f64) -> Affine {
+    let offset = reflect.offset.value;
+    match reflect.side {
+        ReflectSide::Below => Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 2.0 * height + offset]),
+        ReflectSide::Above => Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, -offset]),
+        ReflectSide::Right => Affine::new([-1.0, 0.0, 0.0, 1.0, 2.0 * width + offset, 0.0]),
+        ReflectSide::Left => Affine::new([-1.0, 0.0, 0.0, 1.0, -offset, 0.0]),
+    }
+}
+
+fn reflect_mask_ops<'a>(
+    mask: &BgImage,
+    reflect: &BoxReflect,
+    width: f64,
+    height: f64,
+    style: &Style,
+    state: &State,
+    bg_images: &BgMap,
+) -> Vec<Op<'a>> {
+    let box_area = Area::new(0.0, 0.0, width, height);
+    let shape = box_area.to_path(0.1);
+    let mut fake = Style::clone(style);
+    fake.background_image = Rc::new(vec![mask.clone()]);
+    fake.background_size = Rc::default();
+    fake.background_position = Rc::default();
+    fake.background_repeat = Rc::default();
+    let place = state.place * reflection_transform(reflect, width, height);
+    tiles_indexed(&fake, box_area, &shape, bg_images)
+        .map(|(_, what)| Op {
+            place,
+            clips: Rc::clone(&state.clips),
+            what,
         })
         .collect()
 }
@@ -2733,7 +2802,11 @@ fn render_ops(
         // What is drawn as one is only cut off after that.
         let is_one = matches!(
             op.what,
-            What::Together(..) | What::Blend(..) | What::Filtered(..) | What::Masked { .. }
+            What::Together(..)
+                | What::Blend(..)
+                | What::Filtered(..)
+                | What::Masked { .. }
+                | What::Reflected { .. }
         );
         for (place, clip) in op.clips.iter() {
             context.set_transform(view * *place);
@@ -2964,6 +3037,43 @@ fn render_ops(
                 context.push_mask_layer(mask);
                 render_ops(context, body, book, view)?;
                 context.pop_layer();
+            }
+            What::Reflected {
+                reflect,
+                width,
+                height,
+                mask_ops,
+                body,
+            } => {
+                let (across, down) = (context.width(), context.height());
+                let source = Arc::new(render_pixmap_layers(across, down, body, book, view)?);
+                let mirror =
+                    place * reflection_transform(reflect, *width, *height) * place.inverse();
+                let draw = |context: &mut RenderContext, transform: Affine| {
+                    context.set_transform(transform);
+                    context.set_paint(Brush {
+                        image: ImageSource::Pixmap(Arc::clone(&source)),
+                        sampler: ImageSampler {
+                            x_extend: Extend::Pad,
+                            y_extend: Extend::Pad,
+                            quality: ImageQuality::Low,
+                            alpha: 1.0,
+                        },
+                    });
+                    context.set_paint_transform(Affine::IDENTITY);
+                    context.fill_rect(&Area::new(0.0, 0.0, f64::from(across), f64::from(down)));
+                    context.reset_paint_transform();
+                };
+                if mask_ops.is_empty() {
+                    draw(context, mirror);
+                } else {
+                    let mask = render_pixmap_layers(across, down, mask_ops, book, view)?;
+                    context.push_mask_layer(Mask::new_alpha(&mask));
+                    draw(context, mirror);
+                    context.pop_layer();
+                }
+                draw(context, Affine::IDENTITY);
+                context.set_transform(place);
             }
         }
         for _ in op.clips.iter() {

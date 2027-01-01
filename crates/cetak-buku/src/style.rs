@@ -498,6 +498,28 @@ words! {
         "intersect" Intersect,
         "exclude" Exclude,
     }
+    /// The side that a reflection is on.
+    ReflectSide {
+        "above" Above,
+        "below" Below,
+        "left" Left,
+        "right" Right,
+    }
+}
+
+/// `-webkit-box-reflect`: a mirror image beside a box with an optional gap and mask.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoxReflect {
+    pub side: ReflectSide,
+    pub offset: Length,
+    pub mask: Option<BgImage>,
+}
+
+impl Compute for BoxReflect {
+    fn compute(&mut self, units: &Units) {
+        self.offset.compute(units);
+        self.mask.compute(units);
+    }
 }
 
 /// Supported CSS `filter` functions.
@@ -1487,6 +1509,7 @@ properties! {
     "mask-repeat" MaskRepeat mask_repeat: Layers<[Repeat; 2]> = Rc::default(), false;
     "mask-origin" MaskOrigin mask_origin: BgBox = BgBox::Border, false;
     "mask-clip" MaskClip mask_clip: BgBox = BgBox::Border, false;
+    "box-reflect" BoxReflect box_reflect: Option<BoxReflect> = None, false;
     "visibility" Visibility visibility: Visibility = Visibility::Visible, true;
     "math-style" MathStyle math_style: Option<MathStyle> = None, false;
     "math-shift" MathShift math_shift: Option<MathShift> = None, false;
@@ -1682,6 +1705,7 @@ impl Style {
             || self.mix_blend_mode != BlendMode::Normal
             || !self.filter.is_empty()
             || !self.mask_image.is_empty()
+            || self.box_reflect.is_some()
     }
 
     /// The six numbers of an affine matrix for a box of this size, from all that moves or turns it.

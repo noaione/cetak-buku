@@ -675,6 +675,7 @@ impl<'a> Layout<'a> {
             let others = [
                 style.list_style_image.as_ref(),
                 style.border_image.as_deref(),
+                style.box_reflect.as_ref().and_then(|one| one.mask.as_ref()),
             ];
             for image in others.into_iter().flatten() {
                 let BgImage::Url { link, base } = image else {
@@ -7246,6 +7247,7 @@ fn effect_style(style: &Style) -> Rc<Style> {
         mask_repeat: Rc::clone(&style.mask_repeat),
         mask_origin: style.mask_origin,
         mask_clip: style.mask_clip,
+        box_reflect: style.box_reflect.clone(),
         color: style.color,
         writing_mode: style.writing_mode,
         ..Style::default()

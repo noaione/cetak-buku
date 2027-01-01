@@ -19,16 +19,16 @@ use crate::calc::{self, Calc, Term};
 use crate::doc::{Document, Element};
 use crate::style::{
     Auto, BOLDER, BasicShape, BgBox, BgImage, BgSize, BlendMode, BorderStyle, BoxDecorationBreak,
-    BoxSizing, Break, Caps, CaptionSide, Case, Clear, ClipPath, Collapse, Color, ContainerType,
-    Counters, Display, Emphasis, FilterOp, Float, FontFeatures, FontKerning, FontStyle, FontUnit,
-    FontVariations, Gradient, GradientKind, HangingPunctuation, Hyphens, ImageSide, ImageSlice,
-    LIGHTER, Layers, Length, LineBreak, LineHeight, LineStyle, ListPlace, ListStyle, MaskComposite,
-    MaskMode, MathDepth, MathShift, MathStyle, Matrix, ObjectFit, Overflow, OverflowWrap, Place,
-    Position, Property, Quotes, RadialSize, Radius, Repeat, RubyAlign, RubyMerge, RubyOverhang,
-    RubyPosition, Say, Set, Shadow, Shape, SkipInk, TabSize, TableLayout, TextAlign, TextAutospace,
-    TextCombine, TextDirection, TextOrientation, TextSpacingTrim, TextTransform, TextWrapMode,
-    TextWrapStyle, Thickness, Toward, Transform, UnicodeBidi, Unit, VerticalAlign, Visibility,
-    WhiteSpace, WordBreak, WritingMode, matrix, px,
+    BoxReflect, BoxSizing, Break, Caps, CaptionSide, Case, Clear, ClipPath, Collapse, Color,
+    ContainerType, Counters, Display, Emphasis, FilterOp, Float, FontFeatures, FontKerning,
+    FontStyle, FontUnit, FontVariations, Gradient, GradientKind, HangingPunctuation, Hyphens,
+    ImageSide, ImageSlice, LIGHTER, Layers, Length, LineBreak, LineHeight, LineStyle, ListPlace,
+    ListStyle, MaskComposite, MaskMode, MathDepth, MathShift, MathStyle, Matrix, ObjectFit,
+    Overflow, OverflowWrap, Place, Position, Property, Quotes, RadialSize, Radius, ReflectSide,
+    Repeat, RubyAlign, RubyMerge, RubyOverhang, RubyPosition, Say, Set, Shadow, Shape, SkipInk,
+    TabSize, TableLayout, TextAlign, TextAutospace, TextCombine, TextDirection, TextOrientation,
+    TextSpacingTrim, TextTransform, TextWrapMode, TextWrapStyle, Thickness, Toward, Transform,
+    UnicodeBidi, Unit, VerticalAlign, Visibility, WhiteSpace, WordBreak, WritingMode, matrix, px,
 };
 
 pub type Parsed<T> = Result<T, ParseError<()>>;
@@ -39,7 +39,6 @@ const UNSUPPORTED: &[(&str, &[&str])] = &[
     ("animation-name", &["none"]),
     ("backdrop-filter", &["none"]),
     ("clip", &["auto"]),
-    ("box-reflect", &["none"]),
     ("empty-cells", &["show"]),
     ("mask-box-image", &["none"]),
     ("offset-path", &["none"]),
@@ -1291,6 +1290,7 @@ fn later(name: &str, text: &str) -> Option<Action> {
         "text-overflow" => !lower.is_empty(),
         "word-break" => has(&["auto-phrase"]),
         "mask-clip" | "mask-origin" | "mask" => has(&["no-clip"]),
+        "box-reflect" => lower.contains("-webkit-gradient("),
         "list-style-type" | "list-style" => words.next().is_some(),
         _ => false,
     };
@@ -2191,6 +2191,38 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
         "mask-repeat" => Set::MaskRepeat(layers(input, bg_repeat)?),
         "mask-origin" => Set::MaskOrigin(mask_box(input)?),
         "mask-clip" => Set::MaskClip(mask_box(input)?),
+        "box-reflect" => {
+            if input
+                .try_parse(|input| input.expect_ident_matching("none"))
+                .is_ok()
+            {
+                Set::BoxReflect(None)
+            } else {
+                let mut side = ReflectSide::Below;
+                let mut offset = None;
+                let mut mask = None;
+                while !input.is_exhausted() {
+                    if let Ok(found) = input.try_parse(|input| word(input, ReflectSide::parse)) {
+                        side = found;
+                    } else if offset.is_none()
+                        && let Ok(found) = input.try_parse(not_negative)
+                    {
+                        offset = Some(found);
+                    } else if mask.is_none()
+                        && let Ok(found) = input.try_parse(|input| bg_image(input, base))
+                    {
+                        mask = Some(found);
+                    } else {
+                        return Err(input.new_error_for_next_token());
+                    }
+                }
+                Set::BoxReflect(Some(BoxReflect {
+                    side,
+                    offset: offset.unwrap_or(px(0.0)),
+                    mask,
+                }))
+            }
+        }
         "clip-path" => Set::ClipPath(clip_path(input)?),
         "isolation" => Set::Isolation(word(input, |word| match word {
             "auto" => Some(false),

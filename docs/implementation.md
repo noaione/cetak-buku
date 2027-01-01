@@ -322,7 +322,7 @@ Each item is either drawn, partial, or refused. `done` means that it is drawn, a
 
 | # | item | status | notes |
 | --- | --- | --- | --- |
-| 1 | `hyphens` | partial | `none` and `manual` work for soft hyphens. `auto` uses `hypher` for 11 common languages (`en`, `fr`, `de`, `it`, `es`, `pt`, `nl`, `pl`, `ru`, `uk`, `sv`). CJK (`ja`, `zh`, `ko`) breaks per character via `icu_segmenter` rather than hyphenation. Other languages stay unhyphenated. |
+| 1 | `hyphens` | partial | `none` and `manual` work for soft hyphens. `auto` uses `hypher` for 11 common languages (`en`, `fr`, `de`, `it`, `es`, `pt`, `nl`, `pl`, `ru`, `uk`, `sv`). CJK (`ja`, `zh`, `ko`) breaks per character via `icu_segmenter` rather than hyphenation. Other languages stay unhyphenated unless the crate is built with the `extra-hyphenation` feature, which enables the rest of `hypher`'s patterns. |
 | 2 | CSS nesting | done | `div { p { … } }`, `&.alt`, `> span`, and nested `@media` / `@supports`. |
 | 3 | closed `<details>` | done | Hides its content (including direct text nodes) and keeps only its first `<summary>`. |
 | 4 | Japanese spacing | done | `text-autospace` adds a 1/8em gap between wide CJK and ASCII letters/digits, `text-spacing-trim` trims brackets and stops (`normal`, `trim-start`, `trim-both`, `trim-all`, `space-all`), and `hanging-punctuation` lets end stops hang (`allow-end`, `force-end`, `last`). |

@@ -37,7 +37,7 @@ The first version.
   HTML phrasing content and pseudo-elements work in `mtext`, annotations render when visible, `USE_TYPO_METRICS` is
   honoured, and SVG `foreignObject`/`switch` and local `iframe`s are drawn where possible. Missing glyphs with no
   fallback and Arabic token text are refused with an error.
-- **Other languages:** Arabic and Hebrew from right to left, and hyphens for 11 languages.
+- **Other languages:** Arabic and Hebrew from right to left, and hyphens for 11 languages; the `extra-hyphenation` crate feature enables the rest of `hypher`'s languages.
 - **Fonts:** TrueType, OpenType, WOFF and WOFF2 of the book, and those of the system for each language.
   `Painter::taken` says which ones were used.
 - **Fonts of your choice:** `Painter::use_font` and `Painter::use_font_file` put an installed font or a file before the

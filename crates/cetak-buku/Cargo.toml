@@ -30,3 +30,7 @@ wuff.workspace = true
 # Only what uses this crate has an image library, as the tests and the example do.
 [dev-dependencies]
 image.workspace = true
+
+[features]
+# Extra `hyphens: auto` languages from `hypher` beyond the ones enabled by default.
+extra-hyphenation = ["hypher/full"]

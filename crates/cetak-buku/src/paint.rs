@@ -1917,6 +1917,21 @@ impl Collect<'_> {
                 },
             }];
         }
+        let border_layers = mask_border_ops(fragment, style, state, self.bg_images);
+        if style.mask_box_image.is_some() {
+            all = vec![Op {
+                place: Affine::IDENTITY,
+                clips: Rc::default(),
+                what: What::Masked {
+                    layers: vec![MaskLayer {
+                        mode: MaskMode::Alpha,
+                        ops: border_layers,
+                    }],
+                    composites: Rc::default(),
+                    body: all,
+                },
+            }];
+        }
         if let Some(reflect) = &style.box_reflect {
             let (width, height) = (fragment.rect.width, fragment.rect.height);
             let mask_ops = reflect
@@ -2064,7 +2079,15 @@ impl Collect<'_> {
             clips.push((state.place, Clip::Path(path, Fill::EvenOdd)));
             state.clips = Rc::new(clips);
         }
-        if !border_image(&fragment.style, rect, uncut, &state, self.bg_images, out) {
+        if !border_image(
+            &fragment.style,
+            rect,
+            uncut,
+            &state,
+            self.bg_images,
+            false,
+            out,
+        ) {
             borders(&fragment.style, rect, border, &state, out);
         }
     }
@@ -2666,7 +2689,7 @@ fn look<'a>(
         out,
     );
     let uncut = (area(rect), border);
-    if !border_image(style, rect, uncut, state, bg_images, out) {
+    if !border_image(style, rect, uncut, state, bg_images, false, out) {
         borders(style, rect, border, state, out);
     }
 }
@@ -2686,7 +2709,7 @@ fn look_sliced<'a>(
         style, rect, border, fill, true, uncut, state, bg_images, out,
     );
     let uncut = (area(rect), border);
-    if !border_image(style, rect, uncut, state, bg_images, out) {
+    if !border_image(style, rect, uncut, state, bg_images, false, out) {
         borders(style, rect, border, state, out);
     }
 }
@@ -2749,6 +2772,56 @@ fn mask_mode(style: &Style, at: usize) -> MaskMode {
         .nth(at)
         .copied()
         .unwrap_or(MaskMode::MatchSource)
+}
+
+fn mask_border_ops<'a>(
+    fragment: &'a Fragment,
+    style: &Style,
+    state: &State,
+    bg_images: &BgMap,
+) -> Vec<Op<'a>> {
+    let Some(source) = style.mask_box_image.as_deref() else {
+        return Vec::new();
+    };
+    let less = fragment
+        .look
+        .legend
+        .as_ref()
+        .map_or((0.0, 0.0), |legend| legend.less);
+    let rect = Rect {
+        x: 0.0,
+        y: less.0,
+        width: fragment.rect.width,
+        height: fragment.rect.height - less.0 - less.1,
+    };
+    let border = style.border();
+    let uncut = match &fragment.look.slice {
+        Some(slice) => {
+            let mut whole = area(rect);
+            whole.y0 -= slice.above;
+            whole.y1 = whole.y0 + slice.height;
+            (
+                whole,
+                [slice.border.0, border[1], slice.border.1, border[3]],
+            )
+        }
+        None => (area(rect), border),
+    };
+    let mut fake = Style::clone(style);
+    fake.border_image = Some(Box::new(source.clone()));
+    fake.border_image_slice = style.mask_box_image_slice.clone();
+    fake.border_image_width = Some(Box::new(
+        style
+            .mask_box_image_width
+            .as_deref()
+            .copied()
+            .unwrap_or([ImageSide::Auto; 4]),
+    ));
+    fake.border_image_outset = style.mask_box_image_outset.clone();
+    fake.border_image_repeat = style.mask_box_image_repeat;
+    let mut ops = Vec::new();
+    border_image(&fake, rect, uncut, state, bg_images, true, &mut ops);
+    ops
 }
 
 fn mask_layers<'a>(
@@ -3143,6 +3216,7 @@ fn border_image<'a>(
     (whole, border): (Area, [f64; 4]),
     state: &State,
     bg_images: &BgMap,
+    auto_from_slice: bool,
     out: &mut Vec<Op<'a>>,
 ) -> bool {
     let Some(source) = style.border_image.as_deref() else {
@@ -3218,7 +3292,7 @@ fn border_image<'a>(
         slice.min(along(at))
     });
     let mut wide: [f64; 4] = std::array::from_fn(|at| {
-        let natural = if picture.is_some() {
+        let natural = if picture.is_some() || auto_from_slice {
             slice[at]
         } else {
             border[at]

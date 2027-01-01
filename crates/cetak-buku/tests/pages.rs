@@ -406,11 +406,6 @@ fn a_page_says_what_it_cannot_draw() {
             "`box-reflect: below 2px",
         ),
         (
-            "p { -webkit-mask-box-image: url(a.png) }",
-            "<p/>",
-            "`mask-box-image: url(a.png)`",
-        ),
-        (
             "p { list-style-image: linear-gradient(red, blue) }",
             "<p/>",
             "`list-style-image: linear-gradient(red, blue)`",
@@ -5048,6 +5043,22 @@ fn masks_clip_with_alpha_luminance_and_composites() {
          mask: linear-gradient(to right, black 50%, transparent 50%) }",
         "<div/>",
         &places,
+    );
+}
+
+#[test]
+fn a_mask_can_be_a_border_image() {
+    let half = "body { margin: 0 } div { width: 60px; height: 40px; \
+        background: blue; -webkit-mask-box-image: \
+        linear-gradient(to right, transparent 50%, black 50%) }";
+    check(half, "<div/>", &[(10, 20, WHITE), (50, 20, BLUE)]);
+    let ring = "body { margin: 0 } div { width: 40px; height: 40px; background: red; \
+        -webkit-mask-box-image-source: linear-gradient(black, black); \
+        -webkit-mask-box-image-slice: 10 }";
+    check(
+        ring,
+        "<div/>",
+        &[(5, 20, RED), (20, 5, RED), (20, 20, WHITE)],
     );
 }
 

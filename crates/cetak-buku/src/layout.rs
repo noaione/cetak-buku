@@ -675,6 +675,7 @@ impl<'a> Layout<'a> {
             let others = [
                 style.list_style_image.as_ref(),
                 style.border_image.as_deref(),
+                style.mask_box_image.as_deref(),
                 style.box_reflect.as_ref().and_then(|one| one.mask.as_ref()),
             ];
             for image in others.into_iter().flatten() {
@@ -7264,6 +7265,11 @@ fn effect_style(style: &Style) -> Rc<Style> {
         mix_blend_mode: style.mix_blend_mode,
         filter: Rc::clone(&style.filter),
         mask_image: Rc::clone(&style.mask_image),
+        mask_box_image: style.mask_box_image.clone(),
+        mask_box_image_slice: style.mask_box_image_slice.clone(),
+        mask_box_image_width: style.mask_box_image_width.clone(),
+        mask_box_image_outset: style.mask_box_image_outset.clone(),
+        mask_box_image_repeat: style.mask_box_image_repeat,
         mask_mode: Rc::clone(&style.mask_mode),
         mask_composite: Rc::clone(&style.mask_composite),
         mask_position: Rc::clone(&style.mask_position),

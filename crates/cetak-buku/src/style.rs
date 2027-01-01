@@ -1584,6 +1584,12 @@ properties! {
     "border-image-width" BorderImageWidth border_image_width: Option<Box<[ImageSide; 4]>> = None, false;
     "border-image-outset" BorderImageOutset border_image_outset: Option<Box<[ImageSide; 4]>> = None, false;
     "border-image-repeat" BorderImageRepeat border_image_repeat: [Repeat; 2] = [Repeat::Once; 2], false;
+    "mask-box-image-source" MaskBoxImageSource mask_box_image: Option<Box<BgImage>> = None, false;
+    "mask-box-image-slice" MaskBoxImageSlice mask_box_image_slice: Option<Box<ImageSlice>> =
+        Some(Box::new(ImageSlice { sides: [ZERO; 4], fill: true })), false;
+    "mask-box-image-width" MaskBoxImageWidth mask_box_image_width: Option<Box<[ImageSide; 4]>> = None, false;
+    "mask-box-image-outset" MaskBoxImageOutset mask_box_image_outset: Option<Box<[ImageSide; 4]>> = None, false;
+    "mask-box-image-repeat" MaskBoxImageRepeat mask_box_image_repeat: [Repeat; 2] = [Repeat::Once; 2], false;
     "border-top-left-radius" TopLeft top_left: [Length; 2] = [ZERO; 2], false;
     "border-top-right-radius" TopRight top_right: [Length; 2] = [ZERO; 2], false;
     "border-bottom-right-radius" BottomRight bottom_right: [Length; 2] = [ZERO; 2], false;
@@ -1814,6 +1820,7 @@ impl Style {
             || self.mix_blend_mode != BlendMode::Normal
             || !self.filter.is_empty()
             || !self.mask_image.is_empty()
+            || self.mask_box_image.is_some()
             || self.box_reflect.is_some()
     }
 

@@ -41,7 +41,6 @@ const UNSUPPORTED: &[(&str, &[&str])] = &[
     ("backdrop-filter", &["none"]),
     ("clip", &["auto"]),
     ("empty-cells", &["show"]),
-    ("mask-box-image", &["none"]),
     ("offset-path", &["none"]),
     ("perspective", &["none"]),
     ("text-wrap", &["wrap", "auto"]),
@@ -95,6 +94,11 @@ const PREFIXED: &[&str] = &[
     "line-break",
     "mask",
     "mask-box-image",
+    "mask-box-image-outset",
+    "mask-box-image-repeat",
+    "mask-box-image-slice",
+    "mask-box-image-source",
+    "mask-box-image-width",
     "mask-clip",
     "mask-composite",
     "mask-image",
@@ -1366,6 +1370,9 @@ fn longhands(name: &str) -> Vec<String> {
         "border-image" | "-webkit-border-image" => ["source", "slice", "width", "outset", "repeat"]
             .map(|part| format!("border-image-{part}"))
             .to_vec(),
+        "mask-box-image" => ["source", "slice", "width", "outset", "repeat"]
+            .map(|part| format!("mask-box-image-{part}"))
+            .to_vec(),
         "border-top" | "border-right" | "border-bottom" | "border-left" => {
             let one = |part| format!("{name}-{part}");
             ["width", "style", "color"].map(one).to_vec()
@@ -1557,6 +1564,46 @@ fn value(name: &str, input: &mut Parser, base: &str) -> Parsed<Vec<(String, Acti
                 Set::BorderImageWidth(width.map(Box::new)),
                 Set::BorderImageOutset(outset.map(Box::new)),
                 Set::BorderImageRepeat(repeat.unwrap_or([Repeat::Once; 2])),
+            ];
+            Ok(all.map(one).to_vec())
+        }
+        "mask-box-image" => {
+            let (mut source, mut sizes, mut repeat) = (None, None, None);
+            while !input.is_exhausted() {
+                if source.is_none()
+                    && let Ok(found) = input.try_parse(|input| none_or_image(input, base))
+                {
+                    source = Some(found);
+                } else if repeat.is_none()
+                    && let Ok(found) = input.try_parse(image_repeat)
+                {
+                    repeat = Some(found);
+                } else if sizes.is_none() {
+                    sizes = Some(image_sizes(input)?);
+                } else {
+                    return Err(input.new_error_for_next_token());
+                }
+            }
+            if source.is_none() && sizes.is_none() && repeat.is_none() {
+                return Err(input.new_error_for_next_token());
+            }
+            let (slice, width, outset) = sizes.unwrap_or_else(|| {
+                let empty = ImageSlice {
+                    sides: [px(0.0); 4],
+                    fill: false,
+                };
+                (empty, None, None)
+            });
+            let slice = ImageSlice {
+                fill: true,
+                ..slice
+            };
+            let all = [
+                Set::MaskBoxImageSource(source.flatten().map(Box::new)),
+                Set::MaskBoxImageSlice(Some(Box::new(slice))),
+                Set::MaskBoxImageWidth(width.map(Box::new)),
+                Set::MaskBoxImageOutset(outset.map(Box::new)),
+                Set::MaskBoxImageRepeat(repeat.unwrap_or([Repeat::Once; 2])),
             ];
             Ok(all.map(one).to_vec())
         }
@@ -2183,6 +2230,15 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
         "text-fill-color" => Set::TextFillColor(Some(color(input)?)),
         "overflow" => Set::Overflow(word(input, Overflow::parse)?),
         "filter" => Set::Filter(filter_ops(input)?),
+        "mask-box-image-source" => {
+            Set::MaskBoxImageSource(none_or_image(input, base)?.map(Box::new))
+        }
+        "mask-box-image-slice" => Set::MaskBoxImageSlice(Some(Box::new(image_slice(input)?))),
+        "mask-box-image-width" => Set::MaskBoxImageWidth(Some(Box::new(four(input, image_width)?))),
+        "mask-box-image-outset" => {
+            Set::MaskBoxImageOutset(Some(Box::new(four(input, image_outset)?)))
+        }
+        "mask-box-image-repeat" => Set::MaskBoxImageRepeat(image_repeat(input)?),
         "mask-image" => {
             let none = input.try_parse(|input| input.expect_ident_matching("none"));
             Set::MaskImage(match none {

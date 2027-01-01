@@ -5117,6 +5117,38 @@ fn a_mask_can_be_a_border_image() {
 }
 
 #[test]
+fn inline_masks_go_on_across_pages_and_reflections_do_not_wrap_inline_text() {
+    let text = "x ".repeat(600);
+    let css = "p { margin: 0 } span { color: transparent; background: red; \
+        mask-image: linear-gradient(to bottom, black 0 50%, transparent 50%); \
+        -webkit-box-reflect: below 2px }";
+    let pages = flow(
+        css,
+        &format!("<p>a<br/>b<br/>c<br/>d<br/>e</p><p><span>{text}</span></p>"),
+    )
+    .unwrap();
+    assert!(pages.len() > 2);
+    let second = pages[1].image().unwrap();
+    let first = pages[1].words[0].clone();
+    let x = first.x.round() as usize + 2;
+    let top = first.y.round() as usize;
+    // A line of the masked span starts with red and fades to the page behind it.
+    let column: Vec<[u8; 3]> = (0..8).map(|dy| color(&second, x, top + dy)).collect();
+    assert!(
+        column.iter().any(|pixel| pixel[0] > 200 && pixel[1] < 80),
+        "{column:?}"
+    );
+    assert!(column.iter().any(|pixel| pixel == &WHITE), "{column:?}");
+    // A reflection below the last line would show there, but inline text has none.
+    let last_page = pages.last().unwrap().image().unwrap();
+    let last = pages.last().unwrap().words.last().unwrap().clone();
+    let below = last.y.round() as usize + 13;
+    if below < 150 {
+        assert_eq!(color(&last_page, last.x.round() as usize + 1, below), WHITE);
+    }
+}
+
+#[test]
 fn a_box_can_reflect_below_and_above() {
     check(
         "body { margin: 0 } div { width: 20px; height: 10px; background: red; \

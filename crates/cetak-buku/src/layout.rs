@@ -6207,7 +6207,7 @@ impl<'a> Layout<'a> {
             };
             fragment = Fragment {
                 node: Some(ancestor),
-                style: effect_style(&self.style(ancestor)),
+                style: effect_style(&self.style(ancestor), false),
                 rect,
                 look: Look::default(),
                 pieces: vec![Piece::Block(inner)],
@@ -6272,7 +6272,7 @@ impl<'a> Layout<'a> {
             let pieces = self.grouped(pieces, depth + 1, places)?.into_iter();
             let group = Piece::Atom(Fragment {
                 node: Some(node),
-                style: effect_style(&style),
+                style: effect_style(&style, self.is_atom(node)),
                 rect,
                 look: Look::default(),
                 pieces: pieces
@@ -7266,7 +7266,7 @@ fn number(text: &str, whole: f64) -> Option<f64> {
 }
 
 /// The look of a box around pieces of a line that its element gives them.
-fn effect_style(style: &Style) -> Rc<Style> {
+fn effect_style(style: &Style, reflect: bool) -> Rc<Style> {
     Rc::new(Style {
         opacity: style.opacity,
         clip_path: style.clip_path.clone(),
@@ -7285,7 +7285,7 @@ fn effect_style(style: &Style) -> Rc<Style> {
         mask_repeat: Rc::clone(&style.mask_repeat),
         mask_origin: style.mask_origin,
         mask_clip: style.mask_clip,
-        box_reflect: style.box_reflect.clone(),
+        box_reflect: reflect.then(|| style.box_reflect.clone()).flatten(),
         padding_top: style.padding_top,
         padding_right: style.padding_right,
         padding_bottom: style.padding_bottom,

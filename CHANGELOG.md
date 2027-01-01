@@ -18,10 +18,10 @@ The first version.
   and stops.
 - **MathML:** presentation MathML with fractions, radicals, scripts, limits, tables, stretchy operators, colors and
   backgrounds, legacy `mfenced` and `ms`, and MathML Core error recovery. It uses a vendored `formulary` and the same
-  fonts as the page, including CSS fonts without a MATH table and per-glyph fallback; CSS `color`,
-  `background-color`, `font-size`, box padding/border/margin/size, visibility, direction, text transform and MathML
-  style/shift/depth properties inside math are carried over. Missing glyphs with no fallback and Arabic token text are
-  refused with an error.
+  fonts as the page, including CSS fonts without a MATH table, per-element `font-family` faces and per-glyph fallback;
+  CSS `color`, `background-color`, `font-family`, `font-size`, box padding/border/margin/size, visibility, direction,
+  text transform and MathML style/shift/depth properties inside math are carried over. Missing glyphs with no fallback
+  and Arabic token text are refused with an error.
 - **Other languages:** Arabic and Hebrew from right to left, and hyphens for 11 languages.
 - **Fonts:** TrueType, OpenType, WOFF and WOFF2 of the book, and those of the system for each language.
   `Painter::taken` says which ones were used.

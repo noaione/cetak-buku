@@ -104,9 +104,9 @@ contact sheet). For our own renderer, `uv run scripts/compare.py pages --json sc
 words and pixels. `uv run scripts/mathml.py reftest [NAME...] [--wpt sandbox/wpt]` renders WPT's MathML reftest pages
 and their references with `cetak-buku` at 800x600 and compares them pixel-for-pixel, honouring `rel=match` and
 `rel=mismatch`; pages using scripts are skipped because scripts never run. On 2027-01-01, of 272 reftests, 126 were
-skipped as dynamic, 86 pass (69 match, 17 mismatch), and the remainder fail mostly on test-font faces selected per
-element, CSS pseudo-elements/out-of-flow inside math, and small antialias/table-layout differences. Results and failure
-sides are in `target/mathml/reftest/result.txt` and `fail/`. It needs the `fonts` tree checked out in the WPT clone
+skipped as dynamic, 106 pass (71 match, 35 mismatch), and the remainder fail mostly on CSS pseudo-elements/out-of-flow
+inside math, small layout/table-span differences, and a few test-font layout metrics. Results and failure sides are in
+`target/mathml/reftest/result.txt` and `fail/`. It needs the `fonts` tree checked out in the WPT clone
 (`git -C sandbox/wpt sparse-checkout set --no-cone '/mathml/' '/fonts/'`).
 
 On 2026-12-31, all 30 pages are drawn, 6 pass the harness's same threshold (at most 60 CSS pixels and no word

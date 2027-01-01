@@ -32,7 +32,7 @@ uv run scripts/compare.py pages --json scripts/mathml.json --out mathml-pages --
 # values that may hang or crash
 uv run scripts/compare.py extreme
 # the text of real books, next to an older build
-uv run scripts/compare.py books old-draw sandbox/books/*.epub --every 3
+uv run scripts/compare.py books old-draw sandbox/*.epub --every 3
 ```
 
 **`pages`** draws each page of `scripts/compare.json` with both, and lists the worst first. `pixels` is how many
@@ -146,7 +146,7 @@ pages, **307** match Chrome Headless Shell (205 of the first 269, 49 of the next
 `<hr>`), **0** hang, **0** crash, and **1** is refused (`wm-table`). Of the 40 `extreme` pages, 36 are drawn, and
 `tile-tiny`, `border-image-thin`, `columns-in-columns` and `columns-low-empty` are refused. No page and no word of the
 readable sample books changed (every third document of them; one duplicated copy stays undrawn with the same refusal
-before and after), and 193 of the 209 books of the W3C are drawn as before.
+before and after), and the W3C book results are unchanged.
 
 ### fixed
 

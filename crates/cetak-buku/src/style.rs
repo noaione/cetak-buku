@@ -2063,9 +2063,8 @@ fn resolve_weight(weight: u16, around: u16) -> u16 {
     }
 }
 
-/// Whether a color is what black ink is on paper, as a book has it that was exported for a press:
-/// (35, 31, 32) or (29, 29, 27), common print blacks. Lighter ones, such as the
-/// `#333` of many pages, are meant to be gray.
+/// Whether a color is what black ink is on paper, as a book has it that was exported for a press, such as
+/// (35, 31, 32) or (29, 29, 27). Lighter ones, such as the `#333` of many pages, are meant to be gray.
 fn is_press_black(color: [u8; 3]) -> bool {
     let most = color.into_iter().max().unwrap_or_default();
     let least = color.into_iter().min().unwrap_or_default();

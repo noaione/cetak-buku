@@ -451,7 +451,7 @@ fn a_page_says_what_it_cannot_draw() {
             "a gradient that is there so often",
         ),
         (
-            "p::first-letter { filter: grayscale(1) }",
+            "p::first-letter { filter: url(#x) }",
             "<p>x</p>",
             "in `::first-letter` of <p>",
         ),
@@ -3658,7 +3658,7 @@ fn individual_transforms_gradients_lists_and_effects_work() {
         .is_ok()
     );
     assert!(draw("div { width: 30px; height: 30px; background: red; filter: blur(2px) drop-shadow(3px 3px 2px blue) opacity(80%) }", "<div/>").is_ok());
-    assert!(draw("div { filter: grayscale(1) }", "<div/>").is_err());
+    assert!(draw("div { filter: grayscale(1) }", "<div/>").is_ok());
 }
 
 #[test]
@@ -4807,5 +4807,30 @@ fn background_layers_blend_with_each_other() {
          background-blend-mode: multiply, screen }",
         "<div/>",
         &[(20, 20, WHITE)],
+    );
+}
+
+#[test]
+fn color_matrix_filters_match_css() {
+    let at = |filter: &str, background: &str| {
+        format!(
+            "body {{ margin: 0 }} div {{ width: 40px; height: 40px; background: {background}; filter: {filter} }}"
+        )
+    };
+    for (filter, background, expected) in [
+        ("grayscale(1)", "#36c", [99, 99, 99]),
+        ("sepia(1)", "#36c", [137, 122, 95]),
+        ("invert(1)", "#36c", [204, 153, 51]),
+        ("brightness(50%)", "red", [128, 0, 0]),
+        ("contrast(50%)", "red", [191, 64, 64]),
+        ("saturate(0)", "#36c", [98, 98, 98]),
+    ] {
+        check(&at(filter, background), "<div/>", &[(20, 20, expected)]);
+    }
+    // Color matrices keep their place in a chain with spatial filters.
+    check(
+        &at("grayscale(1) drop-shadow(10px 0 blue)", "red"),
+        "<div/>",
+        &[(20, 20, [54, 54, 54]), (45, 20, [0, 0, 255])],
     );
 }

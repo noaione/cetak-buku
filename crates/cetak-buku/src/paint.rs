@@ -2319,6 +2319,275 @@ fn snap_fill(area: Area, transform: Affine) -> Option<Area> {
     Some(Area::new(q0.x, q0.y, q1.x, q1.y))
 }
 
+fn has_color_matrix(op: &FilterOp) -> bool {
+    matches!(
+        op,
+        FilterOp::Brightness(_)
+            | FilterOp::Contrast(_)
+            | FilterOp::Grayscale(_)
+            | FilterOp::HueRotate(_)
+            | FilterOp::Invert(_)
+            | FilterOp::Saturate(_)
+            | FilterOp::Sepia(_)
+    )
+}
+
+fn filter_matrix(op: &FilterOp) -> Option<[f64; 20]> {
+    let identity = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        1.0, 0.0,
+    ];
+    let diagonal = |r: f64, g: f64, b: f64| {
+        let mut out = [0.0; 20];
+        out[0] = r;
+        out[6] = g;
+        out[12] = b;
+        out[18] = 1.0;
+        out
+    };
+    let mix = |first: [f64; 20], second: [f64; 20], amount: f64| {
+        let mut out = [0.0; 20];
+        for (at, value) in out.iter_mut().enumerate() {
+            *value = first[at] * (1.0 - amount) + second[at] * amount;
+        }
+        out
+    };
+    match op {
+        FilterOp::Brightness(amount) => Some(diagonal(*amount, *amount, *amount)),
+        FilterOp::Contrast(amount) => {
+            let offset = 0.5 - 0.5 * amount;
+            let mut out = diagonal(*amount, *amount, *amount);
+            out[4] = offset;
+            out[9] = offset;
+            out[14] = offset;
+            Some(out)
+        }
+        FilterOp::Grayscale(amount) => {
+            let mut gray = [0.0; 20];
+            for row in 0..3 {
+                gray[row * 5] = 0.2126;
+                gray[row * 5 + 1] = 0.7152;
+                gray[row * 5 + 2] = 0.0722;
+            }
+            gray[18] = 1.0;
+            Some(mix(identity, gray, *amount))
+        }
+        FilterOp::Sepia(amount) => {
+            let sepia = [
+                0.393, 0.769, 0.189, 0.0, 0.0, 0.349, 0.686, 0.168, 0.0, 0.0, 0.272, 0.534, 0.131,
+                0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
+            ];
+            Some(mix(identity, sepia, *amount))
+        }
+        FilterOp::Saturate(amount) => {
+            let s = *amount;
+            Some([
+                0.213 + 0.787 * s,
+                0.715 - 0.715 * s,
+                0.072 - 0.072 * s,
+                0.0,
+                0.0,
+                0.213 - 0.213 * s,
+                0.715 + 0.285 * s,
+                0.072 - 0.072 * s,
+                0.0,
+                0.0,
+                0.213 - 0.213 * s,
+                0.715 - 0.715 * s,
+                0.072 + 0.928 * s,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+            ])
+        }
+        FilterOp::HueRotate(angle) => {
+            let (sin, cos) = angle.sin_cos();
+            Some([
+                0.213 + cos * 0.787 - sin * 0.213,
+                0.715 - cos * 0.715 - sin * 0.715,
+                0.072 - cos * 0.072 + sin * 0.928,
+                0.0,
+                0.0,
+                0.213 - cos * 0.213 + sin * 0.143,
+                0.715 + cos * 0.285 + sin * 0.140,
+                0.072 - cos * 0.072 - sin * 0.283,
+                0.0,
+                0.0,
+                0.213 - cos * 0.213 - sin * 0.787,
+                0.715 - cos * 0.715 + sin * 0.715,
+                0.072 + cos * 0.928 + sin * 0.072,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+            ])
+        }
+        FilterOp::Invert(amount) => {
+            let scale = 1.0 - 2.0 * amount;
+            let mut out = diagonal(scale, scale, scale);
+            out[4] = *amount;
+            out[9] = *amount;
+            out[14] = *amount;
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+fn render_pixmap_layers(
+    width: u16,
+    height: u16,
+    ops: &[Op],
+    book: Book,
+    view: Affine,
+) -> Result<Pixmap, PaintError> {
+    let mut context = RenderContext::new(width, height);
+    render_ops(&mut context, ops, book, view)?;
+    context.flush();
+    let mut pixmap = Pixmap::new(width, height);
+    context.render(&mut pixmap, &mut Resources::default());
+    Ok(pixmap)
+}
+
+fn spatial_filter(pixmap: Pixmap, width: u16, height: u16, filter: Filter) -> Pixmap {
+    let mut context = RenderContext::new(width, height);
+    context.push_filter_layer(filter);
+    context.set_paint(Brush {
+        image: ImageSource::Pixmap(Arc::new(pixmap)),
+        sampler: ImageSampler {
+            x_extend: Extend::Pad,
+            y_extend: Extend::Pad,
+            quality: ImageQuality::Low,
+            alpha: 1.0,
+        },
+    });
+    let whole = Area::new(0.0, 0.0, f64::from(width), f64::from(height));
+    context.set_transform(Affine::IDENTITY);
+    context.fill_rect(&whole);
+    context.pop_layer();
+    context.flush();
+    let mut out = Pixmap::new(width, height);
+    context.render(&mut out, &mut Resources::default());
+    out
+}
+
+fn apply_matrix(pixmap: Pixmap, width: u16, height: u16, matrix: [f64; 20]) -> Pixmap {
+    let mut data = pixmap.take_rgba8(ImageAlphaType::Alpha);
+    for pixel in data.as_chunks_mut::<4>().0 {
+        let [r, g, b, a] = [
+            f64::from(pixel[0]) / 255.0,
+            f64::from(pixel[1]) / 255.0,
+            f64::from(pixel[2]) / 255.0,
+            f64::from(pixel[3]) / 255.0,
+        ];
+        let input = [r, g, b, a];
+        for (row, out) in pixel.iter_mut().enumerate() {
+            let first = row * 5;
+            let value = matrix[first] * input[0]
+                + matrix[first + 1] * input[1]
+                + matrix[first + 2] * input[2]
+                + matrix[first + 3] * input[3]
+                + matrix[first + 4];
+            *out = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    Pixmap::from_parts(
+        data,
+        width,
+        height,
+        PixelMetadata::new(ImageAlphaType::Alpha, true),
+    )
+}
+
+fn apply_opacity(pixmap: Pixmap, width: u16, height: u16, amount: f64) -> Pixmap {
+    let mut data = pixmap.take_rgba8(ImageAlphaType::Alpha);
+    for pixel in data.as_chunks_mut::<4>().0 {
+        pixel[3] = (f64::from(pixel[3]) * amount).round() as u8;
+    }
+    Pixmap::from_parts(
+        data,
+        width,
+        height,
+        PixelMetadata::new(ImageAlphaType::Alpha, true),
+    )
+}
+
+fn render_filtered_pixels(
+    context: &mut RenderContext,
+    ops_list: &[FilterOp],
+    style: &Style,
+    ops: &[Op],
+    book: Book,
+    view: Affine,
+    place: Affine,
+) -> Result<(), PaintError> {
+    let (width, height) = (context.width(), context.height());
+    let mut pixmap = render_pixmap_layers(width, height, ops, book, view)?;
+    for op in ops_list {
+        pixmap = if let Some(matrix) = filter_matrix(op) {
+            apply_matrix(pixmap, width, height, matrix)
+        } else {
+            match op {
+                FilterOp::Opacity(a) => apply_opacity(pixmap, width, height, *a),
+                FilterOp::Blur(r) => {
+                    let sigma = r.value.max(0.0) as f32;
+                    if sigma > 0.0 {
+                        spatial_filter(
+                            pixmap,
+                            width,
+                            height,
+                            Filter::from_primitive(FilterPrimitive::gaussian_blur(
+                                sigma,
+                                EdgeMode::None,
+                            )),
+                        )
+                    } else {
+                        pixmap
+                    }
+                }
+                FilterOp::DropShadow(s) => {
+                    let [r, g, b, a] = style.rgba(s.color);
+                    spatial_filter(
+                        pixmap,
+                        width,
+                        height,
+                        Filter::from_primitive(FilterPrimitive::DropShadow {
+                            dx: s.x.value as f32,
+                            dy: s.y.value as f32,
+                            std_deviation: (s.blur.value.max(0.0) * 0.5) as f32,
+                            color: vello_cpu::color::AlphaColor::from_rgba8(r, g, b, a),
+                            edge_mode: EdgeMode::None,
+                        }),
+                    )
+                }
+                _ => pixmap,
+            }
+        };
+    }
+    context.set_transform(Affine::IDENTITY);
+    context.set_paint(Brush {
+        image: ImageSource::Pixmap(Arc::new(pixmap)),
+        sampler: ImageSampler {
+            x_extend: Extend::Pad,
+            y_extend: Extend::Pad,
+            quality: ImageQuality::Low,
+            alpha: 1.0,
+        },
+    });
+    context.set_paint_transform(Affine::IDENTITY);
+    context.fill_rect(&Area::new(0.0, 0.0, f64::from(width), f64::from(height)));
+    context.reset_paint_transform();
+    context.set_transform(place);
+    Ok(())
+}
+
 fn render_ops(
     context: &mut RenderContext,
     ops: &[Op],
@@ -2472,44 +2741,49 @@ fn render_ops(
             }
             What::Blend(_, ops) => render_ops(context, ops, book, view)?,
             What::Filtered(ops_list, style, ops) => {
-                // One that does nothing still keeps what is in it apart from the rest.
-                context.push_opacity_layer(1.0);
-                let mut pushed = 1;
-                // The last one is the first that is pushed, as it is for what the others made.
-                for f in ops_list.iter().rev() {
-                    match f {
-                        FilterOp::Opacity(a) => {
-                            context.push_opacity_layer(*a as f32);
-                            pushed += 1;
-                        }
-                        FilterOp::Blur(r) => {
-                            let sigma = r.value.max(0.0) as f32;
-                            if sigma > 0.0 {
+                if ops_list.iter().any(has_color_matrix) {
+                    render_filtered_pixels(context, ops_list, style, ops, book, view, place)?;
+                } else {
+                    // One that does nothing still keeps what is in it apart from the rest.
+                    context.push_opacity_layer(1.0);
+                    let mut pushed = 1;
+                    // The last one is the first that is pushed, as it is for what the others made.
+                    for f in ops_list.iter().rev() {
+                        match f {
+                            FilterOp::Opacity(a) => {
+                                context.push_opacity_layer(*a as f32);
+                                pushed += 1;
+                            }
+                            FilterOp::Blur(r) => {
+                                let sigma = r.value.max(0.0) as f32;
+                                if sigma > 0.0 {
+                                    context.push_filter_layer(Filter::from_primitive(
+                                        FilterPrimitive::gaussian_blur(sigma, EdgeMode::None),
+                                    ));
+                                    pushed += 1;
+                                }
+                            }
+                            FilterOp::DropShadow(s) => {
+                                let [r, g, b, a] = style.rgba(s.color);
+                                let color = vello_cpu::color::AlphaColor::from_rgba8(r, g, b, a);
                                 context.push_filter_layer(Filter::from_primitive(
-                                    FilterPrimitive::gaussian_blur(sigma, EdgeMode::None),
+                                    FilterPrimitive::DropShadow {
+                                        dx: s.x.value as f32,
+                                        dy: s.y.value as f32,
+                                        std_deviation: (s.blur.value.max(0.0) * 0.5) as f32,
+                                        color,
+                                        edge_mode: EdgeMode::None,
+                                    },
                                 ));
                                 pushed += 1;
                             }
-                        }
-                        FilterOp::DropShadow(s) => {
-                            let [r, g, b, a] = style.rgba(s.color);
-                            let color = vello_cpu::color::AlphaColor::from_rgba8(r, g, b, a);
-                            context.push_filter_layer(Filter::from_primitive(
-                                FilterPrimitive::DropShadow {
-                                    dx: s.x.value as f32,
-                                    dy: s.y.value as f32,
-                                    std_deviation: (s.blur.value.max(0.0) * 0.5) as f32,
-                                    color,
-                                    edge_mode: EdgeMode::None,
-                                },
-                            ));
-                            pushed += 1;
+                            _ => {}
                         }
                     }
-                }
-                render_ops(context, ops, book, view)?;
-                for _ in 0..pushed {
-                    context.pop_layer();
+                    render_ops(context, ops, book, view)?;
+                    for _ in 0..pushed {
+                        context.pop_layer();
+                    }
                 }
             }
         }

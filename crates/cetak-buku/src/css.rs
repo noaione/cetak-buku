@@ -3599,6 +3599,22 @@ fn layers<T>(
     Ok(Rc::new(all))
 }
 
+/// A number or percentage for a filter function, which can be nothing.
+fn amount(input: &mut Parser, none: f64) -> Parsed<f64> {
+    if input.is_exhausted() {
+        return Ok(none);
+    }
+    let value = match input.try_parse(|input| input.expect_percentage()) {
+        Ok(part) => f64::from(part),
+        Err(_) => number(input)?,
+    };
+    if value.is_finite() && value >= 0.0 {
+        Ok(value)
+    } else {
+        Err(input.new_error_for_next_token())
+    }
+}
+
 fn filter_ops(input: &mut Parser) -> Parsed<Rc<[FilterOp]>> {
     if input
         .try_parse(|input| input.expect_ident_matching("none"))
@@ -3619,14 +3635,21 @@ fn filter_ops(input: &mut Parser) -> Parsed<Rc<[FilterOp]>> {
                 Ok(FilterOp::Blur(r))
             }
             "opacity" => {
-                let a = if input.is_exhausted() {
-                    1.0
-                } else if let Ok(p) = input.try_parse(|i| i.expect_percentage()) {
-                    f64::from(p)
-                } else {
-                    number(input)?
-                };
+                let a = amount(input, 1.0)?;
                 Ok(FilterOp::Opacity(a.clamp(0.0, 1.0)))
+            }
+            "brightness" => Ok(FilterOp::Brightness(amount(input, 1.0)?)),
+            "contrast" => Ok(FilterOp::Contrast(amount(input, 1.0)?)),
+            "grayscale" => Ok(FilterOp::Grayscale(amount(input, 1.0)?.clamp(0.0, 1.0))),
+            "invert" => Ok(FilterOp::Invert(amount(input, 1.0)?.clamp(0.0, 1.0))),
+            "saturate" => Ok(FilterOp::Saturate(amount(input, 1.0)?)),
+            "sepia" => Ok(FilterOp::Sepia(amount(input, 1.0)?.clamp(0.0, 1.0))),
+            "hue-rotate" => {
+                let angle = match input.is_exhausted() {
+                    true => 0.0,
+                    false => angle(input)?,
+                };
+                Ok(FilterOp::HueRotate(angle))
             }
             "drop-shadow" => {
                 let mut col = None;

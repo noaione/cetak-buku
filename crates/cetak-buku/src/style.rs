@@ -484,12 +484,20 @@ pub struct HangingPunctuation {
 
 impl Compute for HangingPunctuation {}
 
-/// Supported CSS `filter` functions (`blur`, `drop-shadow`, `opacity`).
+/// Supported CSS `filter` functions.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FilterOp {
     Blur(Length),
     DropShadow(Shadow),
     Opacity(f64),
+    Brightness(f64),
+    Contrast(f64),
+    Grayscale(f64),
+    /// In radians.
+    HueRotate(f64),
+    Invert(f64),
+    Saturate(f64),
+    Sepia(f64),
 }
 
 impl Compute for FilterOp {
@@ -497,7 +505,7 @@ impl Compute for FilterOp {
         match self {
             Self::Blur(radius) => radius.compute(units),
             Self::DropShadow(shadow) => shadow.compute(units),
-            Self::Opacity(_) => {}
+            _ => {}
         }
     }
 }

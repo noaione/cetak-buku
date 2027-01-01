@@ -1290,7 +1290,6 @@ fn later(name: &str, text: &str) -> Option<Action> {
         // A text of its own at the end, or something at the start too.
         "text-overflow" => !lower.is_empty(),
         "word-break" => has(&["auto-phrase"]),
-        "mask-clip" | "mask-origin" | "mask" => has(&["no-clip"]),
         "box-reflect" => lower.contains("-webkit-gradient("),
         "list-style-type" | "list-style" => words.next().is_some(),
         _ => false,
@@ -1711,7 +1710,7 @@ fn value(name: &str, input: &mut Parser, base: &str) -> Parsed<Vec<(String, Acti
                         && let Ok(found) = input.try_parse(bg_repeat)
                     {
                         rep = Some(found);
-                    } else if let Ok(found) = input.try_parse(|input| word(input, BgBox::parse)) {
+                    } else if let Ok(found) = input.try_parse(bg_box) {
                         boxes.push(found);
                     } else if let Ok(()) = input.try_parse(|input| {
                         word(input, |w| {
@@ -1735,7 +1734,11 @@ fn value(name: &str, input: &mut Parser, base: &str) -> Parsed<Vec<(String, Acti
                     }
                 }
                 if let Some(first) = boxes.first().copied() {
-                    origin = first;
+                    origin = if first == BgBox::NoClip {
+                        BgBox::Border
+                    } else {
+                        first
+                    };
                     clip = boxes.get(1).copied().unwrap_or(first);
                 }
                 Ok((img.flatten(), pos, sz, rep))
@@ -1815,7 +1818,11 @@ fn value(name: &str, input: &mut Parser, base: &str) -> Parsed<Vec<(String, Acti
                     }
                 }
                 if let Some(first) = boxes.first().copied() {
-                    origin = first;
+                    origin = if first == BgBox::NoClip {
+                        BgBox::Border
+                    } else {
+                        first
+                    };
                     clip = boxes.get(1).copied().unwrap_or(first);
                 }
                 Ok::<_, ParseError<()>>((img, pos, sz, rep, mode, composite))
@@ -2141,7 +2148,7 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
         "background-size" => Set::BackgroundSize(layers(input, bg_size)?),
         "background-position" => Set::BackgroundPosition(layers(input, position)?),
         "background-repeat" => Set::BackgroundRepeat(layers(input, bg_repeat)?),
-        "background-clip" => Set::BackgroundClip(word(input, BgBox::parse)?),
+        "background-clip" => Set::BackgroundClip(bg_box(input)?),
         "background-attachment" => Set::BackgroundAttachment(word(input, |w| match w {
             "fixed" => Some(true),
             "scroll" | "local" => Some(false),
@@ -2153,7 +2160,7 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
             _ => None,
         })?),
         "paint-order" => Set::PaintOrder(paint_order(input)?),
-        "background-origin" => Set::BackgroundOrigin(word(input, BgBox::parse)?),
+        "background-origin" => Set::BackgroundOrigin(bg_box(input)?),
         "background-blend-mode" => {
             Set::BackgroundBlendMode(layers(input, |input| word(input, BlendMode::parse))?)
         }
@@ -2190,7 +2197,7 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
         "mask-position" => Set::MaskPosition(layers(input, position)?),
         "mask-size" => Set::MaskSize(layers(input, bg_size)?),
         "mask-repeat" => Set::MaskRepeat(layers(input, bg_repeat)?),
-        "mask-origin" => Set::MaskOrigin(mask_box(input)?),
+        "mask-origin" => Set::MaskOrigin(mask_origin_box(input)?),
         "mask-clip" => Set::MaskClip(mask_box(input)?),
         "box-reflect" => {
             if input
@@ -4226,16 +4233,35 @@ fn shape_outside(input: &mut Parser) -> Parsed<BasicShape> {
     }
 }
 
+fn bg_box(input: &mut Parser) -> Parsed<BgBox> {
+    let found = word(input, BgBox::parse)?;
+    if found == BgBox::NoClip {
+        Err(input.new_error_for_next_token())
+    } else {
+        Ok(found)
+    }
+}
+
 fn mask_box(input: &mut Parser) -> Parsed<BgBox> {
     word(input, |word| match word {
         "border-box" | "stroke-box" | "view-box" => Some(BgBox::Border),
         "padding-box" => Some(BgBox::Padding),
         "content-box" | "fill-box" => Some(BgBox::Content),
+        "no-clip" => Some(BgBox::NoClip),
         _ => None,
     })
 }
 
-fn clip_path(input: &mut Parser, _base: &str) -> Parsed<Option<ClipPath>> {
+fn mask_origin_box(input: &mut Parser) -> Parsed<BgBox> {
+    let found = mask_box(input)?;
+    if found == BgBox::NoClip {
+        Err(input.new_error_for_next_token())
+    } else {
+        Ok(found)
+    }
+}
+
+fn clip_path(input: &mut Parser, base: &str) -> Parsed<Option<ClipPath>> {
     if is_none(input) {
         return Ok(None);
     }
@@ -4253,6 +4279,7 @@ fn clip_path(input: &mut Parser, _base: &str) -> Parsed<Option<ClipPath>> {
         (Some(_), true) => BasicShape::None,
         _ if let Ok(url) = input.try_parse(|input| input.expect_url()) => BasicShape::Reference {
             link: Rc::from(url.as_ref()),
+            base: Rc::from(base),
         },
         _ => basic_shape(input)?,
     };

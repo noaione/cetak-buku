@@ -9,15 +9,15 @@ use icu_properties::props::GeneralCategory;
 use icu_segmenter::GraphemeClusterSegmenter;
 
 use taffy::{AlignContent, AlignItems, FlexDirection, FlexWrap, GridAutoFlow, GridPlacement};
-use vello_cpu::kurbo::{BezPath, Circle, Ellipse, Point, Shape as KurboShape};
+use vello_cpu::kurbo::{Affine, BezPath, Circle, Ellipse, Point, Shape as KurboShape};
 
-use crate::PaintError;
 use crate::boxes::{Areas, Track, Tracks};
 use crate::calc::Calc;
 use crate::css::{Action, Declaration, Rule, Selector, SelectorCache, Wide};
 use crate::doc::{Document, Element, Kind, Letter};
 use crate::layout::counted;
 use crate::vars::Variables;
+use crate::{Files, PaintError, open};
 
 /// The size of text that a document does not give.
 pub const MEDIUM: f64 = 16.0;
@@ -614,6 +614,7 @@ pub enum BasicShape {
     /// A `clip-path: url(#id)` still to be resolved against the document.
     Reference {
         link: Rc<str>,
+        base: Rc<str>,
     },
     /// A shape drawn with CSS `shape()`, in lengths from the box.
     Shape {
@@ -1233,6 +1234,7 @@ words! {
         "padding-box" Padding,
         "content-box" Content,
         "text" Text,
+        "no-clip" NoClip,
     }
 }
 
@@ -2263,6 +2265,7 @@ pub fn styles(
     rules: &[Rule],
     view: (f64, f64),
     containers: &HashMap<usize, (f64, f64)>,
+    files: &Files,
     measure: &Measure,
 ) -> Result<Styles, PaintError> {
     let mut all: Styles = Vec::with_capacity(document.nodes.len());
@@ -2630,7 +2633,7 @@ pub fn styles(
         };
         all.push(Some(Rc::new(style)));
     }
-    resolve_clip_paths(document, &mut all)?;
+    resolve_clip_paths(document, files, &mut all)?;
     Ok(all)
 }
 
@@ -3630,43 +3633,119 @@ fn clip_shape(element: &Element) -> Result<Option<(BezPath, bool)>, PaintError> 
     Ok(path.map(|path| (path, even_odd)))
 }
 
-fn resolve_clip_paths(document: &Document, all: &mut Styles) -> Result<(), PaintError> {
-    let mut ids: HashMap<&str, usize> = HashMap::new();
+fn svg_transform(text: &str) -> Option<Affine> {
+    let mut affine = Affine::IDENTITY;
+    let mut rest = text.trim();
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ',');
+        if rest.is_empty() {
+            break;
+        }
+        let open = rest.find('(')?;
+        let close = rest[open + 1..].find(')')?;
+        let name = rest[..open].trim();
+        let args = &rest[open + 1..open + 1 + close];
+        rest = rest[open + 1 + close + 1..].trim_start();
+        let numbers: Vec<f64> = args
+            .split(|ch: char| ch.is_whitespace() || ch == ',')
+            .filter(|part| !part.is_empty())
+            .map(|part| {
+                let part = part.trim_end_matches("px").trim_end_matches("deg");
+                part.parse::<f64>().ok().filter(|value| value.is_finite())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let transform = match (name, numbers.as_slice()) {
+            ("matrix", [a, b, c, d, e, f]) => Affine::new([*a, *b, *c, *d, *e, *f]),
+            ("translate", [x]) => Affine::translate((*x, 0.0)),
+            ("translate", [x, y]) => Affine::translate((*x, *y)),
+            ("scale", [s]) => Affine::scale(*s),
+            ("scale", [x, y]) => Affine::scale_non_uniform(*x, *y),
+            ("rotate", [angle]) => Affine::rotate(angle.to_radians()),
+            ("rotate", [angle, cx, cy]) => {
+                Affine::translate((*cx, *cy))
+                    * Affine::rotate(angle.to_radians())
+                    * Affine::translate((-*cx, -*cy))
+            }
+            ("skewX", [angle]) => Affine::new([1.0, 0.0, angle.to_radians().tan(), 1.0, 0.0, 0.0]),
+            ("skewY", [angle]) => Affine::new([1.0, angle.to_radians().tan(), 0.0, 1.0, 0.0, 0.0]),
+            _ => return None,
+        };
+        affine *= transform;
+    }
+    Some(affine)
+}
+
+fn clip_transform(element: &Element) -> Result<Affine, PaintError> {
+    let Some(text) = element.get("transform") else {
+        return Ok(Affine::IDENTITY);
+    };
+    svg_transform(text).ok_or_else(|| PaintError::Unsupported {
+        what: format!("a `transform` of `{text}`"),
+        element: format!("<{}>", element.name),
+    })
+}
+
+fn resolve_clip_paths(
+    document: &Document,
+    files: &Files,
+    all: &mut Styles,
+) -> Result<(), PaintError> {
+    let mut ids: HashMap<String, usize> = HashMap::new();
     for at in 0..document.nodes.len() {
         if let Some(element) = document.element(at)
             && let Some(id) = element.get("id")
         {
-            ids.entry(id).or_insert(at);
+            ids.entry(id.to_owned()).or_insert(at);
         }
     }
     for (at, slot) in all.iter_mut().enumerate() {
-        let Some(style) = slot.as_mut() else {
+        let Some(style) = slot.as_deref() else {
             continue;
         };
         let Some(clip) = &style.clip_path else {
             continue;
         };
-        let BasicShape::Reference { link } = &clip.shape else {
+        let BasicShape::Reference { link, base } = &clip.shape else {
             continue;
         };
         let link = Rc::clone(link);
+        let base = Rc::clone(base);
         let area = clip.area;
         let unresolved = || PaintError::Unsupported {
             what: format!("`clip-path: url({link})`"),
             element: document.tag(at),
         };
-        let id = link.strip_prefix('#').ok_or_else(unresolved)?;
-        let target_at = *ids.get(id).ok_or_else(unresolved)?;
-        let target = document.element(target_at).ok_or_else(unresolved)?;
+        let loaded;
+        let external_ids;
+        let (source, id, source_ids): (&Document, &str, &HashMap<String, usize>) =
+            match link.split_once('#') {
+                Some((file, id)) if !file.is_empty() => {
+                    let file = open(files, &base, file).ok_or_else(|| {
+                        PaintError::File(format!("the clip path {link} cannot be read"))
+                    })?;
+                    loaded = Document::read(&String::from_utf8_lossy(&file.data))?;
+                    external_ids = {
+                        let mut map = HashMap::new();
+                        for at in 0..loaded.nodes.len() {
+                            if let Some(element) = loaded.element(at)
+                                && let Some(found) = element.get("id")
+                            {
+                                map.entry(found.to_owned()).or_insert(at);
+                            }
+                        }
+                        map
+                    };
+                    (&loaded, id, &external_ids)
+                }
+                Some((_, id)) => (document, id, &ids),
+                None => return Err(unresolved()),
+            };
+        let target_at = *source_ids.get(id).ok_or_else(unresolved)?;
+        let target = source.element(target_at).ok_or_else(unresolved)?;
         if !target.name.eq_ignore_ascii_case("clipPath") {
             return Err(unresolved());
         }
-        if target.get("transform").is_some() {
-            return Err(PaintError::Unsupported {
-                what: "a `clipPath` with a `transform`".to_owned(),
-                element: document.tag(at),
-            });
-        }
+        let clip_affine = clip_transform(target)?;
         let units = target.get("clipPathUnits").unwrap_or("userSpaceOnUse");
         let bounds = units.eq_ignore_ascii_case("objectBoundingBox");
         if !bounds && !units.eq_ignore_ascii_case("userSpaceOnUse") {
@@ -3677,17 +3756,13 @@ fn resolve_clip_paths(document: &Document, all: &mut Styles) -> Result<(), Paint
         }
         let mut path = BezPath::new();
         let mut even_odd = false;
-        for &child in &document.nodes[target_at].children {
-            let Some(shape) = document.element(child) else {
+        for &child in &source.nodes[target_at].children {
+            let Some(shape) = source.element(child) else {
                 continue;
             };
-            if shape.get("transform").is_some() {
-                return Err(PaintError::Unsupported {
-                    what: "a `transform` in a `clipPath`".to_owned(),
-                    element: document.tag(at),
-                });
-            }
-            if let Some((one, rule)) = clip_shape(shape)? {
+            let transform = clip_transform(shape)?;
+            if let Some((mut one, rule)) = clip_shape(shape)? {
+                one.apply_affine(transform);
                 even_odd |= rule;
                 if path.elements().is_empty() {
                     path = one;
@@ -3696,10 +3771,14 @@ fn resolve_clip_paths(document: &Document, all: &mut Styles) -> Result<(), Paint
                 }
             }
         }
+        path.apply_affine(clip_affine);
         let shape = if bounds {
             BasicShape::PathIn(even_odd, path)
         } else {
             BasicShape::Path(even_odd, path)
+        };
+        let Some(style) = slot.as_mut() else {
+            continue;
         };
         Rc::make_mut(style).clip_path = Some(ClipPath { shape, area });
     }

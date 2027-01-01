@@ -247,6 +247,10 @@ def pages(args):
     paths = [folder / "page" / f"{one['name']}.xhtml" for one in cases]
     for path, one in zip(paths, cases):
         write_page(path, one["css"], one["body"], one.get("lang", "en"))
+        for name, data in one.get("files", {}).items():
+            extra = path.parent / name
+            extra.parent.mkdir(parents=True, exist_ok=True)
+            extra.write_text(data, encoding="utf-8")
     # MathML pages ask for the same STIX font that formulary ships.
     shutil.copyfile(ROOT / "crates/formulary/fonts/STIXTwoMath-Regular.otf", folder / "page" / "STIXTwoMath-Regular.otf")
     build()

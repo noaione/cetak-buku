@@ -1489,6 +1489,7 @@ fn sharpest(ops: &[Op], images: &[Loaded], most: &mut f64) {
 
 /// All of a page from the back to the front.
 fn ops<'a>(page: &'a Fragment, bg_images: &'a BgMap) -> Vec<Op<'a>> {
+    let page_area = area(page.rect);
     let state = State {
         place: match page.style.is_vertical() {
             true => onto_page(whole(page), &page.style),
@@ -1541,6 +1542,7 @@ fn ops<'a>(page: &'a Fragment, bg_images: &'a BgMap) -> Vec<Op<'a>> {
     }
     let mut collect = Collect {
         canvas: canvas.map(std::ptr::from_ref),
+        page: page_area,
         bg_images,
     };
     collect.context(page, state, &mut all);
@@ -1787,7 +1789,7 @@ fn bg_box(
     let [bt, br, bb, bl] = border;
     let [pt, pr, pb, pl] = style.padding((whole.width() - bl - br).max(0.0));
     let [t, r, b, l] = match kind {
-        BgBox::Border | BgBox::Text => [0.0; 4],
+        BgBox::Border | BgBox::Text | BgBox::NoClip => [0.0; 4],
         BgBox::Padding => [bt, br, bb, bl],
         BgBox::Content => [bt + pt, br + pr, bb + pb, bl + pl],
     };
@@ -1837,6 +1839,7 @@ struct Positioned<'a> {
 struct Collect<'b> {
     /// The box whose background is already drawn.
     canvas: Option<*const Fragment>,
+    page: Area,
     bg_images: &'b BgMap,
 }
 
@@ -1902,7 +1905,7 @@ impl Collect<'_> {
                 what: What::Filtered(Rc::clone(&style.filter), style, all),
             }];
         }
-        let layers = mask_layers(fragment, style, state, self.bg_images);
+        let layers = mask_layers(fragment, style, state, self.page, self.bg_images);
         if !layers.is_empty() {
             all = vec![Op {
                 place: Affine::IDENTITY,
@@ -2752,6 +2755,7 @@ fn mask_layers<'a>(
     fragment: &Fragment,
     style: &Style,
     state: &State,
+    page: Area,
     bg_images: &BgMap,
 ) -> Vec<MaskLayer<'a>> {
     if style.mask_image.is_empty() {
@@ -2762,7 +2766,14 @@ fn mask_layers<'a>(
     let border = style.border();
     let round = style.corners((width, height));
     let (origin_area, _) = bg_box(style.mask_origin, whole, border, round, style);
-    let (clip_area, clip_round) = bg_box(style.mask_clip, whole, border, round, style);
+    let (clip_area, clip_round) = if style.mask_clip == BgBox::NoClip {
+        (
+            state.place.inverse().transform_rect_bbox(page),
+            [(0.0, 0.0); 4],
+        )
+    } else {
+        bg_box(style.mask_clip, whole, border, round, style)
+    };
     let shape = rounded(clip_area, clip_round);
     let mut fake = Style::clone(style);
     fake.background_image = Rc::clone(&style.mask_image);

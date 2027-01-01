@@ -522,7 +522,8 @@ impl Painter {
             } else {
                 base_document.take().unwrap()
             };
-            let mut styles = style::styles(&document, &sheets.rules, room, &containers, &measure)?;
+            let mut styles =
+                style::styles(&document, &sheets.rules, room, &containers, files, &measure)?;
             if !has_containers {
                 has_containers = styles.iter().any(|s| {
                     s.as_ref()
@@ -533,7 +534,8 @@ impl Painter {
             let letters = style::first_letters(&document, &sheets.rules, &styles);
             if !letters.is_empty() {
                 document = document.split(letters);
-                styles = style::styles(&document, &sheets.rules, room, &containers, &measure)?;
+                styles =
+                    style::styles(&document, &sheets.rules, room, &containers, files, &measure)?;
             }
             style::lift(&mut document, &mut styles);
             let document = &document;

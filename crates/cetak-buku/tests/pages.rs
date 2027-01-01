@@ -69,6 +69,7 @@ fn draw_as(view: &str, css: &str, body: &str) -> Result<Page, PaintError> {
             "font.ttf" => fs::read(font()).ok()?,
             "square.ttf" | "small.woff" | "small.woff2" => fs::read(tests().join(link)).ok()?,
             "a.svg" => format!("<?xml version=\"1.0\"?>\n{SVG}").into_bytes(),
+            "clip.svg" => b"<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><clipPath id=\"half\" transform=\"translate(10 0)\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"40\"/></clipPath><clipPath id=\"turned\"><rect x=\"0\" y=\"0\" width=\"40\" height=\"20\" transform=\"rotate(90 20 20)\"/></clipPath></defs></svg>".to_vec(),
             "math.otf" => {
                 fs::read(tests().join("../../formulary/fonts/STIXTwoMath-Regular.otf")).ok()?
             }
@@ -5129,6 +5130,59 @@ fn clip_path_can_reference_an_svg_clip_path() {
         .err()
         .unwrap();
     assert!(matches!(error, PaintError::Unsupported { .. }), "{error}");
+}
+
+#[test]
+fn clip_path_can_be_transformed_or_in_another_file() {
+    let css = "body { margin: 0 } div { width: 40px; height: 40px; background: red; clip-path: ";
+    let body = "<div/><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"0\" height=\"0\">\
+        <defs>\
+        <clipPath id=\"moved\" transform=\"translate(10 5)\"><rect width=\"20\" height=\"20\"/></clipPath>\
+        <clipPath id=\"child\"><rect width=\"20\" height=\"20\" transform=\"translate(5 15)\"/></clipPath>\
+        </defs></svg>";
+    check(
+        &format!("{css} url(#moved) }}"),
+        body,
+        &[
+            (5, 5, WHITE),
+            (12, 7, RED),
+            (35, 30, WHITE),
+            (12, 30, WHITE),
+        ],
+    );
+    check(
+        &format!("{css} url(#child) }}"),
+        body,
+        &[(2, 20, WHITE), (8, 20, RED), (30, 20, WHITE)],
+    );
+    check(
+        &format!("{css} url(clip.svg#half) }}"),
+        body,
+        &[(5, 20, WHITE), (15, 20, RED), (35, 20, WHITE)],
+    );
+    check(
+        &format!("{css} url(clip.svg#turned) }}"),
+        body,
+        &[(37, 3, RED), (37, 37, RED), (3, 20, WHITE), (25, 20, RED)],
+    );
+}
+
+#[test]
+fn a_mask_can_reach_outside_its_box() {
+    let css = "body { margin: 0 } div { position: relative; width: 40px; height: 30px; margin: 20px; \
+        background: blue; mask-image: linear-gradient(to right, black 50%, transparent 50%); \
+        mask-clip: no-clip } b { position: absolute; left: 40px; top: 0; width: 40px; height: 30px; \
+        display: block; background: red }";
+    check(
+        css,
+        "<div><b></b></div>",
+        &[
+            (25, 25, BLUE),
+            (50, 25, WHITE),
+            (65, 25, RED),
+            (95, 25, WHITE),
+        ],
+    );
 }
 
 #[test]

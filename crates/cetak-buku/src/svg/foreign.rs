@@ -208,7 +208,24 @@ pub(super) fn render(
     for &child in &document.nodes[node].children {
         write_html(document, child, &mut html);
     }
-    html.push_str("</foreignObject></body></html>");
+    html.push_str("</foreignObject>");
+    if let Some(root_element) = document.element(root) {
+        let _ = root_element;
+        html.push_str(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"display:none\" width=\"0\" height=\"0\">",
+        );
+        for &child in &document.nodes[root].children {
+            if document
+                .element(child)
+                .is_some_and(|one| one.name == "foreignObject")
+            {
+                continue;
+            }
+            write_html(document, child, &mut html);
+        }
+        html.push_str("</svg>");
+    }
+    html.push_str("</body></html>");
 
     let mut style_text = css_text.to_owned();
     if style_text.is_empty() {

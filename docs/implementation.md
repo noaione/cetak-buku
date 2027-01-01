@@ -277,22 +277,23 @@ Done for presentation MathML, with the vendored [`formulary`](../crates/formular
 serialized from the page's tree, parsed with MathML Core error recovery, and laid out with OpenType MATH metrics from a
 font that has them: the author's first CSS font is used for its glyphs even without a MATH table, with MATH constants
 coming from a CSS font that has MATH, then an installed math font (STIX Two Math, Latin Modern Math, Cambria Math, Noto
-Sans Math and others), then the bundled STIX Two Math (SIL OFL 1.1). Characters missing from the primary face fall
-back to the CSS font stack and the system's fonts for that character; only when none has the glyph is it an error.
-Arabic token text is an error; malformed XML is an error. Structurally invalid elements lay out as `mrow` with MathML
-Core's warnings, keeping their user-agent styling where it matters (an invalid `mfrac` keeps its 1px padding and compact,
-auto-added children; `merror` reserves its 1px red border). Ink extents are signed, so over/underbars and accents use
-the real glyph edge, and radicals shrink their box to the MathML Core line target while the stretched glyph may hang
-below it.
+Sans Math and others), then the bundled STIX Two Math (SIL OFL 1.1). A CSS `font-family` on a descendant selects its
+own face (its own MATH table when it has one) and is inherited through its MathML subtree. Characters missing from a
+selected face fall back to that face's CSS font stack, its formula MATH face and the system's fonts for that character;
+only when none has the glyph is it an error. Arabic token text is an error; malformed XML is an error. Structurally
+invalid elements lay out as `mrow` with MathML Core's warnings, keeping their user-agent styling where it matters (an
+invalid `mfrac` keeps its 1px padding and compact, auto-added children; `merror` reserves its 1px red border). Ink
+extents are signed, so over/underbars and accents use the real glyph edge, and radicals shrink their box to the MathML
+Core line target while the stretched glyph may hang below it.
 
 - Inline `<math>` is an atom in a line and sits on its baseline. `<math display="block">` and CSS `display: block math`
   are block boxes, centered on the page and filling the line width. `display: math` and `display: inline math` are
   inline. CSS on the math element uses the ordinary box model (size, margins, padding, borders, backgrounds, radius,
   transforms, effects, flex, grid, floats, `::first-line` and so on). Inside the formula, CSS `color`,
-  `background-color`, `font-size`, `visibility`, `direction`, `text-transform`, `math-style`, `math-shift`,
-  `math-depth`, `padding`, `border` (solid edges), `margin`, `width` and `height`, `background-clip` as the border box,
-  and `box-sizing` are carried into the math layout; `color`, `background-color` and `font-size` also override the
-  corresponding presentation attributes.
+  `background-color`, `font-family`, `font-size`, `visibility`, `direction`, `text-transform`, `math-style`,
+  `math-shift`, `math-depth`, `padding`, `border` (solid edges), `margin`, `width` and `height`, `background-clip` as
+  the border box, and `box-sizing` are carried into the math layout; `color`, `background-color` and `font-size` also
+  override the corresponding presentation attributes.
 - The display list (glyph ids, rules, backgrounds) is painted with our outlines and `vello_cpu`, so formulas stay
   sharp at any DPI and share the page's scale. Its token text goes into `Page::words`.
 - Supported: token elements (`mi`, `mn`, `mo`, `mtext`, `ms`), `mrow`, `mfrac` (including `linethickness` and
@@ -300,11 +301,11 @@ below it.
   `msqrt`/`mroot`, `msub`/`msup`/`msubsup`, `munder`/`mover`/`munderover` (accents, movable limits), `mmultiscripts`,
   `mtable`/`mtr`/`mtd` (alignment and spans), `mspace`, `mstyle`, `mpadded`, `mphantom`, `merror`,
   `semantics`/`maction`, and legacy `mfenced`. Operator dictionary spacing and forms, stretchy fences and large
-  operators, math variants, script-level `ssty` alternates, colors and backgrounds, and right-to-left mirrored rows.
+  operators (including stretch through embellished wrappers), math variants, script-level `ssty` alternates, colors
+  and backgrounds, and right-to-left mirrored rows.
 - Per MathML Core, line breaking inside a formula is ignored (`white-space: nowrap`): a long formula is one box, and
   in a flowing book it is scaled down to fit. Not supported: Arabic-script token content, out-of-flow boxes inside
-  math, dashed/dotted borders inside math, per-element `font-family` switching between faces inside one formula, and
-  the rest of CSS on elements inside the formula.
+  math, dashed/dotted borders inside math, and the rest of CSS on elements inside the formula.
 
 ## later
 

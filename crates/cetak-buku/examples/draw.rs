@@ -10,27 +10,54 @@ mod library;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-use cetak_buku::{File, Options, Page, Painter, Paper};
+use cetak_buku::{File, Options, Page, Painter, Paper, Scale};
 
 fn main() -> ExitCode {
     let mut all = std::env::args_os().skip(1).map(PathBuf::from).peekable();
-    let paper = all.next_if(|one| one == Path::new("--flow")).and_then(|_| {
-        let size = all.next()?;
-        let (width, height) = size.to_str()?.split_once('x')?;
-        Some(Paper {
-            size: (width.parse().ok()?, height.parse().ok()?),
-            dpi: 300.0,
-            margin: 0.08,
-        })
-    });
+    let mut paper = None;
+    let mut options = Options::default();
+    while let Some(flag) = all.peek() {
+        if flag == Path::new("--flow") {
+            all.next();
+            let Some(size) = all.next() else {
+                eprintln!("usage: draw --flow WxH <folder> <page.xhtml>...");
+                return ExitCode::FAILURE;
+            };
+            let Some((width, height)) = size.to_str().and_then(|one| one.split_once('x')) else {
+                eprintln!("usage: draw --flow WxH <folder> <page.xhtml>...");
+                return ExitCode::FAILURE;
+            };
+            let (Some(width), Some(height)) = (width.parse().ok(), height.parse().ok()) else {
+                eprintln!("usage: draw --flow WxH <folder> <page.xhtml>...");
+                return ExitCode::FAILURE;
+            };
+            paper = Some(Paper {
+                size: (width, height),
+                dpi: 300.0,
+                margin: 0.08,
+            });
+        } else if flag == Path::new("--scale") {
+            all.next();
+            let Some(scale) = all
+                .next()
+                .and_then(|one| one.to_str().and_then(|one| one.parse::<f64>().ok()))
+            else {
+                eprintln!("usage: draw --scale N <folder> <page.xhtml>...");
+                return ExitCode::FAILURE;
+            };
+            options.scale = Scale::Times(scale.max(0.01));
+        } else {
+            break;
+        }
+    }
     let Some(folder) = all.next() else {
-        eprintln!("usage: draw <folder for the images> <page.xhtml>...");
+        eprintln!("usage: draw [--flow WxH] [--scale N] <folder for the images> <page.xhtml>...");
         return ExitCode::FAILURE;
     };
     let painter = Painter::new(library::Library);
     let mut result = ExitCode::SUCCESS;
     for page in all {
-        if let Err(error) = draw(&painter, &folder, &page, paper) {
+        if let Err(error) = draw(&painter, &folder, &page, paper, options.scale) {
             eprintln!("{}: {error}", page.display());
             result = ExitCode::FAILURE;
         }
@@ -43,6 +70,7 @@ fn draw(
     folder: &Path,
     path: &Path,
     paper: Option<Paper>,
+    scale: Scale,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let text = std::fs::read_to_string(path)?;
     let files = |base: &str, link: &str| {
@@ -56,7 +84,15 @@ fn draw(
     let name = path.to_str().ok_or("its path is not Unicode")?;
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     let Some(paper) = paper else {
-        let page = painter.paint(name, &text, &files, Options::default())?;
+        let page = painter.paint(
+            name,
+            &text,
+            &files,
+            Options {
+                scale,
+                ..Options::default()
+            },
+        )?;
         return save(folder, &stem, &page);
     };
     let mut result = Ok(());

@@ -243,7 +243,8 @@ def normalize_wpt_html(source, page_dir, root):
         head.insert(1, style)
 
     def esc_text(text):
-        return (text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        # `>` may stay literal in XML text, and CSS selectors need it so.
+        return (text or "").replace("&", "&amp;").replace("<", "&lt;")
 
     def esc_attr(text):
         return esc_text(text).replace('"', "&quot;")
@@ -322,8 +323,8 @@ def reftest(args):
     skipped = []
     for rel, page, ref, kind in cases:
         name = rel.as_posix()[:-5]
-        test_text = page.read_text(encoding="utf-8", errors="replace")
-        ref_text = ref.read_text(encoding="utf-8", errors="replace")
+        test_text = page.read_text(encoding="utf-8-sig", errors="replace")
+        ref_text = ref.read_text(encoding="utf-8-sig", errors="replace")
         if "<script" in test_text.lower() or "<script" in ref_text.lower():
             skipped.append((name, kind, "dynamic script"))
             continue
@@ -348,7 +349,7 @@ def reftest(args):
         shutil.rmtree(out, ignore_errors=True)
         out.mkdir(parents=True)
         done = subprocess.run(
-            [str(draw_bin), str(out), str(page)],
+            [str(draw_bin), "--scale", "1", str(out), str(page)],
             capture_output=True,
             text=True,
             timeout=60,

@@ -1236,12 +1236,12 @@ macro_rules! properties {
 
             /// Which properties were set by a rule or presentation hint on
             /// this element, rather than only inherited or default.
-            pub(crate) specified: [u64; 16],
+            pub(crate) specified: u64,
         }
 
         impl Default for Style {
             fn default() -> Self {
-                Self { $($field: $first,)+ specified: [0; 16] }
+                Self { $($field: $first,)+ specified: 0 }
             }
         }
 
@@ -1279,23 +1279,46 @@ macro_rules! properties {
             /// What an element has that no rule is for.
             pub fn inside(&self) -> Self {
                 let first = Self::default();
-                Self { $($field: if $inherited { self.$field.clone() } else { first.$field },)+ specified: [0; 16] }
+                Self { $($field: if $inherited { self.$field.clone() } else { first.$field },)+ specified: 0 }
+            }
+
+            fn specified_bit(property: Property) -> Option<u8> {
+                Some(match property {
+                    Property::Color => 0,
+                    Property::BackgroundColor => 1,
+                    Property::FontSize => 2,
+                    Property::FontFamily => 3,
+                    Property::TextDirection => 4,
+                    Property::Visibility => 5,
+                    Property::Width => 6,
+                    Property::Height => 7,
+                    Property::PaddingTop => 8,
+                    Property::PaddingRight => 9,
+                    Property::PaddingBottom => 10,
+                    Property::PaddingLeft => 11,
+                    Property::MarginTop => 12,
+                    Property::MarginRight => 13,
+                    Property::MarginBottom => 14,
+                    Property::MarginLeft => 15,
+                    _ => return None,
+                })
             }
 
             /// Whether a rule or hint on this element itself set this property.
             pub fn specified(&self, property: Property) -> bool {
-                let index = property as usize;
-                self.specified[index / 64] & (1u64 << (index % 64)) != 0
+                Self::specified_bit(property).is_some_and(|bit| self.specified & (1 << bit) != 0)
             }
 
             fn mark(&mut self, property: Property) {
-                let index = property as usize;
-                self.specified[index / 64] |= 1u64 << (index % 64);
+                if let Some(bit) = Self::specified_bit(property) {
+                    self.specified |= 1 << bit;
+                }
             }
 
             fn unmark(&mut self, property: Property) {
-                let index = property as usize;
-                self.specified[index / 64] &= !(1u64 << (index % 64));
+                if let Some(bit) = Self::specified_bit(property) {
+                    self.specified &= !(1 << bit);
+                }
             }
 
             fn set(&mut self, set: &Set) {

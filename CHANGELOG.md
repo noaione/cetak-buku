@@ -22,7 +22,12 @@ The first version.
 - **Effects:** CSS masks with gradients/images, alpha or luminance modes and mask composites; `background-blend-mode`;
   `-webkit-box-reflect`; the full set of CSS color filters (brightness, contrast, grayscale, hue-rotate, invert,
   saturate and sepia); SVG `clip-path: url(#id)` references; and effects on inline boxes around blocks, floats and
-  absolute boxes. `clip-path: shape()` and SVG filter references are still refused.
+  absolute boxes. `clip-path: shape()` and CSS `filter: url()` are still refused.
+- **SVG:** filters (`feGaussianBlur`, `feDropShadow`, `feOffset`, `feFlood`, `feColorMatrix`, `feComponentTransfer`,
+  `feComposite`, `feBlend`, `feMerge`, `feMorphology`, `feConvolveMatrix` and `feDisplacementMap`), small capitals
+  (real or synthesized), per-script fallback fonts, `<switch>` conditions, and HTML inside `<foreignObject>` laid out
+  with the page engine and drawn as shapes and glyph outlines. Its words are in `Page::words`. Unsupported filter
+  primitives and HTML effects are refused with an error.
 - **MathML:** presentation MathML with fractions, radicals, scripts, limits, tables, stretchy operators, colors and
   backgrounds, legacy `mfenced` and `ms`, and MathML Core error recovery. It uses a vendored `formulary` and the same
   fonts as the page, including CSS fonts without a MATH table, per-element `font-family` faces and per-glyph fallback;

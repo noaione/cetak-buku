@@ -291,9 +291,12 @@ Core line target while the stretched glyph may hang below it.
   inline. CSS on the math element uses the ordinary box model (size, margins, padding, borders, backgrounds, radius,
   transforms, effects, flex, grid, floats, `::first-line` and so on). Inside the formula, CSS `color`,
   `background-color`, `font-family`, `font-size`, `visibility`, `direction`, `text-transform`, `math-style`,
-  `math-shift`, `math-depth`, `padding`, `border` (solid edges), `margin`, `width` and `height`, `background-clip` as
-  the border box, and `box-sizing` are carried into the math layout; `color`, `background-color` and `font-size` also
-  override the corresponding presentation attributes.
+  `math-shift`, `math-depth`, `padding`, `border` (solid, dashed and dotted edges), `margin`, `width`,
+  `height` (including percentages on out-of-flow boxes), `position: relative` and `position: absolute` with
+  `left`/`right`/`top`/`bottom`/`inset`, `clip-path: inset()`, `background-clip` as the border box, and `box-sizing`
+  are carried into the math layout; `color`, `background-color` and `font-size` also override the corresponding
+  presentation attributes. CSS physical and font-relative length units (`cm`, `mm`, `in`, `pc`, `q`, `rem`, `ch`,
+  `cap`, `ic`, `lh`, `rlh`) are accepted in MathML lengths.
 - The display list (glyph ids, rules, backgrounds) is painted with our outlines and `vello_cpu`, so formulas stay
   sharp at any DPI and share the page's scale. Its token text goes into `Page::words`.
 - Supported: token elements (`mi`, `mn`, `mo`, `mtext`, `ms`), `mrow`, `mfrac` (including `linethickness` and
@@ -303,9 +306,13 @@ Core line target while the stretched glyph may hang below it.
   `semantics`/`maction`, and legacy `mfenced`. Operator dictionary spacing and forms, stretchy fences and large
   operators (including stretch through embellished wrappers), math variants, script-level `ssty` alternates, colors
   and backgrounds, and right-to-left mirrored rows.
+- `mtext`, `annotation` and `annotation-xml` keep HTML phrasing children (styled coloured inline boxes and text) and
+  HTML `::first-line`/`::first-letter` work on HTML elements inside `mtext`; display-math elements do not contribute
+  a first line or letter to their ancestors. Visible annotations render as `mtext`; hidden ones are dropped.
+  `USE_TYPO_METRICS` in a font's OS/2 table selects its typographic line-height.
 - Per MathML Core, line breaking inside a formula is ignored (`white-space: nowrap`): a long formula is one box, and
-  in a flowing book it is scaled down to fit. Not supported: Arabic-script token content, out-of-flow boxes inside
-  math, dashed/dotted borders inside math, and the rest of CSS on elements inside the formula.
+  in a flowing book it is scaled down to fit. Not supported: Arabic-script token content, line breaks inside a
+  formula (`<br>` becomes a space in `mtext`), and the rest of CSS on elements inside the formula.
 
 ## later
 
@@ -355,7 +362,7 @@ found](comparing.md#what-it-found) has what is still wrong with it:
 | 5 | `scale`, `rotate` and `translate` properties | done | Applied before `transform` in CSS Transforms 2 order (`translate`, `rotate`, `scale`, `transform`), respecting `transform-origin`. Fixes the silent drop of `translate`. |
 | 6 | other gradients, vertical gradients, and `border-image` | done | `radial-gradient`, `conic-gradient`, `repeating-*` gradients, and gradients behind vertical text are done, and go on from one page to the next. So is `border-image` with all of its parts, also with `-webkit-`, but not on an element in more than one line. `-webkit-linear-gradient` and the other old forms, and a hint between two colors are refused. |
 | 7 | `clip-path`, `mask`, `filter` and blend modes | partial | `clip-path` (all shapes but `shape()`, with `padding-box` and such), `isolation`, all 16 `mix-blend-mode` values, and `filter` (`blur`, `drop-shadow`, `opacity`) are done, also for a part of a line. `clip-path: url()`, `mask`, `background-blend-mode`, `-webkit-box-reflect` and color-matrix `filter` functions are refused, and so are these effects on an element in a line that has a block, a float or an absolute position in it. |
-| 8 | SVG gaps | partial | Filters, HTML (`<foreignObject>`) and small capitals in an SVG are refused. Its text is drawn by `usvg` with our choice of fonts; if a text has letters of two scripts, all of them take the font of the second one if that has them all, where a browser uses two fonts. |
+| 8 | SVG gaps | partial | Filters and small capitals in an SVG are refused; `<foreignObject>` only draws simple sized, coloured HTML boxes and refuses other HTML, and `<switch>` selects a supported child. Its text is drawn by `usvg` with our choice of fonts; if a text has letters of two scripts, all of them take the font of the second one if that has them all, where a browser uses two fonts. |
 | 9 | `text-overflow: ellipsis` | done | In each direction. A text of its own, such as `text-overflow: "-"`, is refused. |
 | 9 | `<fieldset>`, `<legend>` and `<dialog>` | done | The legend is on the border. A legend in a `<fieldset>` with `overflow` is refused. A closed dialog is not there. |
 | 10 | unusual table captions | refused | A caption of a table that is in a line, in `flex` or `grid`, or has `position: absolute`. |
@@ -378,7 +385,7 @@ found](comparing.md#what-it-found) has what is still wrong with it:
    RTL shaping; supports `direction`, `unicode-bidi`, `dir` attribute, `<bdi>`, `<bdo>`, logical properties,
    `text-align`/`text-indent`, wrapped inline start/end borders, `::first-line` backgrounds, outside/inside list
    markers, RTL `table` columns, and RTL `flex`/`grid` via `taffy`).
-2. `<iframe>`, `<object>`, `<embed>` and forms.
+2. `<object>`, `<embed>` and forms. `<iframe>` is partial: a local HTML frame is drawn at its size and an `#id` fragment scrolls it, but scripts and events never run.
 
 ### 6. never
 

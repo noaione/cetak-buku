@@ -102,10 +102,9 @@ and no invariant failures. `uv run scripts/mathml.py compare` renders formulary'
 contact sheet). For our own renderer, `uv run scripts/compare.py pages --json scripts/mathml.json --out mathml-pages
 --chrome sandbox/chrome-headless-shell-mac-arm64/chrome-headless-shell` compares the same 30 sample pages, with names,
 words and pixels. `uv run scripts/mathml.py reftest [NAME...] [--wpt sandbox/wpt]` renders WPT's MathML reftest pages
-and their references with `cetak-buku` at 800x600 and compares them pixel-for-pixel, honouring `rel=match` and
-`rel=mismatch`; pages using scripts are skipped because scripts never run. On 2027-01-01, of 272 reftests, 126 were
-skipped as dynamic, 106 pass (71 match, 35 mismatch), and the remainder fail mostly on CSS pseudo-elements/out-of-flow
-inside math, small layout/table-span differences, and a few test-font layout metrics. Results and failure sides are in
+and their references with `cetak-buku` at 800x600 (`draw --scale 1`) and compares them pixel-for-pixel, honouring
+`rel=match` and `rel=mismatch`; pages using scripts are skipped because scripts never run. On 2027-01-01, of 272
+reftests, 126 were skipped as dynamic and all 146 static ones pass. Results are in
 `target/mathml/reftest/result.txt` and `fail/`. It needs the `fonts` tree checked out in the WPT clone
 (`git -C sandbox/wpt sparse-checkout set --no-cone '/mathml/' '/fonts/'`).
 

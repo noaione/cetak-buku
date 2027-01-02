@@ -12,8 +12,8 @@ use taffy::{
 };
 
 use super::{
-    Auto2, Baseline, Child, Content, Edges, Fragment, Free, Layout, Look, Piece, Rect, TINY,
-    is_space, is_table, resolve,
+    Auto2, Baseline, Child, Content, Edges, Fragment, Free, Layout, Look, Margin, Notes, Piece,
+    Placed, Rect, TINY, is_space, is_table, resolve,
 };
 use crate::PaintError;
 use crate::boxes::{Breadth, Part, Track, Tracks};
@@ -592,9 +592,6 @@ impl<'a> Layout<'a> {
             return Ok((style, None));
         }
         let is_replaced = self.is_replaced(node);
-        if is_table(style.display) && self.has_caption(node) {
-            return Err(self.unsupported(node, "a table with a `caption` in `flex` or `grid`"));
-        }
         // Only the smallest and largest size are from this, as `taffy` has no words for them.
         let limits = self.sized(node, around, (0.0, 0.0))?;
         let ratio = match is_replaced {
@@ -856,7 +853,16 @@ impl<'a> Layout<'a> {
             }
             What::Lines(nodes) => self.lines_alone(container, nodes, width)?,
         };
-        let found = (content.height, content.first);
+        let mut found = (content.height, content.first);
+        if let What::Box(node) = what
+            && is_table(self.style(*node).display)
+            && self.has_caption(*node)
+        {
+            let edges = Edges::of(&self.style(*node), around);
+            let (above, under) = self.captions_height(*node, width + edges.wide())?;
+            found.0 += above + under;
+            found.1 = found.1.map(|line| line.down(above));
+        }
         self.heights_of.insert(key, found);
         Ok(found)
     }
@@ -954,6 +960,17 @@ impl<'a> Layout<'a> {
         }
         let mut width = (rect.width - edges.wide()).max(0.0);
         let height = (rect.height - edges.high()).max(0.0);
+        let caption_table = is_table(style.display) && self.has_caption(node);
+        let captions = match caption_table {
+            true => Some(self.captions_height(node, rect.width)?),
+            false => None,
+        };
+        let (above, under) = captions.unwrap_or((0.0, 0.0));
+        let grid_height = if caption_table {
+            (height - above - under).max(0.0)
+        } else {
+            height
+        };
         let mut content = match self.is_replaced(node) {
             true => {
                 if self.book.flows
@@ -968,20 +985,47 @@ impl<'a> Layout<'a> {
             }
             false => {
                 let has_boxes = style.display.has_boxes() || is_table(style.display);
-                let own: Auto2 = (item.is_known || has_boxes).then_some(height);
+                let own: Auto2 = (item.is_known || has_boxes).then_some(if caption_table {
+                    let style_height = self.own_height(&style, &edges, Some(height));
+                    match style.height {
+                        Some(_) if !item.is_known => style_height.unwrap_or(grid_height),
+                        _ => grid_height,
+                    }
+                } else {
+                    height
+                });
                 self.inside(node, width, own, &edges)?
             }
         };
         let free = std::mem::take(&mut content.free);
-        let mut fragment = Fragment {
+        let mut inner = Fragment {
             node: Some(node),
             style,
-            rect,
+            rect: Rect {
+                height: (grid_height + edges.high()).min(rect.height),
+                ..rect
+            },
             look: Look::default(),
             pieces: content.pieces,
         };
-        let free = self.settle(&mut fragment, &edges, free)?;
-        Ok((fragment, content.first, free))
+        let free = self.settle(&mut inner, &edges, free)?;
+        if caption_table {
+            let placed = self.with_captions(
+                node,
+                Placed {
+                    fragment: inner,
+                    top: Margin::default(),
+                    bottom: Margin::default(),
+                    empty: false,
+                    first: content.first,
+                    baseline: None,
+                    notes: Notes::default(),
+                    free,
+                },
+            )?;
+            return Ok((placed.fragment, placed.first, placed.free));
+        }
+        Ok((inner, content.first, free))
     }
 
     /// The look of a box that no element is for.

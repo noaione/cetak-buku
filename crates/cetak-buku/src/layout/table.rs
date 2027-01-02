@@ -382,11 +382,6 @@ impl Table {
             table.said.resize(cols, Said::default());
             table.said.reverse();
         }
-        // One that is a block has a box around it that they can be in.
-        let is_lone = style.display == Display::InlineTable || style.is_out();
-        if let Some(&caption) = table.captions.first().filter(|_| is_lone) {
-            return Err(unsupported(caption, "a table in a line with a caption"));
-        }
         if style.border_collapse == Collapse::Collapse {
             table.borders = Some(table.collapsed(styles, &style));
         }
@@ -697,6 +692,10 @@ impl Layout<'_> {
 
     fn table_of(&self, node: usize) -> Rc<Table> {
         Rc::clone(&self.tables[&node])
+    }
+
+    pub(super) fn captions_of(&self, node: usize) -> &[usize] {
+        &self.tables[&node].captions
     }
 
     /// How wide the columns can be.
@@ -1167,7 +1166,16 @@ impl Layout<'_> {
         width: f64,
         height: Option<f64>,
     ) -> Result<Placed, PaintError> {
-        let mut placed = self.block(node, width, height)?;
+        let placed = self.block(node, width, height)?;
+        self.with_captions(node, placed)
+    }
+
+    /// Wraps an already laid out table box in its captions.
+    pub(super) fn with_captions(
+        &mut self,
+        node: usize,
+        mut placed: Placed,
+    ) -> Result<Placed, PaintError> {
         let captions = self.table_of(node).captions.clone();
         if captions.is_empty() {
             return Ok(placed);
@@ -1209,10 +1217,43 @@ impl Layout<'_> {
         placed.fragment.pieces.push(Piece::Block(table));
         placed.free.extend(outside(inside, rect));
         placed.first = placed.first.map(|line| line.down(rect.y));
+        placed.baseline = placed.baseline.map(|line| line.down(rect.y));
         for caption in under {
             self.add_caption(caption, &mut placed)?;
         }
         Ok(placed)
+    }
+
+    /// How high the captions above and below a table are, with its border box `width` wide.
+    pub(super) fn captions_height(
+        &mut self,
+        node: usize,
+        width: f64,
+    ) -> Result<(f64, f64), PaintError> {
+        let captions = self.table_of(node).captions.clone();
+        if captions.is_empty() {
+            return Ok((0.0, 0.0));
+        }
+        let saved = (
+            std::mem::take(&mut self.near),
+            std::mem::take(&mut self.floats),
+            self.flow,
+            self.part.take(),
+        );
+        let mut above = 0.0;
+        let mut under = 0.0;
+        for caption in captions {
+            let is_under = self.style(caption).caption_side == CaptionSide::Bottom;
+            let one = self.block(caption, width, None)?;
+            let tall = one.fragment.rect.height + one.top.sum() + one.bottom.sum();
+            if is_under {
+                under += tall;
+            } else {
+                above += tall;
+            }
+        }
+        (self.near, self.floats, self.flow, self.part) = saved;
+        Ok((above, under))
     }
 
     fn add_caption(&mut self, node: usize, placed: &mut Placed) -> Result<(), PaintError> {

@@ -142,7 +142,10 @@ impl Layout<'_> {
                 }
             }
             if let Some(Child::Block(child)) = children.next() {
-                let placed = self.block(child, width, height)?;
+                let placed = match is_table(self.style(child).display) {
+                    true => self.table_block(child, width, height)?,
+                    false => self.block(child, width, height)?,
+                };
                 y += margin.and(placed.top).sum();
                 let mut fragment = placed.fragment;
                 let high = fragment.rect.height;

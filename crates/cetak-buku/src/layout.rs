@@ -1651,7 +1651,14 @@ impl<'a> Layout<'a> {
         };
         let tall = self.limit_height(&style, &edges, (tall, content.height), height);
 
-        let (width, height) = (inside + edges.wide(), tall + edges.high());
+        let (width, grid_height) = (inside + edges.wide(), tall + edges.high());
+        let caption_table = is_table && self.has_caption(node);
+        let captions = match caption_table {
+            true => Some(self.captions_height(node, width)?),
+            false => None,
+        };
+        let (above, under) = captions.unwrap_or((0.0, 0.0));
+        let height = grid_height + above + under;
         // Along one side: from the start, from the end, and how the rest is shared.
         let along = |start: Auto2, end: Auto2, margins: (Auto2, Auto2), whole: f64, size: f64| {
             let (before, after) = (margins.0.unwrap_or(0.0), margins.1.unwrap_or(0.0));
@@ -1687,13 +1694,35 @@ impl<'a> Layout<'a> {
         let mut fragment = Fragment {
             node: Some(node),
             style,
-            rect,
+            rect: Rect {
+                height: grid_height,
+                ..rect
+            },
             look: Look::default(),
             pieces: content.pieces,
         };
         let inner = self.settle(&mut fragment, &edges, inner)?;
-        let inner = inner.into_iter().map(|one| one.from(rect.x, rect.y));
+        if caption_table {
+            fragment = self.wrap_inline_effects(node, fragment);
+            let placed = self.with_captions(
+                node,
+                Placed {
+                    fragment,
+                    top: Margin::default(),
+                    bottom: Margin::default(),
+                    empty: false,
+                    first: None,
+                    baseline: None,
+                    notes: Notes::default(),
+                    free: inner,
+                },
+            )?;
+            let (x, y) = (placed.fragment.rect.x, placed.fragment.rect.y);
+            let free = placed.free.into_iter().map(|one| one.from(x, y));
+            return Ok((placed.fragment, free.collect()));
+        }
         fragment = self.wrap_inline_effects(node, fragment);
+        let inner = inner.into_iter().map(|one| one.from(rect.x, rect.y));
         Ok((fragment, inner.collect()))
     }
 
@@ -1750,7 +1779,12 @@ impl<'a> Layout<'a> {
             Some(size) => self.picture(node, size, &edges)?,
             None => self.alone(node, inside, own, &edges)?,
         };
-        self.in_line(node, (width, height), &edges, (inside, own), content)
+        let placed = self.in_line(node, (width, height), &edges, (inside, own), content)?;
+        if is_table(style.display) && self.has_caption(node) {
+            self.with_captions(node, placed)
+        } else {
+            Ok(placed)
+        }
     }
 
     /// The rest of [`Self::atom`], which is apart from it as boxes that are in each other would else need
@@ -6572,7 +6606,16 @@ impl<'a> Layout<'a> {
             return Ok(widths);
         }
         if is_table(self.style(node).display) {
-            let widths = self.table_widths(node)?;
+            let (mut least, mut most) = self.table_widths(node)?;
+            if self.has_caption(node) {
+                let edges = Edges::of(&self.style(node), 0.0);
+                for caption in self.captions_of(node).to_vec() {
+                    let (one, other) = self.outside_widths(caption)?;
+                    least = least.max(one - edges.wide());
+                    most = most.max(other - edges.wide());
+                }
+            }
+            let widths = (least, most.max(least));
             self.widths.insert(node, widths);
             return Ok(widths);
         }

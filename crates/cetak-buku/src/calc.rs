@@ -5,13 +5,14 @@ use std::sync::{Mutex, PoisonError};
 
 use cssparser::{ParseError, Parser, Token};
 
+use crate::css::word;
 use crate::style::{Length, Unit, Units, px};
 
 type Parsed<T> = Result<T, ParseError<()>>;
 
-const FUNCTIONS: [&str; 18] = [
+const FUNCTIONS: [&str; 22] = [
     "calc", "min", "max", "clamp", "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "pow",
-    "sqrt", "hypot", "log", "exp", "abs", "sign",
+    "sqrt", "hypot", "log", "exp", "abs", "sign", "mod", "rem", "round", "tan2",
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -23,6 +24,19 @@ pub enum Calc {
     Times(f64, Box<Calc>),
     Min(Vec<Calc>),
     Max(Vec<Calc>),
+    Abs(Box<Calc>),
+    Mod(Box<Calc>, Box<Calc>),
+    Rem(Box<Calc>, Box<Calc>),
+    Round(Round, Box<Calc>, Option<Box<Calc>>),
+    Hypot(Vec<Calc>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Round {
+    Nearest,
+    Up,
+    Down,
+    ToZero,
 }
 
 impl Calc {
@@ -43,6 +57,38 @@ impl Calc {
             Self::Times(times, one) => times * one.of(whole),
             Self::Min(parts) => all(parts).into_iter().fold(f64::INFINITY, f64::min),
             Self::Max(parts) => all(parts).into_iter().fold(f64::NEG_INFINITY, f64::max),
+            Self::Abs(one) => one.of(whole).abs(),
+            Self::Mod(a, b) => {
+                let (a, b) = (a.of(whole), b.of(whole));
+                if b == 0.0 {
+                    f64::NAN
+                } else {
+                    a - b * (a / b).floor()
+                }
+            }
+            Self::Rem(a, b) => {
+                let (a, b) = (a.of(whole), b.of(whole));
+                if b == 0.0 { f64::NAN } else { a % b }
+            }
+            Self::Round(mode, a, b) => {
+                let a = a.of(whole);
+                let b = b.as_ref().map_or(1.0, |b| b.of(whole));
+                if b == 0.0 {
+                    return f64::NAN;
+                }
+                let value = match mode {
+                    Round::Nearest => (a / b).round(),
+                    Round::Up => (a / b).ceil(),
+                    Round::Down => (a / b).floor(),
+                    Round::ToZero => (a / b).trunc(),
+                };
+                value * b
+            }
+            Self::Hypot(parts) => all(parts)
+                .into_iter()
+                .map(|one| one * one)
+                .sum::<f64>()
+                .sqrt(),
         }
     }
 
@@ -55,6 +101,15 @@ impl Calc {
             Self::Times(times, one) => Self::Times(*times, Box::new(one.compute(units))),
             Self::Min(parts) => Self::Min(all(parts)),
             Self::Max(parts) => Self::Max(all(parts)),
+            Self::Abs(one) => Self::Abs(Box::new(one.compute(units))),
+            Self::Mod(a, b) => Self::Mod(Box::new(a.compute(units)), Box::new(b.compute(units))),
+            Self::Rem(a, b) => Self::Rem(Box::new(a.compute(units)), Box::new(b.compute(units))),
+            Self::Round(mode, a, b) => Self::Round(
+                *mode,
+                Box::new(a.compute(units)),
+                b.as_ref().map(|b| Box::new(b.compute(units))),
+            ),
+            Self::Hypot(parts) => Self::Hypot(all(parts)),
         };
         new.simple()
     }
@@ -80,7 +135,12 @@ impl Calc {
             Self::Min(all) | Self::Max(all) => lines(all)
                 .filter(|all| all.iter().all(|one| one.0 == 0.0))
                 .map(|_| (0.0, self.of(0.0))),
-            Self::Line(..) => None,
+            Self::Line(..)
+            | Self::Abs(_)
+            | Self::Mod(..)
+            | Self::Rem(..)
+            | Self::Round(..)
+            | Self::Hypot(_) => None,
         };
         found.map_or(self, |(part, pixels)| Self::Line(part, pixels))
     }
@@ -153,10 +213,13 @@ fn made(name: &str, all: &[Term]) -> Option<Term> {
         ("abs", [one]) => one.abs(),
         ("sign", [one]) if *one == 0.0 => 0.0,
         ("sign", [one]) => one.signum(),
+        ("mod", [a, b]) if *b != 0.0 => a - b * (a / b).floor(),
+        ("rem", [a, b]) if *b != 0.0 => a % b,
+        ("tan2", [y, x]) => y.atan2(*x),
         _ => return None,
     };
     let is_angle = match name {
-        "asin" | "acos" | "atan" | "atan2" => true,
+        "asin" | "acos" | "atan" | "atan2" | "tan2" => true,
         "abs" => is_angle,
         _ => false,
     };
@@ -177,7 +240,124 @@ pub fn function(name: &str, input: &mut Parser, depth: usize) -> Parsed<Term> {
         if name == "calc" {
             return sum(input, depth);
         }
+        if name == "round" {
+            let mode = input
+                .try_parse(|input| {
+                    let mode = word(input, |word| match word {
+                        "nearest" => Some(Round::Nearest),
+                        "up" => Some(Round::Up),
+                        "down" => Some(Round::Down),
+                        "to-zero" => Some(Round::ToZero),
+                        _ => None,
+                    })?;
+                    input.expect_comma()?;
+                    Ok::<_, ParseError<()>>(mode)
+                })
+                .unwrap_or(Round::Nearest);
+            let a = sum(input, depth)?;
+            let b = if input.try_parse(|input| input.expect_comma()).is_ok() {
+                Some(sum(input, depth)?)
+            } else {
+                None
+            };
+            return match (a, b) {
+                (Term::Number(a), None) => {
+                    let found = match mode {
+                        Round::Nearest => a.round(),
+                        Round::Up => a.ceil(),
+                        Round::Down => a.floor(),
+                        Round::ToZero => a.trunc(),
+                    };
+                    Ok(Term::Number(found))
+                }
+                (Term::Number(a), Some(Term::Number(b))) if b != 0.0 => {
+                    let value = match mode {
+                        Round::Nearest => (a / b).round(),
+                        Round::Up => (a / b).ceil(),
+                        Round::Down => (a / b).floor(),
+                        Round::ToZero => (a / b).trunc(),
+                    };
+                    Ok(Term::Number(value * b))
+                }
+                (Term::Angle(a), None) => {
+                    let found = match mode {
+                        Round::Nearest => a.round(),
+                        Round::Up => a.ceil(),
+                        Round::Down => a.floor(),
+                        Round::ToZero => a.trunc(),
+                    };
+                    Ok(Term::Angle(found))
+                }
+                (Term::Angle(a), Some(Term::Angle(b))) if b != 0.0 => {
+                    let value = match mode {
+                        Round::Nearest => (a / b).round(),
+                        Round::Up => (a / b).ceil(),
+                        Round::Down => (a / b).floor(),
+                        Round::ToZero => (a / b).trunc(),
+                    };
+                    Ok(Term::Angle(value * b))
+                }
+                (Term::Length(a), None) => Ok(Term::Length(Calc::Round(mode, Box::new(a), None))),
+                (Term::Length(a), Some(Term::Length(b))) => Ok(Term::Length(Calc::Round(
+                    mode,
+                    Box::new(a),
+                    Some(Box::new(b)),
+                ))),
+                _ => Err(input.new_error_for_next_token()),
+            };
+        }
         let all = input.parse_comma_separated(|input| sum(input, depth))?;
+        if matches!(name.as_str(), "mod" | "rem") {
+            if !matches!(
+                all.as_slice(),
+                [Term::Number(_), Term::Number(_)]
+                    | [Term::Angle(_), Term::Angle(_)]
+                    | [Term::Length(_), Term::Length(_)]
+            ) {
+                return Err(input.new_error_for_next_token());
+            }
+            return match name.as_str() {
+                "mod" => match all.as_slice() {
+                    [Term::Number(a), Term::Number(b)] if *b != 0.0 => {
+                        Ok(Term::Number(a - b * (a / b).floor()))
+                    }
+                    [Term::Angle(a), Term::Angle(b)] if *b != 0.0 => {
+                        Ok(Term::Angle(a - b * (a / b).floor()))
+                    }
+                    [Term::Length(a), Term::Length(b)] => Ok(Term::Length(Calc::Mod(
+                        Box::new(a.clone()),
+                        Box::new(b.clone()),
+                    ))),
+                    _ => Err(input.new_error_for_next_token()),
+                },
+                _ => match all.as_slice() {
+                    [Term::Number(a), Term::Number(b)] if *b != 0.0 => Ok(Term::Number(a % b)),
+                    [Term::Angle(a), Term::Angle(b)] if *b != 0.0 => Ok(Term::Angle(a % b)),
+                    [Term::Length(a), Term::Length(b)] => Ok(Term::Length(Calc::Rem(
+                        Box::new(a.clone()),
+                        Box::new(b.clone()),
+                    ))),
+                    _ => Err(input.new_error_for_next_token()),
+                },
+            };
+        }
+        if name == "abs"
+            && let [Term::Length(one)] = all.as_slice()
+        {
+            return Ok(Term::Length(
+                Calc::Abs(Box::new(Calc::Times(1.0, Box::new(one.clone())))).simple(),
+            ));
+        }
+        if name == "hypot" && all.iter().all(|one| matches!(one, Term::Length(_))) {
+            let parts = all
+                .iter()
+                .filter_map(|one| match one {
+                    Term::Length(one) => Some(Calc::Times(1.0, Box::new(one.clone())).simple()),
+                    _ => None,
+                })
+                .collect();
+            return Ok(Term::Length(Calc::Hypot(parts)));
+        }
         if !matches!(name.as_str(), "min" | "max" | "clamp") {
             return made(&name, &all).ok_or_else(|| input.new_error_for_next_token());
         }

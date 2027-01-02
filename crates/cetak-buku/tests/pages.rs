@@ -398,11 +398,6 @@ fn a_style_sheet_can_add_text_and_boxes() {
 fn a_page_says_what_it_cannot_draw() {
     for (css, body, message) in [
         (
-            "p { display: -webkit-box }",
-            "<p class=\"a\">x</p>",
-            "`display: -webkit-box` in <p class=\"a\">",
-        ),
-        (
             "p { -webkit-box-reflect: below 2px -webkit-gradient(linear, left top, left bottom) }",
             "<p/>",
             "`box-reflect: below 2px",
@@ -428,22 +423,11 @@ fn a_page_says_what_it_cannot_draw() {
             "`column-span` deeper in columns in <h1>",
         ),
         (
-            "p { z-index: calc(1 + 2) }",
-            "<p/>",
-            "`z-index: calc(1 + 2)`",
-        ),
-        (
             "div { width: 99px; height: 99px; background-image: linear-gradient(red, blue); \
              background-size: 0.1px 0.1px }",
             "<div/>",
             "a gradient that is there so often",
         ),
-        (
-            "p { counter-reset: reversed(a) 4 }",
-            "<p/>",
-            "`counter-reset: reversed(a) 4` in <p>",
-        ),
-        ("@scope (.card) { p { color: red } }", "<p/>", "`@scope`"),
         (
             "",
             "<table><tr>x<td/></tr></table>",
@@ -2787,10 +2771,6 @@ fn grid_puts_boxes_in_rows_and_columns() {
         (
             "div { display: flex; align-items: last baseline }",
             "last baseline",
-        ),
-        (
-            "div { display: grid; position: relative } p { position: absolute; grid-row: 2 }",
-            "in an area",
         ),
     ] {
         assert!(
@@ -5549,4 +5529,287 @@ fn a_tall_float_in_columns_is_cut() {
     assert_eq!(color(&image, 30, 30), RED, "first column float");
     assert_eq!(color(&image, 120, 30), RED, "second column float");
     assert_ne!(color(&image, 30, 70), RED, "float is cut at column height");
+}
+
+#[test]
+fn colors_can_be_made_from_another() {
+    for (color, expected) in [
+        ("rgb(from #336699 r g b)", [51, 102, 153]),
+        ("rgb(from #336699 calc(r - 20) g b)", [31, 102, 153]),
+        ("hsl(from #f00 h s l)", RED),
+        ("color-mix(in srgb, currentcolor 50%, blue)", [0, 0, 128]),
+    ] {
+        let css = format!("body {{ margin: 0; height: 50px; background-color: {color} }}");
+        check(&css, "", &[(10, 10, expected)]);
+    }
+    check(
+        "body { margin: 0; color: #c00; height: 50px; \
+         background: color-mix(in srgb, currentcolor 50%, blue) }",
+        "",
+        &[(10, 10, [102, 0, 128])],
+    );
+    check(
+        "body { margin: 0; color: #00c; height: 50px; background: rgb(from currentcolor r g b) }",
+        "",
+        &[(10, 10, [0, 0, 204])],
+    );
+}
+
+#[test]
+fn rules_in_a_scope_only_apply_in_it() {
+    let base = "body { margin: 0 } p { margin: 0; height: 10px }";
+    let body = "<div class=\"card\"><p>a</p><div class=\"stop\"><p>b</p></div></div><p>c</p>";
+    check(
+        &format!("{base} @scope (.card) {{ p {{ background: red }} }}"),
+        body,
+        &[(5, 5, RED), (5, 15, RED), (5, 25, WHITE)],
+    );
+    check(
+        &format!("{base} @scope (.card) to (.stop) {{ p {{ background: red }} }}"),
+        body,
+        &[(5, 5, RED), (5, 15, WHITE), (5, 25, WHITE)],
+    );
+    // Without `:scope`, the root itself is not matched.
+    check(
+        &format!("{base} @scope (.card) {{ .card {{ background: red }} }}"),
+        "<div class=\"card\" style=\"width: 20px; height: 20px\"></div>",
+        &[(5, 5, WHITE)],
+    );
+    check(
+        &format!("{base} @scope (.card) {{ :scope {{ background: blue }} }}"),
+        "<div class=\"card\" style=\"width: 20px; height: 20px\"></div>",
+        &[(5, 5, BLUE)],
+    );
+}
+
+#[test]
+fn older_flex_boxes_work() {
+    let base = "@font-face { font-family: A; src: url(font.ttf) } \
+                body { margin: 0; font: 10px/12px A } div { display: -webkit-box; \
+                width: 80px; height: 40px } p { margin: 0 }";
+    let positions = |extra: &str, body: &str| {
+        let page = draw(&format!("{base} div {{ {extra} }}"), body).unwrap();
+        let at = |name: &str| {
+            let word = page
+                .words
+                .iter()
+                .find(|word| word.text == name)
+                .unwrap_or_else(|| panic!("{name} missing"));
+            (word.x, word.y)
+        };
+        (at("a"), at("b"))
+    };
+    let body = "<div><p>a</p><p>b</p></div>";
+    let (a, b) = positions("", body);
+    assert!(b.0 > a.0 && (a.1 - b.1).abs() < 0.1, "{a:?} {b:?}");
+    let (a, b) = positions("-webkit-box-orient: vertical", body);
+    assert!(b.1 > a.1 && (a.0 - b.0).abs() < 0.1, "{a:?} {b:?}");
+    let (a, b) = positions(
+        "-webkit-box-orient: vertical; -webkit-box-direction: reverse",
+        body,
+    );
+    assert!(b.1 < a.1 && (a.0 - b.0).abs() < 0.1, "{a:?} {b:?}");
+    let (a, b) = positions(
+        "-webkit-box-orient: vertical; -webkit-box-direction: reverse; \
+         -webkit-box-direction: normal",
+        body,
+    );
+    assert!(b.1 > a.1, "{a:?} {b:?}");
+    let (a, b) = positions(
+        "",
+        "<div><p style=\"-webkit-box-ordinal-group: 2\">a</p><p>b</p></div>",
+    );
+    assert!(b.0 < a.0, "{a:?} {b:?}");
+}
+
+#[test]
+fn empty_cells_can_have_no_border_or_background() {
+    let base = "body { margin: 0 } table { table-layout: fixed; width: 60px; \
+                border-collapse: separate; border-spacing: 0 } \
+                td { padding: 0; height: 20px; border: 2px solid red; background: lime }";
+    let body = "<table><tr><td></td><td>x</td></tr></table>";
+    check(
+        base,
+        body,
+        &[
+            (1, 10, RED),
+            (10, 10, GREEN),
+            (31, 10, RED),
+            (40, 10, GREEN),
+        ],
+    );
+    check(
+        &format!("{base} td {{ empty-cells: hide }}"),
+        body,
+        &[
+            (1, 10, WHITE),
+            (10, 10, WHITE),
+            (31, 10, RED),
+            (40, 10, GREEN),
+        ],
+    );
+}
+
+#[test]
+fn an_inside_marker_gets_a_line_before_a_block() {
+    let css = "@font-face { font-family: A; src: url(font.ttf) } \
+               body { margin: 0; font: 10px/12px A } \
+               ul { margin: 0; padding: 0; list-style-position: inside } \
+               li, p { margin: 0 }";
+    let page = draw(css, "<ul><li><p>first</p></li></ul>").unwrap();
+    let word = page.words.iter().find(|word| word.text == "first").unwrap();
+    assert!(word.y >= 10.0, "{word:?}");
+    let image = page.image().unwrap();
+    assert!(
+        (0..(word.y.round() as usize).saturating_sub(1))
+            .any(|y| (0..100).any(|x| color(&image, x, y) != WHITE)),
+        "no marker above the block"
+    );
+}
+
+#[test]
+fn calculations_can_be_numbers_and_more_functions() {
+    for value in [
+        "calc(abs(-5px))",
+        "hypot(3px, 4px)",
+        "calc(round(up, 17px, 5px))",
+    ] {
+        let expected = if value.contains("17px") { "20" } else { "5" };
+        let css = format!("p {{ margin-left: {value} }}");
+        assert_eq!(
+            places(&css, "<p>一</p>"),
+            format!("一 {expected},5"),
+            "{value}"
+        );
+    }
+    for (value, expected) in [
+        ("calc(2px + mod(17px, 5px))", "4"),
+        ("calc(2px + rem(-17px, 5px))", "0"),
+    ] {
+        let css = format!("p {{ margin-left: {value} }}");
+        assert_eq!(
+            places(&css, "<p>一</p>"),
+            format!("一 {expected},5"),
+            "{value}"
+        );
+    }
+    // Numbers, such as `z-index`, and only whole numbers where one is asked for.
+    let base = "body { margin: 0 } div { position: absolute; width: 20px; height: 20px }";
+    for value in ["calc(abs(-3))", "calc(round(up, 2.1, 1))"] {
+        check(
+            &format!(
+                "{base} div {{ background: red; z-index: {value} }} .b {{ background: blue; z-index: 2 }}"
+            ),
+            "<div/><div class=\"b\"/>",
+            &[(5, 5, RED)],
+        );
+    }
+    check(
+        &format!(
+            "{base} div {{ background: red; z-index: calc(mod(7, 5)) }} .b {{ background: blue; z-index: 1 }}"
+        ),
+        "<div class=\"b\" style=\"left: 0\"/><div/>",
+        &[(5, 5, RED)],
+    );
+    check(
+        &format!(
+            "{base} div {{ background: red; z-index: calc(1 + 1.5) }} .b {{ background: blue; z-index: 1 }}"
+        ),
+        "<div class=\"b\" style=\"left: 0\"/><div/>",
+        &[(5, 5, RED)],
+    );
+    check(
+        &format!(
+            "{base} div {{ background: red; z-index: 1.5 }} .b {{ background: blue; z-index: 1 }}"
+        ),
+        "<div class=\"b\" style=\"left: 0\"/><div/>",
+        &[(5, 5, BLUE)],
+    );
+}
+
+#[test]
+fn clip_rect_cuts_an_absolute_box() {
+    let base = "body { margin: 0 } div { position: absolute; left: 10px; top: 10px; \
+                width: 60px; height: 40px; background: red;";
+    check(
+        &format!("{base} clip: rect(5px, 40px, 30px, 10px) }}"),
+        "<div/>",
+        &[
+            (19, 20, WHITE),
+            (21, 20, RED),
+            (49, 20, RED),
+            (51, 20, WHITE),
+            (30, 14, WHITE),
+            (30, 16, RED),
+            (30, 39, RED),
+            (30, 41, WHITE),
+        ],
+    );
+    check(
+        &format!("{base} clip: rect(auto, 40px, auto, 10px) }}"),
+        "<div/>",
+        &[
+            (15, 15, WHITE),
+            (21, 11, RED),
+            (49, 49, RED),
+            (55, 20, WHITE),
+        ],
+    );
+    // Percentages are not valid, and a box that is not out of flow is not cut.
+    check(
+        &format!("{base} clip: rect(10%, 40px, 30px, 10px) }}"),
+        "<div/>",
+        &[(15, 15, RED), (60, 40, RED)],
+    );
+    check(
+        "body { margin: 0 } div { position: relative; left: 10px; top: 10px; width: 60px; \
+         height: 40px; background: red; clip: rect(5px, 40px, 30px, 10px) }",
+        "<div/>",
+        &[(15, 15, RED), (60, 40, RED)],
+    );
+}
+
+#[test]
+fn a_grid_can_place_an_absolute_item_in_its_area() {
+    let base = "body { margin: 0 } div { display: grid; position: relative; width: 90px; \
+                height: 60px; grid-template-columns: 30px 30px 30px; grid-template-rows: 20px 20px } \
+                p { margin: 0 } .a { position: absolute; background: red;";
+    check(
+        &format!("{base} grid-row: 2; grid-column: 2; width: 15px; height: 10px }}"),
+        "<div><p class=\"a\"></p></div>",
+        &[(35, 25, RED), (25, 25, WHITE), (50, 25, WHITE)],
+    );
+    check(
+        &format!(
+            "{base} grid-area: 2 / 2 / 3 / 3; left: 4px; top: 3px; width: 10px; height: 6px }}"
+        ),
+        "<div><p class=\"a\"></p></div>",
+        &[(38, 26, RED), (28, 26, WHITE), (48, 26, WHITE)],
+    );
+    check(
+        &format!(
+            "{base} grid-row: 2; grid-column: 2; right: 0; bottom: 0; width: 10px; height: 6px }}"
+        ),
+        "<div><p class=\"a\"></p></div>",
+        &[(85, 57, RED), (75, 57, WHITE)],
+    );
+}
+
+#[test]
+fn system_font_names_work() {
+    for keyword in [
+        "caption",
+        "icon",
+        "menu",
+        "message-box",
+        "small-caption",
+        "status-bar",
+    ] {
+        let page = draw(&format!("p {{ font: {keyword} }}"), "<p>text</p>")
+            .unwrap_or_else(|error| panic!("{keyword}: {error}"));
+        assert!(!page.words.is_empty(), "{keyword}");
+    }
+    // A rule can make it larger or smaller.
+    let large = draw("p { font: caption; font-size: 40px }", "<p>x</p>").unwrap();
+    assert!(large.words[0].height > 20.0, "{:?}", large.words[0]);
 }

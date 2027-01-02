@@ -199,14 +199,22 @@ struct Free {
     /// Which part of its own size is before that place, which is more than 0 if `flex` or `grid` has it in
     /// the middle or at the end.
     share: (f64, f64),
+    /// The area that it is placed in, when a grid area is not all of its box.
+    area: Option<Rect>,
 }
 
 impl Free {
     /// The same for the box around the one that it is in, which has that one at `x` and `y`.
     fn from(self, x: f64, y: f64) -> Self {
+        let area = self.area.map(|area| Rect {
+            x: area.x + x,
+            y: area.y + y,
+            ..area
+        });
         Self {
             x: self.x + x,
             y: self.y + y,
+            area,
             ..self
         }
     }
@@ -1273,21 +1281,47 @@ impl<'a> Layout<'a> {
         if kind == ListStyle::None && custom_text.is_none() && custom_image.is_none() {
             return Ok(());
         }
-        if style.list_place == ListPlace::Inside {
-            return match self.children(node)?.first() {
-                Some(Child::Lines(..)) => Ok(()),
-                _ => Err(self.unsupported(node, "a marker inside of a list with no line")),
-            };
+        let is_inside = style.list_place == ListPlace::Inside;
+        if is_inside && matches!(self.children(node)?.first(), Some(Child::Lines(..))) {
+            return Ok(());
         }
         let metrics = self.metrics(marker_node.unwrap_or(node))?;
         let (above, below) = leaded(&style, metrics);
-        let mut line = *content.first.get_or_insert(Baseline {
-            y: edges.top() + above,
-            middle: edges.top() + (above + below) / 2.0,
-        });
+        let mut line = if is_inside {
+            // A marker inside an item whose first child is a block gets its own line before it.
+            let marker_line = Baseline {
+                y: edges.top() + above,
+                middle: edges.top() + (above + below) / 2.0,
+            };
+            let height = above + below;
+            for piece in &mut content.pieces {
+                *piece = shift_piece(piece.clone(), 0.0, height);
+            }
+            if content.empty {
+                content.height = height;
+            } else {
+                content.height += height;
+            }
+            content.first = Some(marker_line);
+            content.baseline = content
+                .baseline
+                .map(|b| b.down(height))
+                .or(Some(marker_line));
+            content.empty = false;
+            marker_line
+        } else {
+            *content.first.get_or_insert(Baseline {
+                y: edges.top() + above,
+                middle: edges.top() + (above + below) / 2.0,
+            })
+        };
         // If an outside `::marker` is taller above the baseline than the first line (e.g.,
         // `::marker { font-size: 24px }`), push the item's lines down to match Chrome.
-        let extra = above - (line.y - edges.top());
+        let extra = if is_inside {
+            0.0
+        } else {
+            above - (line.y - edges.top())
+        };
         if extra > TINY {
             for piece in &mut content.pieces {
                 *piece = shift_piece(piece.clone(), 0.0, extra);
@@ -1319,7 +1353,13 @@ impl<'a> Layout<'a> {
         {
             let size = style.em() * TRIANGLE;
             let rect = Rect {
-                x: if rtl { right + 8.0 } else { left - size - 8.0 },
+                x: if is_inside {
+                    if rtl { right - size } else { left }
+                } else if rtl {
+                    right + 8.0
+                } else {
+                    left - size - 8.0
+                },
                 y: baseline - size,
                 width: size,
                 height: size,
@@ -1337,7 +1377,13 @@ impl<'a> Layout<'a> {
                 Source::Pixels(image) => {
                     let (w, h) = self.size(image);
                     let rect = Rect {
-                        x: if rtl { right + 8.0 } else { left - w - 8.0 },
+                        x: if is_inside {
+                            if rtl { right - w } else { left }
+                        } else if rtl {
+                            right + 8.0
+                        } else {
+                            left - w - 8.0
+                        },
                         y: baseline - h,
                         width: w,
                         height: h,
@@ -1356,7 +1402,13 @@ impl<'a> Layout<'a> {
                     let (w, h) = ((sw * scale).max(1.0), (sh * scale).max(1.0));
                     let drawing = Svg::of_file(&found, &link, (w, h), self.svg_book(node))?;
                     let rect = Rect {
-                        x: if rtl { right + 8.0 } else { left - w - 8.0 },
+                        x: if is_inside {
+                            if rtl { right - w } else { left }
+                        } else if rtl {
+                            right + 8.0
+                        } else {
+                            left - w - 8.0
+                        },
                         y: baseline - h,
                         width: w,
                         height: h,
@@ -1380,7 +1432,9 @@ impl<'a> Layout<'a> {
             let part = (ascent * 2.0 / 3.0).floor();
             let side = ((part + 1.0) / 2.0).floor();
             let rect = Rect {
-                x: if rtl {
+                x: if is_inside {
+                    if rtl { right - side } else { left }
+                } else if rtl {
                     right + 8.0 + (part - side)
                 } else {
                     left - part - 8.0
@@ -1419,7 +1473,13 @@ impl<'a> Layout<'a> {
         // It is at the start, so that it is on the page of the first line.
         let mut marker = Vec::new();
         let total_w = ordered.iter().map(|one| one.width).sum::<f64>();
-        let mut x = if rtl { right } else { left - total_w };
+        let mut x = if is_inside {
+            if rtl { right - total_w } else { left }
+        } else if rtl {
+            right
+        } else {
+            left - total_w
+        };
         for one in ordered {
             self.write(owner, one, &style, (x, baseline), &mut marker)?;
             x += one.width;
@@ -1513,6 +1573,7 @@ impl<'a> Layout<'a> {
     fn free(&mut self, free: &Free, area: Rect) -> Result<(Fragment, Vec<Free>), PaintError> {
         let node = free.node;
         let style = self.style(node);
+        let area = free.area.unwrap_or(area);
         if style.is_vertical() != self.vertical {
             let around = self.vertical;
             let view = self.view;
@@ -1531,6 +1592,12 @@ impl<'a> Layout<'a> {
                 share: (free.share.1, free.share.0),
                 x: free.y,
                 y: free.x,
+                area: free.area.map(|area| Rect {
+                    x: area.y,
+                    y: area.x,
+                    width: area.height,
+                    height: area.width,
+                }),
             };
             let found = self.free(&turned_free, turned_area);
             self.vertical = around;
@@ -2414,6 +2481,7 @@ impl<'a> Layout<'a> {
                         } else {
                             at.margin.sum()
                         },
+                    area: None,
                 }),
                 Child::Lines(nodes, splits) => {
                     let start = if out.empty && collapse.0 {
@@ -2782,9 +2850,10 @@ impl<'a> Layout<'a> {
                 let text = custom_text.unwrap_or_else(|| match style.list_style_text.as_deref() {
                     Some(custom) => custom.to_owned(),
                     None => match style.list_style {
-                        ListStyle::Disc => "\u{2022} ".to_owned(),
-                        ListStyle::Circle => "\u{25E6} ".to_owned(),
-                        ListStyle::Square => "\u{25AA} ".to_owned(),
+                        // Chrome puts one em after a bullet or other default shape.
+                        ListStyle::Disc => "\u{2022}\u{2003}".to_owned(),
+                        ListStyle::Circle => "\u{25E6}\u{2003}".to_owned(),
+                        ListStyle::Square => "\u{25AA}\u{2003}".to_owned(),
                         kind => self.number(container, kind),
                     },
                 });
@@ -5637,6 +5706,7 @@ impl<'a> Layout<'a> {
                     share: (0.0, 0.0),
                     x: row.place.0 + line_x,
                     y: row.place.1,
+                    area: None,
                 };
                 if let Some(rel_node) = f_stack
                     .iter()
@@ -5913,6 +5983,7 @@ impl<'a> Layout<'a> {
                         share: (0.0, 0.0),
                         x: row.place.0 + x,
                         y: row.place.1,
+                        area: None,
                     };
                     if let Some(rel_node) = open
                         .iter()
@@ -8309,6 +8380,7 @@ fn unturned_free(free: Free, dest: Rect, inner: Rect, child: &Style, parent: &St
         x: at.x,
         y: at.y,
         share: (free.share.1, free.share.0),
+        area: None,
         ..free
     }
 }

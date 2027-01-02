@@ -13,7 +13,7 @@ use vello_cpu::kurbo::{Affine, BezPath, Circle, Ellipse, Point, Shape as KurboSh
 
 use crate::boxes::{Areas, Track, Tracks};
 use crate::calc::Calc;
-use crate::css::{Action, Declaration, Rule, Selector, SelectorCache, Wide};
+use crate::css::{Action, Declaration, Rule, Scope, Selector, SelectorCache, Wide};
 use crate::doc::{Document, Element, Kind, Letter};
 use crate::layout::counted;
 use crate::vars::Variables;
@@ -169,6 +169,8 @@ pub enum Color {
     /// The one of the text.
     Current,
     Rgba([u8; 4]),
+    /// A color expression in the pool of [`crate::css`] that is evaluated against `currentcolor`.
+    Relative(u32),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -786,6 +788,9 @@ impl Compute for BasicShape {
         }
     }
 }
+
+/// The old `clip` property: the four sides of a rectangle, where `None` is `auto`.
+pub type Clip = [Auto; 4];
 
 /// What `clip-path` leaves of a box: a shape in one of its boxes, or all of that one.
 #[derive(Debug, Clone, PartialEq)]
@@ -1656,6 +1661,7 @@ properties! {
     "text-overflow" TextOverflow text_ellipsis: bool = false, false;
     "opacity" Opacity opacity: f64 = 1.0, false;
     "clip-path" ClipPath clip_path: Option<ClipPath> = None, false;
+    "clip" Clip clip: [Auto; 4] = [None; 4], false;
     "isolation" Isolation isolated: bool = false, false;
     "mix-blend-mode" MixBlendMode mix_blend_mode: BlendMode = BlendMode::Normal, false;
     "filter" Filter filter: Rc<[FilterOp]> = Rc::new([]), false;
@@ -1734,9 +1740,12 @@ properties! {
     "list-style-position" ListPlace list_place: ListPlace = ListPlace::Outside, true;
     "list-style-image" ListStyleImage list_style_image: Option<BgImage> = None, true;
     "border-collapse" BorderCollapse border_collapse: Collapse = Collapse::Separate, true;
+    "empty-cells" EmptyCells empty_cells: bool = true, true;
     "border-spacing" BorderSpacing border_spacing: [Length; 2] = [ZERO; 2], true;
     "caption-side" CaptionSide caption_side: CaptionSide = CaptionSide::Top, true;
     "flex-direction" FlexDirection flex_direction: FlexDirection = FlexDirection::Row, false;
+    "box-orient" BoxOrient box_orient: FlexDirection = FlexDirection::Row, false;
+    "box-direction" BoxDirection box_direction: bool = false, false;
     "flex-wrap" FlexWrap flex_wrap: FlexWrap = FlexWrap::NoWrap, false;
     "flex-grow" FlexGrow flex_grow: f64 = 0.0, false;
     "flex-shrink" FlexShrink flex_shrink: f64 = 1.0, false;
@@ -1926,6 +1935,26 @@ impl Style {
                 self.font_weight = resolve_weight(*weight, around.font_weight);
                 self.mark(Property::FontWeight);
             }
+            Action::Set(Set::Color(color)) => {
+                self.color = match *color {
+                    Color::Relative(id) => {
+                        let inherited = around.rgba(around.color);
+                        Color::Rgba(crate::css::resolve_relative(id, inherited))
+                    }
+                    other => other,
+                };
+                self.mark(Property::Color);
+            }
+            Action::Set(Set::BoxOrient(direction)) => {
+                self.box_orient = *direction;
+                self.flex_direction = legacy_direction(self.box_orient, self.box_direction);
+                self.mark(Property::BoxOrient);
+            }
+            Action::Set(Set::BoxDirection(back)) => {
+                self.box_direction = *back;
+                self.flex_direction = legacy_direction(self.box_orient, self.box_direction);
+                self.mark(Property::BoxDirection);
+            }
             Action::Set(set) => self.set(set),
             Action::Wide(property, wide) => {
                 let inherit = match wide {
@@ -1934,6 +1963,10 @@ impl Style {
                     Wide::Unset | Wide::Revert | Wide::RevertLayer => property.is_inherited(),
                 };
                 self.copy(*property, if inherit { around } else { first });
+                if matches!(property, Property::BoxOrient | Property::BoxDirection) {
+                    let (orient, back) = (self.box_orient, self.box_direction);
+                    self.flex_direction = legacy_direction(orient, back);
+                }
             }
             Action::Nothing | Action::Unsupported(_) | Action::Named(_) | Action::Later(_) => {}
         }
@@ -2144,9 +2177,15 @@ impl Style {
     }
 
     pub fn rgba(&self, color: Color) -> [u8; 4] {
-        match (color, self.color) {
-            (Color::Rgba(color), _) | (Color::Current, Color::Rgba(color)) => color,
-            (Color::Current, Color::Current) => [0, 0, 0, 255],
+        let current = match self.color {
+            Color::Current => [0, 0, 0, 255],
+            Color::Rgba(color) => color,
+            Color::Relative(id) => crate::css::resolve_relative(id, [0, 0, 0, 255]),
+        };
+        match color {
+            Color::Rgba(color) => color,
+            Color::Current => current,
+            Color::Relative(id) => crate::css::resolve_relative(id, current),
         }
     }
 
@@ -2293,6 +2332,135 @@ pub fn fix_black(all: &mut Styles) {
 /// has the one of its element.
 pub type Styles = Vec<Option<Rc<Style>>>;
 
+/// The direction that the older `box-orient` and `box-direction` properties ask for.
+fn legacy_direction(orient: FlexDirection, reverse: bool) -> FlexDirection {
+    match (orient, reverse) {
+        (FlexDirection::Row, false) => FlexDirection::Row,
+        (FlexDirection::Row, true) | (FlexDirection::RowReverse, false) => {
+            FlexDirection::RowReverse
+        }
+        (FlexDirection::RowReverse, true) => FlexDirection::Row,
+        (FlexDirection::Column, false) => FlexDirection::Column,
+        (FlexDirection::Column, true) | (FlexDirection::ColumnReverse, false) => {
+            FlexDirection::ColumnReverse
+        }
+        (FlexDirection::ColumnReverse, true) => FlexDirection::Column,
+    }
+}
+
+/// The nearest ancestor (or `at` itself) that is the root of a scope, if `at` is in it.
+fn scope_root(
+    document: &Document,
+    at: usize,
+    scope: &Scope,
+    cache: &mut SelectorCache,
+) -> Option<usize> {
+    if scope.start.is_empty() {
+        let mut root = at;
+        while let Some(parent) = document.nodes[root].parent {
+            root = parent;
+        }
+        return Some(root);
+    }
+    let mut cur = Some(at);
+    while let Some(id) = cur {
+        if scope
+            .start
+            .iter()
+            .any(|one| one.matches_cached(document, id, cache))
+        {
+            return Some(id);
+        }
+        cur = document.nodes[id].parent;
+    }
+    None
+}
+
+fn is_within(document: &Document, outer: usize, inner: usize) -> bool {
+    let mut cur = Some(inner);
+    while let Some(id) = cur {
+        if id == outer {
+            return true;
+        }
+        cur = document.nodes[id].parent;
+    }
+    false
+}
+
+/// The innermost scope root for `at`, or `None` if it is outside one of its scopes.
+fn rule_scope(
+    document: &Document,
+    at: usize,
+    scopes: &[Scope],
+    cache: &mut SelectorCache,
+) -> Option<Option<usize>> {
+    if scopes.is_empty() {
+        return Some(None);
+    }
+    let mut inner = None;
+    for scope in scopes {
+        let root = scope_root(document, at, scope, cache)?;
+        if let Some(previous) = inner
+            && !is_within(document, previous, root)
+        {
+            return None;
+        }
+        if let Some(end) = &scope.end {
+            let mut cur = Some(at);
+            while let Some(id) = cur {
+                if id == root {
+                    break;
+                }
+                if end
+                    .iter()
+                    .any(|one| one.matches_cached(document, id, cache))
+                {
+                    return None;
+                }
+                cur = document.nodes[id].parent;
+            }
+        }
+        inner = Some(root);
+    }
+    Some(inner)
+}
+
+fn selector_matches(
+    document: &Document,
+    at: usize,
+    selector: &Selector,
+    scope: Option<usize>,
+    cache: &mut SelectorCache,
+) -> bool {
+    match scope {
+        Some(root) => {
+            if !selector.has_scope() && at == root {
+                return false;
+            }
+            selector.matches_in_scope(document, at, Some(root), cache)
+        }
+        None => selector.matches_cached(document, at, cache),
+    }
+}
+
+fn matching_scope_selector<'a>(
+    document: &Document,
+    at: usize,
+    selectors: &'a [Selector],
+    scope: Option<usize>,
+    cache: &mut SelectorCache,
+) -> Option<&'a Selector> {
+    let mut best = None;
+    for one in selectors {
+        if selector_matches(document, at, one, scope, cache)
+            && best.is_none_or(|found: &Selector| one.weight > found.weight)
+        {
+            best = Some(one);
+        }
+    }
+    best
+}
+
 /// Finds out what `rules` do to each element. They are in the order of the document.
 pub fn styles(
     document: &Document,
@@ -2366,11 +2534,12 @@ pub fn styles(
             {
                 continue;
             }
-            let matching = rule
-                .selectors
-                .iter()
-                .filter(|one| one.matches_cached(document, at, &mut cache));
-            let Some(best) = matching.max_by_key(|one| one.weight) else {
+            let Some(scope) = rule_scope(document, at, &rule.scopes, &mut cache) else {
+                continue;
+            };
+            let Some(best) =
+                matching_scope_selector(document, at, &rule.selectors, scope, &mut cache)
+            else {
                 continue;
             };
             if let Some(part) = &best.unsupported {
@@ -2680,6 +2849,7 @@ pub fn styles(
         };
         all.push(Some(Rc::new(style)));
     }
+    resolve_clips(document, &mut all)?;
     resolve_clip_paths(document, files, &mut all)?;
     resolve_filters(document, path, files, &mut all)?;
     Ok(all)
@@ -2788,8 +2958,19 @@ pub fn generate(document: Document, rules: &[Rule]) -> Document {
     document.generate(|document, at, name| {
         let is_drawing =
             matches!(document.element(at), Some(one) if matches!(&*one.name, "img" | "svg" | "br"));
-        let mut all = rules.iter().flat_map(|rule| &rule.selectors);
-        !is_drawing && all.any(|one| one.generates(document, at, name)) && !inside_svg(document, at)
+        let mut cache = SelectorCache::default();
+        let found = rules.iter().any(|rule| {
+            if !rule.selectors.iter().any(|one| one.is_for(name)) {
+                return false;
+            }
+            let Some(scope) = rule_scope(document, at, &rule.scopes, &mut cache) else {
+                return false;
+            };
+            rule.selectors
+                .iter()
+                .any(|one| one.generates_in_scope(document, at, name, scope, &mut cache))
+        });
+        !is_drawing && found && !inside_svg(document, at)
     })
 }
 
@@ -2857,17 +3038,25 @@ pub fn first_lines(
             continue;
         }
         let mut found: Vec<(_, &Declaration)> = Vec::new();
+        let mut cache = SelectorCache::default();
         for &(order, rule) in &fl_rules {
             if !rule.containers.is_empty()
                 && !containers_match(document, owner, styles, containers, &rule.containers)
             {
                 continue;
             }
-            let matching = rule
-                .selectors
-                .iter()
-                .filter(|one| one.generates(document, owner, "::first-line"));
-            let Some(best) = matching.max_by_key(|one| one.weight) else {
+            let Some(scope) = rule_scope(document, owner, &rule.scopes, &mut cache) else {
+                continue;
+            };
+            let mut best: Option<&Selector> = None;
+            for one in &rule.selectors {
+                if one.generates_in_scope(document, owner, "::first-line", scope, &mut cache)
+                    && best.is_none_or(|found| one.weight > found.weight)
+                {
+                    best = Some(one);
+                }
+            }
+            let Some(best) = best else {
                 continue;
             };
             for one in &rule.declarations {
@@ -2894,7 +3083,6 @@ pub fn first_lines(
             cur = document.nodes[id].parent;
         }
         let mut vars = Variables::default();
-        let mut cache = SelectorCache::default();
         for id in chain.into_iter().rev() {
             let mut named_pairs = Vec::new();
             for rule in rules {
@@ -2903,8 +3091,12 @@ pub fn first_lines(
                 {
                     continue;
                 }
+                let Some(scope) = rule_scope(document, id, &rule.scopes, &mut cache) else {
+                    continue;
+                };
                 if rule.selectors.iter().any(|one| {
-                    !one.is_for("::first-line") && one.matches_cached(document, id, &mut cache)
+                    !one.is_for("::first-line")
+                        && selector_matches(document, id, one, scope, &mut cache)
                 }) {
                     for decl in &rule.declarations {
                         if let Action::Named(val) = &decl.action {
@@ -3121,12 +3313,23 @@ pub fn first_letters(document: &Document, rules: &[Rule], styles: &Styles) -> Ve
                 | Display::Cell
                 | Display::Caption
         );
-        let is_it = |one: &&Selector| one.generates(document, owner, "::first-letter");
-        if has_lines
-            && !element.is_generated()
-            && !is_mathml_name(&element.name)
-            && selectors.iter().any(is_it)
-        {
+        let mut cache = SelectorCache::default();
+        let is_it = rules.iter().any(|rule| {
+            if !rule
+                .selectors
+                .iter()
+                .any(|one| one.is_for("::first-letter"))
+            {
+                return false;
+            }
+            let Some(scope) = rule_scope(document, owner, &rule.scopes, &mut cache) else {
+                return false;
+            };
+            rule.selectors.iter().any(|one| {
+                one.generates_in_scope(document, owner, "::first-letter", scope, &mut cache)
+            })
+        });
+        if has_lines && !element.is_generated() && !is_mathml_name(&element.name) && is_it {
             // An element that is further in comes later, and counts more.
             all.extend(first_letter(document, styles, owner).map(|one| (one.text, one)));
         }
@@ -3909,6 +4112,57 @@ fn resolve_filters(
             continue;
         };
         Rc::make_mut(style).filter = resolved.into();
+    }
+    Ok(())
+}
+
+/// Turns an old `clip` rectangle on an out-of-flow box into the `clip-path` it means.
+fn resolve_clips(document: &Document, all: &mut Styles) -> Result<(), PaintError> {
+    for (at, slot) in all.iter_mut().enumerate() {
+        let Some(style) = slot.as_deref() else {
+            continue;
+        };
+        if style.clip.iter().all(Option::is_none)
+            || !matches!(style.position, Position::Absolute | Position::Fixed)
+        {
+            continue;
+        }
+        let unsupported = |what: &str| PaintError::Unsupported {
+            what: what.to_owned(),
+            element: document.tag(at),
+        };
+        if style.clip_path.is_some() {
+            return Err(unsupported("`clip` together with `clip-path`"));
+        }
+        let pixels = |side: &Option<Length>| -> Result<Option<f64>, PaintError> {
+            let Some(side) = side else {
+                return Ok(None);
+            };
+            if side.has_part() {
+                return Err(unsupported("a percentage in `clip`"));
+            }
+            Ok(Some(side.of(1.0)))
+        };
+        let [top, right, bottom, left] = &style.clip;
+        let top = pixels(top)?.unwrap_or(0.0);
+        let left = pixels(left)?.unwrap_or(0.0);
+        let right = match pixels(right)? {
+            Some(right) => Calc::Line(1.0, -right).length(),
+            None => px(0.0),
+        };
+        let bottom = match pixels(bottom)? {
+            Some(bottom) => Calc::Line(1.0, -bottom).length(),
+            None => px(0.0),
+        };
+        let shape = BasicShape::Inset(
+            [px(top), right, bottom, px(left)],
+            Box::new([[px(0.0); 2]; 4]),
+        );
+        let style = Rc::make_mut(slot.as_mut().expect("style is there"));
+        style.clip_path = Some(ClipPath {
+            shape,
+            area: BgBox::Border,
+        });
     }
     Ok(())
 }

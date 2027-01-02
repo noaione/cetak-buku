@@ -384,6 +384,8 @@ impl Table {
         }
         if style.border_collapse == Collapse::Collapse {
             table.borders = Some(table.collapsed(styles, &style));
+        } else {
+            table.hide_empty(document, styles);
         }
         table.dress(document, styles, node)?;
         Ok(table)
@@ -550,6 +552,39 @@ impl Table {
             style.border_spacing = [px(0.0); 2];
         }
         Ok(())
+    }
+
+    /// Removes the borders and background of empty cells when `empty-cells` is `hide`.
+    fn hide_empty(&self, document: &Document, styles: &mut Styles) {
+        for cell in &self.cells {
+            let Some(slot) = &mut styles[cell.node] else {
+                continue;
+            };
+            if slot.empty_cells {
+                continue;
+            }
+            let empty = document.nodes[cell.node].children.iter().all(|&child| {
+                match &document.nodes[child].kind {
+                    Kind::Text(text) => text.chars().all(super::is_space),
+                    Kind::Element(_) => false,
+                }
+            });
+            if !empty {
+                continue;
+            }
+            let style = Rc::make_mut(slot);
+            style.background_color = Color::Rgba([0; 4]);
+            style.background_image = Rc::default();
+            style.border_image = None;
+            style.border_top_style = BorderStyle::None;
+            style.border_right_style = BorderStyle::None;
+            style.border_bottom_style = BorderStyle::None;
+            style.border_left_style = BorderStyle::None;
+            style.border_top_width = px(0.0);
+            style.border_right_width = px(0.0);
+            style.border_bottom_width = px(0.0);
+            style.border_left_width = px(0.0);
+        }
     }
 
     /// Whether a cell is on both sides of the line above a row.
@@ -955,6 +990,7 @@ impl Layout<'_> {
                         x: edges.left() + inside - one.y,
                         y: edges.top() + one.x,
                         share: (one.share.1, one.share.0),
+                        area: None,
                     })
                     .collect();
                 let mut inner = Fragment {

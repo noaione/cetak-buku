@@ -11,7 +11,7 @@ use taffy::{
     RepetitionCount,
 };
 
-use crate::css::{Parsed, length, not_negative, number, size, word};
+use crate::css::{Parsed, integer, length, not_negative, number, size, word};
 use crate::style::{Auto, Compute, Length, Set, Unit, Units, px};
 
 /// The most lines that a grid has here. Chromium has more, but only a mistake needs them.
@@ -105,7 +105,7 @@ pub fn longhand(name: &str, input: &mut Parser) -> Option<Parsed<Set>> {
         "flex-grow" => share(input).map(Set::FlexGrow),
         "flex-shrink" => share(input).map(Set::FlexShrink),
         "flex-basis" => basis(input).map(Set::FlexBasis),
-        "order" => input.expect_integer().map(Set::Order).map_err(Into::into),
+        "order" => integer(input).map(Set::Order),
         "align-content" => content(input, false).map(Set::AlignContent),
         "justify-content" => content(input, true).map(Set::JustifyContent),
         "align-items" => items(input, false).map(Set::AlignItems),
@@ -124,6 +124,58 @@ pub fn longhand(name: &str, input: &mut Parser) -> Option<Parsed<Set>> {
         "grid-row-end" => line(input).map(Set::GridRowEnd),
         "grid-column-start" => line(input).map(Set::GridColumnStart),
         "grid-column-end" => line(input).map(Set::GridColumnEnd),
+        "box-orient" => word(input, |word| match word {
+            "horizontal" | "inline-axis" => Some(FlexDirection::Row),
+            "vertical" | "block-axis" => Some(FlexDirection::Column),
+            _ => None,
+        })
+        .map(Set::BoxOrient),
+        "box-direction" => word(input, |word| match word {
+            "normal" => Some(false),
+            "reverse" => Some(true),
+            _ => None,
+        })
+        .map(Set::BoxDirection),
+        "box-pack" => word(input, |word| {
+            let keyword = match word {
+                "start" | "flex-start" => AlignContentKeyword::Start,
+                "end" | "flex-end" => AlignContentKeyword::End,
+                "center" => AlignContentKeyword::Center,
+                "justify" => AlignContentKeyword::SpaceBetween,
+                _ => return None,
+            };
+            Some(AlignContent {
+                keyword,
+                safety: AlignmentSafety::Default,
+            })
+        })
+        .map(Set::JustifyContent),
+        "box-align" => word(input, |word| {
+            let keyword = match word {
+                "start" | "flex-start" => AlignItemsKeyword::Start,
+                "end" | "flex-end" => AlignItemsKeyword::End,
+                "center" => AlignItemsKeyword::Center,
+                "baseline" => AlignItemsKeyword::Baseline,
+                "stretch" => AlignItemsKeyword::Stretch,
+                _ => return None,
+            };
+            Some(AlignItems {
+                keyword,
+                safety: AlignmentSafety::Default,
+            })
+        })
+        .map(Set::AlignItems),
+        "box-flex" => share(input).map(Set::FlexGrow),
+        "box-ordinal-group" => {
+            let at = match integer(input) {
+                Ok(at) => at,
+                Err(error) => return Some(Err(error)),
+            };
+            if at < 1 {
+                return Some(Err(input.new_error_for_next_token()));
+            }
+            Ok(Set::Order(at - 1))
+        }
         _ => return None,
     })
 }
@@ -427,7 +479,7 @@ fn line(input: &mut Parser) -> Parsed<GridPlacement<String>> {
         if !spans && input.try_parse(is_span).is_ok() {
             spans = true;
         } else if count.is_none()
-            && let Ok(number) = input.try_parse(|input| input.expect_integer())
+            && let Ok(number) = input.try_parse(integer)
         {
             count = Some(number.clamp(-MAX_LINES, MAX_LINES));
         } else if named.is_none()
@@ -564,7 +616,7 @@ fn names(input: &mut Parser, all: &mut Vec<String>) -> Parsed<()> {
 }
 
 fn repeat(input: &mut Parser) -> Parsed<Part> {
-    let count = match input.try_parse(|input| input.expect_integer()) {
+    let count = match input.try_parse(integer) {
         Ok(count) if count > 0 => {
             // It fits, see `MAX_LINES`.
             RepetitionCount::Count(u16::try_from(count.min(MAX_LINES)).unwrap_or(1))

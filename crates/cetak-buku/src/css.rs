@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::str::FromStr;
+use std::sync::{Mutex, PoisonError};
 
 use cssparser::color::{parse_hash_color, parse_named_color};
 use cssparser::{
@@ -19,7 +20,7 @@ use crate::calc::{self, Calc, Term};
 use crate::doc::{Document, Element};
 use crate::style::{
     Auto, BOLDER, BasicShape, BgBox, BgImage, BgSize, BlendMode, BorderStyle, BoxDecorationBreak,
-    BoxReflect, BoxSizing, Break, Caps, CaptionSide, Case, Clear, ClipPath, Collapse, Color,
+    BoxReflect, BoxSizing, Break, Caps, CaptionSide, Case, Clear, Clip, ClipPath, Collapse, Color,
     ContainerType, Counters, Display, Emphasis, FilterOp, Float, FontFeatures, FontKerning,
     FontStyle, FontUnit, FontVariations, Gradient, GradientKind, HangingPunctuation, Hyphens,
     ImageSide, ImageSlice, LIGHTER, Layers, Length, LineBreak, LineHeight, LineStyle, ListPlace,
@@ -39,8 +40,6 @@ const UNSUPPORTED: &[(&str, &[&str])] = &[
     ("animation", &["none"]),
     ("animation-name", &["none"]),
     ("backdrop-filter", &["none"]),
-    ("clip", &["auto"]),
-    ("empty-cells", &["show"]),
     ("offset-path", &["none"]),
     ("perspective", &["none"]),
     ("text-wrap", &["wrap", "auto"]),
@@ -62,7 +61,13 @@ const PREFIXED: &[&str] = &[
     "border-radius",
     "border-top-left-radius",
     "border-top-right-radius",
+    "box-align",
     "box-decoration-break",
+    "box-direction",
+    "box-flex",
+    "box-ordinal-group",
+    "box-orient",
+    "box-pack",
     "box-reflect",
     "box-shadow",
     "box-sizing",
@@ -182,6 +187,15 @@ pub struct Rule {
     pub layer: u32,
     /// Enclosing `@container` queries, outermost first.
     pub containers: Vec<(Option<String>, String)>,
+    /// Enclosing `@scope` blocks, outermost first.
+    pub scopes: Vec<Scope>,
+}
+
+/// One `@scope` block: its roots and, when there is a limit, where it ends.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Scope {
+    pub start: Vec<Selector>,
+    pub end: Option<Vec<Selector>>,
 }
 
 /// A font that a book has.
@@ -211,6 +225,28 @@ pub enum Item {
     Unsupported(String),
 }
 
+fn scope_prelude(input: &mut Parser) -> Parsed<Scope> {
+    input.skip_whitespace();
+    let start = input
+        .try_parse(|input| {
+            input.expect_parenthesis_block()?;
+            input.parse_nested_block(|input| input.parse_comma_separated(selector))
+        })
+        .unwrap_or_default();
+    input.skip_whitespace();
+    let end = input.try_parse(|input| {
+        input.expect_ident_matching("to")?;
+        input.skip_whitespace();
+        input.expect_parenthesis_block()?;
+        input.parse_nested_block(|input| input.parse_comma_separated(selector))
+    });
+    input.expect_exhausted()?;
+    Ok(Scope {
+        start,
+        end: end.ok(),
+    })
+}
+
 /// Reads a style sheet for a page that is `view` large.
 pub fn sheet(text: &str, base: &str, view: (f64, f64)) -> Vec<Item> {
     let mut layers = Vec::new();
@@ -227,6 +263,7 @@ pub fn sheet_in(text: &str, base: &str, view: (f64, f64), layers: &mut Vec<Strin
         layer_prefix: Vec::new(),
         current_layer: u32::MAX,
         containers: Vec::new(),
+        scopes: Vec::new(),
     };
     let mut input = Parser::new(text);
     for _ in StyleSheetParser::new(&mut input, &mut reader) {}
@@ -257,6 +294,7 @@ struct Reader<'a> {
     layer_prefix: Vec<String>,
     current_layer: u32,
     containers: Vec<(Option<String>, String)>,
+    scopes: Vec<Scope>,
 }
 
 impl Reader<'_> {
@@ -284,6 +322,7 @@ enum At {
     LayerDecl(Vec<String>),
     LayerBlock(Option<String>),
     Font,
+    Scope(Scope),
     Ignored,
     Unsupported(String),
 }
@@ -329,10 +368,7 @@ impl<'i> AtRuleParser<'i> for Reader<'_> {
                 rest(input);
                 At::Ignored
             }
-            "scope" => {
-                rest(input);
-                At::Unsupported(name)
-            }
+            "scope" => At::Scope(scope_prelude(input)?),
             _ => return Err(input.new_error_for_next_token()),
         })
     }
@@ -358,6 +394,11 @@ impl<'i> AtRuleParser<'i> for Reader<'_> {
                 self.containers.push((name, query));
                 for _ in StyleSheetParser::new(input, self) {}
                 self.containers.pop();
+            }
+            At::Scope(scope) => {
+                self.scopes.push(scope);
+                for _ in StyleSheetParser::new(input, self) {}
+                self.scopes.pop();
             }
             At::LayerBlock(name) => {
                 let anon = name.unwrap_or_else(|| format!("<anon:{}>", self.layers.len()));
@@ -429,6 +470,7 @@ impl<'i> QualifiedRuleParser<'i> for Reader<'_> {
             view: self.view,
             layer: self.current_layer,
             containers: &self.containers,
+            scopes: self.scopes.clone(),
             items: &mut self.items,
             depth: 0,
             pending: Vec::new(),
@@ -446,6 +488,7 @@ struct Nest<'a> {
     view: (f64, f64),
     layer: u32,
     containers: &'a [(Option<String>, String)],
+    scopes: Vec<Scope>,
     items: &'a mut Vec<Item>,
     depth: usize,
     pending: Vec<Declaration>,
@@ -461,6 +504,7 @@ impl Nest<'_> {
         &mut self,
         parent: Rc<[Selector]>,
         containers: &[(Option<String>, String)],
+        scopes: Vec<Scope>,
         input: &mut Parser,
     ) {
         let mut nested = Nest {
@@ -469,6 +513,7 @@ impl Nest<'_> {
             view: self.view,
             layer: self.layer,
             containers,
+            scopes,
             items: self.items,
             depth: self.depth + 1,
             pending: Vec::new(),
@@ -484,6 +529,7 @@ impl Nest<'_> {
                 origin: 1,
                 layer: self.layer,
                 containers: self.containers.to_vec(),
+                scopes: self.scopes.clone(),
             }));
         }
     }
@@ -525,7 +571,8 @@ impl<'i> QualifiedRuleParser<'i> for Nest<'_> {
         input: &mut Parser<'i>,
     ) -> Parsed<()> {
         self.flush();
-        self.recurse(Rc::from(selectors), self.containers, input);
+        let scopes = self.scopes.clone();
+        self.recurse(Rc::from(selectors), self.containers, scopes, input);
         Ok(())
     }
 }
@@ -544,10 +591,11 @@ impl<'i> AtRuleParser<'i> for Nest<'_> {
                 let (name, query) = container_prelude(input)?;
                 At::Container(name, query)
             }
-            "layer" | "scope" => {
+            "layer" => {
                 rest(input);
                 At::Unsupported(name)
             }
+            "scope" => At::Scope(scope_prelude(input)?),
             _ => return Err(input.new_error_for_next_token()),
         })
     }
@@ -563,13 +611,22 @@ impl<'i> AtRuleParser<'i> for Nest<'_> {
         match prelude {
             At::Media(true) | At::Supports(true) => {
                 self.flush();
-                self.recurse(Rc::clone(&self.parent), self.containers, input);
+                let scopes = self.scopes.clone();
+                self.recurse(Rc::clone(&self.parent), self.containers, scopes, input);
             }
             At::Container(name, query) => {
                 self.flush();
                 let mut nested = self.containers.to_vec();
                 nested.push((name, query));
-                self.recurse(Rc::clone(&self.parent), &nested, input);
+                let scopes = self.scopes.clone();
+                self.recurse(Rc::clone(&self.parent), &nested, scopes, input);
+            }
+            At::Scope(scope) => {
+                self.flush();
+                let containers = self.containers.to_vec();
+                let mut scopes = self.scopes.clone();
+                scopes.push(scope);
+                self.recurse(Rc::clone(&self.parent), &containers, scopes, input);
             }
             At::Unsupported(name) => {
                 rest(input);
@@ -1211,49 +1268,12 @@ fn later(name: &str, text: &str) -> Option<Action> {
     let functions = [
         // Such as `rgb(from red r g b)`.
         "(from ",
-        // These only take numbers and angles so far.
-        "abs(",
-        "hypot(",
-        "mod(",
-        "rem(",
-        "round(",
-        "sign(",
-        "tan2(",
         "gradient(",
         "matrix3d(",
         "perspective(",
         "url(",
     ];
-    // The other color is only known for an element.
-    let is_mixed = ["color-mix(", "contrast-color(", "light-dark("];
-    let is_mixed = is_mixed.iter().any(|one| lower.contains(one)) && lower.contains("currentcolor");
-    if is_mixed || functions.iter().any(|one| lower.contains(one)) {
-        return unsupported();
-    }
-    // The same as for lengths, but not read there yet.
-    let is_number = matches!(
-        name,
-        "font-weight"
-            | "column-count"
-            | "order"
-            | "orphans"
-            | "rotate"
-            | "scale"
-            | "transform"
-            | "translate"
-            | "widows"
-            | "z-index"
-    ) || name.starts_with("counter-")
-        || ["grid-row", "grid-column", "grid-area"]
-            .iter()
-            .any(|one| name.starts_with(one))
-        || name.ends_with("color")
-        || lower.contains("rgb");
-    if is_number
-        && ["calc(", "clamp(", "max(", "min("]
-            .iter()
-            .any(|one| lower.contains(one))
-    {
+    if functions.iter().any(|one| lower.contains(one)) {
         return unsupported();
     }
     let mut words = lower.split_ascii_whitespace();
@@ -1285,7 +1305,6 @@ fn later(name: &str, text: &str) -> Option<Action> {
         "grid" | "grid-template" | "grid-template-columns" | "grid-template-rows" => {
             has(&["masonry", "subgrid"])
         }
-        "font" => has(&["caption", "icon", "menu", "status-bar"]),
         "font-variant" | "font-variant-caps" => words.next().is_some(),
         "transform-origin" => words.count() == 3,
         "clip-path" => {
@@ -2125,6 +2144,11 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
             Set::BorderSpacing([across, input.try_parse(not_negative).unwrap_or(across)])
         }
         "caption-side" => Set::CaptionSide(word(input, CaptionSide::parse)?),
+        "empty-cells" => Set::EmptyCells(word(input, |word| match word {
+            "show" => Some(true),
+            "hide" => Some(false),
+            _ => None,
+        })?),
         "table-layout" => Set::TableLayout(word(input, TableLayout::parse)?),
         "content" => Set::Content(content(input, base)?),
         "counter-reset" => Set::CounterReset(counters(input, 0)?),
@@ -2141,7 +2165,7 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
         "right" => Set::Right(auto(input)?),
         "bottom" => Set::Bottom(auto(input)?),
         "left" => Set::Left(auto(input)?),
-        "z-index" => Set::ZIndex(match input.try_parse(|input| input.expect_integer()) {
+        "z-index" => Set::ZIndex(match input.try_parse(integer) {
             Ok(number) => Some(number),
             Err(_) => {
                 input.expect_ident_matching("auto")?;
@@ -2291,6 +2315,7 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
             }
         }
         "clip-path" => Set::ClipPath(clip_path(input, base)?),
+        "clip" => Set::Clip(clip(input)?),
         "isolation" => Set::Isolation(word(input, |word| match word {
             "auto" => Some(false),
             "isolate" => Some(true),
@@ -2325,10 +2350,10 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
                 if !function.eq_ignore_ascii_case("add") {
                     return Err(input.new_error_for_next_token());
                 }
-                let value = input.parse_nested_block(|input| Ok(input.expect_integer()?))?;
+                let value = input.parse_nested_block(integer)?;
                 Set::MathDepth(Some(MathDepth::Add(value)))
             } else {
-                Set::MathDepth(Some(MathDepth::Value(input.expect_integer()?)))
+                Set::MathDepth(Some(MathDepth::Value(integer(input)?)))
             }
         }
         "transform" => Set::Transform(transform(input)?),
@@ -2461,7 +2486,7 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
         "ruby-overhang" => Set::RubyOverhang(word(input, RubyOverhang::parse)?),
         "initial-letter" => Set::InitialLetter(initial_letter(input)?),
         "orphans" | "widows" => {
-            let lines = input.expect_integer()?;
+            let lines = integer(input)?;
             if lines < 1 {
                 return Err(input.new_error_for_next_token());
             }
@@ -2482,10 +2507,17 @@ fn text_align(input: &mut Parser) -> Parsed<TextAlign> {
 
 fn display(input: &mut Parser) -> Parsed<Display> {
     let mut words = vec![word(input, |word| Some(word.to_owned()))?];
-    if input.is_exhausted()
-        && let Some(found) = Display::parse(words[0].strip_prefix("-webkit-").unwrap_or(&words[0]))
-    {
-        return Ok(found);
+    if input.is_exhausted() {
+        let plain = words[0].strip_prefix("-webkit-").unwrap_or(&words[0]);
+        if let Some(found) = Display::parse(plain) {
+            return Ok(found);
+        }
+        if plain == "box" {
+            return Ok(Display::Flex);
+        }
+        if plain == "inline-box" {
+            return Ok(Display::InlineFlex);
+        }
     }
     while !input.is_exhausted() {
         words.push(word(input, |word| Some(word.to_owned()))?);
@@ -2653,6 +2685,27 @@ pub fn number(input: &mut Parser) -> Parsed<f64> {
     Err(input.new_error_for_next_token())
 }
 
+pub fn integer(input: &mut Parser) -> Parsed<i32> {
+    let start = input.state();
+    if let Ok(value) = input.try_parse(|input| input.expect_integer()) {
+        return Ok(value);
+    }
+    input.reset(&start);
+    // A plain number with a fraction is not an integer; a calculation only rounds at the end.
+    if input.try_parse(|input| input.expect_number()).is_ok() {
+        input.reset(&start);
+        return Err(input.new_error_for_next_token());
+    }
+    input.reset(&start);
+    let value = number(input)?;
+    let rounded = value.round();
+    if rounded.is_finite() && rounded >= f64::from(i32::MIN) && rounded <= f64::from(i32::MAX) {
+        Ok(rounded as i32)
+    } else {
+        Err(input.new_error_for_next_token())
+    }
+}
+
 pub fn not_negative(input: &mut Parser) -> Parsed<Length> {
     let start = input.state();
     // The result of a function is only cut off.
@@ -2799,7 +2852,7 @@ fn font_feature_settings(input: &mut Parser) -> Parsed<FontFeatures> {
         {
             0
         } else {
-            let n = input.expect_integer()?;
+            let n = integer(input)?;
             if n < 0 {
                 return Err(input.new_error_for_next_token());
             }
@@ -2819,7 +2872,7 @@ fn font_variation_settings(input: &mut Parser) -> Parsed<FontVariations> {
     }
     let list = input.parse_comma_separated(|input| {
         let tag = opentype_tag(input)?;
-        let value = f64::from(input.expect_number()?);
+        let value = number(input)?;
         Ok((tag, value))
     })?;
     Ok(Rc::from(list))
@@ -2858,7 +2911,7 @@ fn font_size_adjust(input: &mut Parser) -> Parsed<Option<f64>> {
     {
         return Ok(None);
     }
-    let n = f64::from(input.expect_number()?);
+    let n = number(input)?;
     if n < 0.0 || !n.is_finite() {
         return Err(input.new_error_for_next_token());
     }
@@ -2886,7 +2939,7 @@ fn initial_letter(input: &mut Parser) -> Parsed<Option<(f64, i32)>> {
     {
         return Ok(None);
     }
-    let size = f64::from(input.expect_number()?);
+    let size = number(input)?;
     if size < 1.0 || !size.is_finite() {
         return Err(input.new_error_for_next_token());
     }
@@ -2901,7 +2954,7 @@ fn initial_letter(input: &mut Parser) -> Parsed<Option<(f64, i32)>> {
     {
         1
     } else {
-        match input.try_parse(|input| input.expect_integer()) {
+        match input.try_parse(integer) {
             Ok(n) if n >= 1 => n,
             Ok(_) => return Err(input.new_error_for_next_token()),
             Err(_) => size.floor().max(1.0) as i32,
@@ -2929,9 +2982,9 @@ fn aspect_ratio(input: &mut Parser) -> Parsed<(Option<f64>, bool)> {
 }
 
 fn ratio_value(input: &mut Parser) -> Parsed<f64> {
-    let w = f64::from(input.expect_number()?);
+    let w = number(input)?;
     let h = if input.try_parse(|input| input.expect_delim('/')).is_ok() {
-        f64::from(input.expect_number()?)
+        number(input)?
     } else {
         1.0
     };
@@ -2983,7 +3036,7 @@ fn auto_or<T>(input: &mut Parser, read: impl Fn(&mut Parser) -> Parsed<T>) -> Pa
 }
 
 fn column_count(input: &mut Parser) -> Parsed<i32> {
-    match input.expect_integer()? {
+    match integer(input)? {
         count if count > 0 => Ok(count),
         _ => Err(input.new_error_for_next_token()),
     }
@@ -3000,6 +3053,335 @@ fn border_width(input: &mut Parser) -> Parsed<Length> {
         Ok(width) => Ok(width),
         Err(_) => not_negative(input),
     }
+}
+
+#[derive(Clone, Copy)]
+enum RelSource {
+    Fixed(DynamicColor),
+    Current,
+    Relative(u32),
+}
+
+#[derive(Clone)]
+enum Channel {
+    Source(usize),
+    Number(f64),
+    Percent(f64),
+    Calc(String),
+}
+
+#[derive(Clone, Copy)]
+enum RelativeMethod {
+    Srgb,
+    Hsl,
+    Hwb,
+    Lab,
+    Lch,
+    Oklab,
+    Oklch,
+    Color(ColorSpaceTag),
+}
+
+impl RelativeMethod {
+    fn tag(self) -> ColorSpaceTag {
+        match self {
+            Self::Srgb => ColorSpaceTag::Srgb,
+            Self::Hsl => ColorSpaceTag::Hsl,
+            Self::Hwb => ColorSpaceTag::Hwb,
+            Self::Lab => ColorSpaceTag::Lab,
+            Self::Lch => ColorSpaceTag::Lch,
+            Self::Oklab => ColorSpaceTag::Oklab,
+            Self::Oklch => ColorSpaceTag::Oklch,
+            Self::Color(tag) => tag,
+        }
+    }
+
+    fn names(self) -> [&'static str; 3] {
+        match self {
+            Self::Srgb => ["r", "g", "b"],
+            Self::Hsl => ["h", "s", "l"],
+            Self::Hwb => ["h", "w", "b"],
+            Self::Lab | Self::Oklab => ["l", "a", "b"],
+            Self::Lch | Self::Oklch => ["l", "c", "h"],
+            Self::Color(tag) => match tag {
+                ColorSpaceTag::XyzD50 | ColorSpaceTag::XyzD65 => ["x", "y", "z"],
+                ColorSpaceTag::Lab => ["l", "a", "b"],
+                ColorSpaceTag::Lch => ["l", "c", "h"],
+                ColorSpaceTag::Hsl => ["h", "s", "l"],
+                ColorSpaceTag::Hwb => ["h", "w", "b"],
+                _ => ["r", "g", "b"],
+            },
+        }
+    }
+}
+
+#[derive(Clone)]
+enum RelativeExpr {
+    Mix {
+        space: ColorSpaceTag,
+        hue: HueDirection,
+        first: RelSource,
+        second: RelSource,
+        weight: f32,
+        alpha: f32,
+    },
+    Channels {
+        method: RelativeMethod,
+        source: RelSource,
+        channels: [Channel; 3],
+        alpha: Option<Channel>,
+    },
+    Contrast {
+        source: RelSource,
+    },
+}
+
+static RELATIVES: Mutex<Vec<RelativeExpr>> = Mutex::new(Vec::new());
+
+fn relative(expr: RelativeExpr) -> Color {
+    let mut all = RELATIVES.lock().unwrap_or_else(PoisonError::into_inner);
+    all.push(expr);
+    Color::Relative((all.len() - 1) as u32)
+}
+
+/// Evaluates a relative color or `color-mix()` with `currentcolor` against the computed color.
+pub(crate) fn resolve_relative(id: u32, current: [u8; 4]) -> [u8; 4] {
+    let expr = RELATIVES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(id as usize)
+        .cloned();
+    let Some(expr) = expr else {
+        return [0; 4];
+    };
+    let source = |source: RelSource| -> DynamicColor {
+        match source {
+            RelSource::Fixed(color) => color,
+            RelSource::Current => DynamicColor::from_alpha_color(AlphaColor::<Srgb>::from_rgba8(
+                current[0], current[1], current[2], current[3],
+            )),
+            RelSource::Relative(id) => {
+                let rgba = resolve_relative(id, current);
+                DynamicColor::from_alpha_color(AlphaColor::<Srgb>::from_rgba8(
+                    rgba[0], rgba[1], rgba[2], rgba[3],
+                ))
+            }
+        }
+    };
+    match expr {
+        RelativeExpr::Mix {
+            space,
+            hue,
+            first,
+            second,
+            weight,
+            alpha,
+        } => {
+            let found = source(first)
+                .interpolate(source(second), space, hue)
+                .eval(weight)
+                .to_alpha_color::<Srgb>();
+            found.multiply_alpha(alpha).to_rgba8().to_u8_array()
+        }
+        RelativeExpr::Channels {
+            method,
+            source: from,
+            channels,
+            alpha,
+        } => {
+            let tag = method.tag();
+            let from = source(from).convert(tag);
+            let mut components = [0.0_f32; 4];
+            let unit = |index: usize, value: f64| -> f32 {
+                let value = value as f32;
+                match (method, index) {
+                    (RelativeMethod::Srgb, 0..=2) => value / 255.0,
+                    (RelativeMethod::Hsl | RelativeMethod::Hwb, 1 | 2) => value / 100.0,
+                    _ => value,
+                }
+            };
+            for (index, channel) in channels.iter().enumerate() {
+                components[index] = match channel {
+                    Channel::Source(index) => from.components[*index],
+                    Channel::Number(value) => unit(index, *value),
+                    Channel::Percent(value) => {
+                        let value = *value as f32;
+                        match (method, index) {
+                            (RelativeMethod::Hsl | RelativeMethod::Hwb, 0) => value * 360.0,
+                            _ => value,
+                        }
+                    }
+                    Channel::Calc(text) => {
+                        let value = eval_channel_calc(text, from, method, index).unwrap_or(0.0);
+                        unit(index, value)
+                    }
+                };
+            }
+            components[3] = match alpha {
+                None => from.components[3],
+                Some(Channel::Source(index)) => from.components[index],
+                Some(Channel::Number(value)) => value as f32,
+                Some(Channel::Percent(value)) => value as f32,
+                Some(Channel::Calc(text)) => {
+                    eval_channel_calc(&text, from, method, 3).unwrap_or(0.0) as f32
+                }
+            };
+            DynamicColor {
+                cs: tag,
+                flags: Default::default(),
+                components,
+            }
+            .to_alpha_color::<Srgb>()
+            .to_rgba8()
+            .to_u8_array()
+        }
+        RelativeExpr::Contrast { source: from } => {
+            let rgb = source(from).to_alpha_color::<Srgb>().to_rgba8();
+            let light = DynamicColor::from_alpha_color(AlphaColor::<Srgb>::from_rgba8(
+                rgb.r, rgb.g, rgb.b, rgb.a,
+            ))
+            .relative_luminance();
+            let (white, black) = (1.05 / (light + 0.05), (light + 0.05) / 0.05);
+            let one = if white >= black { 255 } else { 0 };
+            [one, one, one, 255]
+        }
+    }
+}
+
+fn eval_channel_calc(
+    text: &str,
+    source: DynamicColor,
+    method: RelativeMethod,
+    index: usize,
+) -> Option<f64> {
+    let names = method.names();
+    let value = |keyword: &str| -> Option<f64> {
+        if keyword.eq_ignore_ascii_case("alpha") {
+            return Some(f64::from(source.components[3]));
+        }
+        let at = names
+            .iter()
+            .position(|one| one.eq_ignore_ascii_case(keyword))?;
+        let component = f64::from(source.components[at]);
+        Some(match (method, at) {
+            (RelativeMethod::Srgb, 0..=2) => component * 255.0,
+            (RelativeMethod::Hsl | RelativeMethod::Hwb, 1 | 2) => component * 100.0,
+            _ => component,
+        })
+    };
+    let mut out = String::with_capacity(text.len() + 16);
+    let chars: Vec<char> = text.chars().collect();
+    let mut at = 0;
+    while at < chars.len() {
+        let one = chars[at];
+        if one.is_ascii_alphabetic() || one == '-' {
+            let start = at;
+            while at < chars.len()
+                && (chars[at].is_ascii_alphanumeric() || chars[at] == '-' || chars[at] == '_')
+            {
+                at += 1;
+            }
+            let word: String = chars[start..at].iter().collect();
+            if let Some(found) = value(&word) {
+                out.push_str(&format!("{found}"));
+            } else {
+                out.push_str(&word);
+            }
+        } else {
+            out.push(one);
+            at += 1;
+        }
+    }
+    let _ = index;
+    let mut parser = Parser::new(&out);
+    let name = parser.expect_function().ok()?.clone();
+    if !calc::is_function(&name) {
+        return None;
+    }
+    match calc::function(&name, &mut parser, 0).ok()? {
+        Term::Number(number) if number.is_finite() => Some(number),
+        _ => None,
+    }
+}
+
+fn color_source(input: &mut Parser) -> Parsed<RelSource> {
+    Ok(match color(input)? {
+        Color::Current => RelSource::Current,
+        Color::Rgba([r, g, b, a]) => RelSource::Fixed(DynamicColor::from_alpha_color(
+            AlphaColor::<Srgb>::from_rgba8(r, g, b, a),
+        )),
+        Color::Relative(id) => RelSource::Relative(id),
+    })
+}
+
+fn relative_channel(input: &mut Parser, method: RelativeMethod) -> Parsed<Channel> {
+    let token = input.next()?.clone();
+    let names = method.names();
+    match token {
+        Token::Ident(name) => {
+            if name.eq_ignore_ascii_case("none") {
+                Ok(Channel::Number(0.0))
+            } else if name.eq_ignore_ascii_case("alpha") {
+                Ok(Channel::Source(3))
+            } else if let Some(found) = names.iter().position(|one| one.eq_ignore_ascii_case(&name))
+            {
+                Ok(Channel::Source(found))
+            } else {
+                Err(input.new_error_for_next_token())
+            }
+        }
+        Token::Number { value, .. } => Ok(Channel::Number(f64::from(value))),
+        Token::Percentage { unit_value, .. } => Ok(Channel::Percent(f64::from(unit_value))),
+        Token::Function(name) if calc::is_function(&name) => {
+            let name = name.as_ref().to_owned();
+            let inner = input.parse_nested_block(|input| {
+                let start = input.position();
+                rest(input);
+                Ok::<_, ParseError<()>>(input.slice_from(start).trim().to_owned())
+            })?;
+            Ok(Channel::Calc(format!("{name}({inner})")))
+        }
+        _ => Err(input.new_error_for_next_token()),
+    }
+}
+
+fn relative_pass(input: &mut Parser, mut method: RelativeMethod) -> Parsed<Color> {
+    if let RelativeMethod::Color(_) = method {
+        let name = input.expect_ident_cloned()?;
+        let tag =
+            ColorSpaceTag::from_str(name.as_ref()).map_err(|_| input.new_error_for_next_token())?;
+        method = RelativeMethod::Color(tag);
+    }
+    let source = color_source(input)?;
+    let mut channels = [Channel::Source(0), Channel::Source(0), Channel::Source(0)];
+    for slot in &mut channels {
+        *slot = relative_channel(input, method)?;
+    }
+    let alpha = if input.try_parse(|input| input.expect_delim('/')).is_ok() {
+        Some(relative_channel(input, method)?)
+    } else {
+        None
+    };
+    input.expect_exhausted()?;
+    Ok(relative(RelativeExpr::Channels {
+        method,
+        source,
+        channels,
+        alpha,
+    }))
+}
+
+fn relative_space(name: &str) -> Option<RelativeMethod> {
+    Some(match name {
+        "srgb" | "rgb" => RelativeMethod::Srgb,
+        "hsl" => RelativeMethod::Hsl,
+        "hwb" => RelativeMethod::Hwb,
+        "lab" => RelativeMethod::Lab,
+        "lch" => RelativeMethod::Lch,
+        "oklab" => RelativeMethod::Oklab,
+        "oklch" => RelativeMethod::Oklch,
+        _ => return None,
+    })
 }
 
 fn color(input: &mut Parser) -> Parsed<Color> {
@@ -3027,6 +3409,12 @@ fn color(input: &mut Parser) -> Parsed<Color> {
             if name.eq_ignore_ascii_case("rgb") || name.eq_ignore_ascii_case("rgba") =>
         {
             input.parse_nested_block(|input| {
+                if input
+                    .try_parse(|input| input.expect_ident_matching("from"))
+                    .is_ok()
+                {
+                    return relative_pass(input, RelativeMethod::Srgb);
+                }
                 let mut color = [0, 0, 0, 255];
                 for side in &mut color[..3] {
                     let value = match *input.next()? {
@@ -3060,24 +3448,45 @@ fn color(input: &mut Parser) -> Parsed<Color> {
             }),
         Token::Function(name) if name.eq_ignore_ascii_case("contrast-color") => {
             input.parse_nested_block(|input| {
-                let light = f64::from(fixed(input)?.relative_luminance());
-                // How far white and black are from it, as the guidelines for the web measure that.
-                let (white, black) = (1.05 / (light + 0.05), (light + 0.05) / 0.05);
-                let one = if white >= black { 255 } else { 0 };
-                Ok(Color::Rgba([one, one, one, 255]))
+                let source = color_source(input)?;
+                match source {
+                    RelSource::Fixed(color) => {
+                        let light = f64::from(color.relative_luminance());
+                        // How far white and black are from it, as the guidelines for the web measure that.
+                        let (white, black) = (1.05 / (light + 0.05), (light + 0.05) / 0.05);
+                        let one = if white >= black { 255 } else { 0 };
+                        Ok(Color::Rgba([one, one, one, 255]))
+                    }
+                    source => Ok(relative(RelativeExpr::Contrast { source })),
+                }
             })
         }
         Token::Function(name) => {
+            let lower = name.to_ascii_lowercase();
             let known = [
                 "hsl", "hsla", "hwb", "lab", "lch", "oklab", "oklch", "color",
             ];
-            if !known.contains(&name.to_ascii_lowercase().as_str()) {
+            if !known.contains(&lower.as_str()) {
                 return Err(input.new_error_for_next_token());
             }
-            input.parse_nested_block(|input| {
+            let found = input.parse_nested_block(|input| {
+                if input
+                    .try_parse(|input| input.expect_ident_matching("from"))
+                    .is_ok()
+                {
+                    let method = if lower == "color" {
+                        RelativeMethod::Color(ColorSpaceTag::Srgb)
+                    } else {
+                        relative_space(lower.trim_end_matches('a')).unwrap_or(RelativeMethod::Srgb)
+                    };
+                    return Ok(Some(relative_pass(input, method)?));
+                }
                 rest(input);
-                Ok(())
+                Ok(None)
             })?;
+            if let Some(found) = found {
+                return Ok(found);
+            }
             let found = parse_color(&input.slice_from(start).to_ascii_lowercase());
             let found = found.map_err(|_| input.new_error_for_next_token())?;
             Ok(Color::Rgba(
@@ -3085,16 +3494,6 @@ fn color(input: &mut Parser) -> Parsed<Color> {
             ))
         }
         _ => Err(input.new_error_for_next_token()),
-    }
-}
-
-/// A color that is the same for each element.
-fn fixed(input: &mut Parser) -> Parsed<DynamicColor> {
-    match color(input)? {
-        Color::Rgba([r, g, b, a]) => Ok(DynamicColor::from_alpha_color(
-            AlphaColor::<Srgb>::from_rgba8(r, g, b, a),
-        )),
-        Color::Current => Err(input.new_error_for_next_token()),
     }
 }
 
@@ -3132,7 +3531,7 @@ fn mixed(input: &mut Parser) -> Parsed<Color> {
             _ => Err(input.new_error_for_next_token::<()>()),
         };
         let before = input.try_parse(part).ok();
-        let color = fixed(input)?;
+        let color = color_source(input)?;
         Ok::<_, ParseError<()>>((color, before.or_else(|| input.try_parse(part).ok())))
     };
     let (first, some) = one(input)?;
@@ -3148,11 +3547,22 @@ fn mixed(input: &mut Parser) -> Parsed<Color> {
     if all <= 0.0 {
         return Ok(Color::Rgba([0; 4]));
     }
-    let found = first.interpolate(second, space, hue).eval(other / all);
-    let found = found.to_alpha_color::<Srgb>();
-    // What is not there of either can be seen through.
-    let found = found.multiply_alpha(all.min(1.0));
-    Ok(Color::Rgba(found.to_rgba8().to_u8_array()))
+    let weight = other / all;
+    let alpha = all.min(1.0);
+    if let (RelSource::Fixed(first), RelSource::Fixed(second)) = (first, second) {
+        let found = first.interpolate(second, space, hue).eval(weight);
+        let found = found.to_alpha_color::<Srgb>();
+        let found = found.multiply_alpha(alpha);
+        return Ok(Color::Rgba(found.to_rgba8().to_u8_array()));
+    }
+    Ok(relative(RelativeExpr::Mix {
+        space,
+        hue,
+        first,
+        second,
+        weight,
+        alpha,
+    }))
 }
 
 fn content(input: &mut Parser, base: &str) -> Parsed<Option<Rc<[Say]>>> {
@@ -3250,7 +3660,7 @@ fn counters(input: &mut Parser, usual: i32) -> Parsed<Counters> {
     let mut all = Vec::new();
     while !input.is_exhausted() {
         let name = counter(input)?;
-        let number = input.try_parse(|input| input.expect_integer());
+        let number = input.try_parse(integer);
         all.push((name, number.unwrap_or(usual)));
     }
     match all.is_empty() {
@@ -3394,7 +3804,7 @@ fn absolute_weight(input: &mut Parser) -> Parsed<u16> {
     };
     match input.try_parse(|input| word(input, named)) {
         Ok(weight) => Ok(weight),
-        Err(_) => match input.expect_number()? {
+        Err(_) => match number(input)? {
             weight if (1.0..=1000.0).contains(&weight) => Ok(weight as u16),
             _ => Err(input.new_error_for_next_token()),
         },
@@ -3444,6 +3854,42 @@ fn line_height(input: &mut Parser) -> Parsed<LineHeight> {
 }
 
 fn font(input: &mut Parser) -> Parsed<Vec<Set>> {
+    let system = input.try_parse(|input| {
+        word(input, |word| {
+            matches!(
+                word,
+                "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
+            )
+            .then_some(())
+        })
+    });
+    if system.is_ok() {
+        input.expect_exhausted()?;
+        let family: Rc<[String]> = vec![
+            "Arial".to_owned(),
+            "Liberation Sans".to_owned(),
+            "Noto Sans".to_owned(),
+            "DejaVu Sans".to_owned(),
+        ]
+        .into();
+        return Ok(vec![
+            Set::FontStyle(FontStyle::Normal),
+            Set::Caps(Caps::Normal),
+            Set::FontVariantLigatures(Rc::new([])),
+            Set::FontVariantNumeric(Rc::new([])),
+            Set::FontVariantEastAsian(Rc::new([])),
+            Set::FontVariantPosition(Rc::new([])),
+            Set::FontWeight(400),
+            Set::FontFeatureSettings(Rc::new([])),
+            Set::FontVariationSettings(Rc::new([])),
+            Set::FontKerning(FontKerning::Auto),
+            Set::FontStretch(100.0),
+            Set::FontSizeAdjust(None),
+            Set::FontSize(px(crate::style::MEDIUM)),
+            Set::LineHeight(LineHeight::Normal),
+            Set::FontFamily(family),
+        ]);
+    }
     let (mut style, mut caps, mut bold) = (FontStyle::Normal, Caps::Normal, 400);
     let is_small = |word: &str| (word == "small-caps").then_some(Caps::Small);
     loop {
@@ -3547,7 +3993,7 @@ fn combine(input: &mut Parser) -> Parsed<TextCombine> {
     if found != TextCombine::Digits(2) || input.is_exhausted() {
         return Ok(found);
     }
-    match u8::try_from(input.expect_integer()?) {
+    match u8::try_from(integer(input)?) {
         Ok(most @ 2..=4) => Ok(TextCombine::Digits(most)),
         _ => Err(input.new_error_for_next_token()),
     }
@@ -4358,6 +4804,41 @@ fn mask_origin_box(input: &mut Parser) -> Parsed<BgBox> {
     }
 }
 
+fn clip(input: &mut Parser) -> Parsed<Clip> {
+    if input
+        .try_parse(|input| input.expect_ident_matching("auto"))
+        .is_ok()
+    {
+        return Ok([None; 4]);
+    }
+    input.expect_function_matching("rect")?;
+    input.parse_nested_block(|input| {
+        let mut sides = [None; 4];
+        for (at, side) in sides.iter_mut().enumerate() {
+            if at > 0 {
+                let _ = input.try_parse(|input| input.expect_comma());
+            }
+            if input
+                .try_parse(|input| input.expect_ident_matching("auto"))
+                .is_err()
+            {
+                let start = input.state();
+                if matches!(input.next(), Ok(cssparser::Token::Percentage { .. })) {
+                    return Err(input.new_error_for_next_token());
+                }
+                input.reset(&start);
+                let length = length(input)?;
+                if length.unit == Unit::Percent {
+                    return Err(input.new_error_for_next_token());
+                }
+                *side = Some(length);
+            }
+        }
+        input.expect_exhausted()?;
+        Ok(sides)
+    })
+}
+
 fn clip_path(input: &mut Parser, base: &str) -> Parsed<Option<ClipPath>> {
     if is_none(input) {
         return Ok(None);
@@ -4918,16 +5399,46 @@ impl Selector {
         self.matches_from(document, at, 0, None, cache)
     }
 
+    /// Whether this selector matches `at` inside the `@scope` root `scope`.
+    pub fn matches_in_scope(
+        &self,
+        document: &Document,
+        at: usize,
+        scope: Option<usize>,
+        cache: &mut SelectorCache,
+    ) -> bool {
+        self.matches_from(document, at, 0, scope, cache)
+    }
+
+    /// Whether it has a `:scope` simple selector.
+    pub fn has_scope(&self) -> bool {
+        self.parts.iter().any(|(_, simple)| {
+            simple.iter().any(|one| match one {
+                Simple::Scope => true,
+                Simple::Not(all) | Simple::Is(all) | Simple::Where(all) | Simple::Has(all) => {
+                    all.iter().any(Self::has_scope)
+                }
+                _ => false,
+            })
+        })
+    }
+
+    /// Whether it is for a pseudo-element in this element inside a scope.
+    pub fn generates_in_scope(
+        &self,
+        document: &Document,
+        at: usize,
+        name: &str,
+        scope: Option<usize>,
+        cache: &mut SelectorCache,
+    ) -> bool {
+        self.is_for(name) && self.matches_from(document, at, 1, scope, cache)
+    }
+
     /// Whether it is for something with this name that is only in the style sheet.
     pub fn is_for(&self, name: &str) -> bool {
         let is_it = |one: &Simple| matches!(one, Simple::Generated(found) if *found == name);
         self.parts[0].1.iter().any(is_it)
-    }
-
-    /// Whether it is for that in this element.
-    pub fn generates(&self, document: &Document, at: usize, name: &str) -> bool {
-        let mut cache = SelectorCache::default();
-        self.is_for(name) && self.matches_from(document, at, 1, None, &mut cache)
     }
 
     fn matches_from(

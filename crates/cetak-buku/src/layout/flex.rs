@@ -144,6 +144,10 @@ fn container(calcs: &mut Vec<Length>, style: &Style, edges: &Edges) -> taffy::St
         height,
     };
     taffy::Style {
+        position: match style.is_positioned() {
+            true => taffy::Position::Relative,
+            false => taffy::Position::Static,
+        },
         min_size: sides(limit(style.min_height)),
         max_size: sides(limit(style.max_height)),
         gap: Size {
@@ -418,6 +422,8 @@ impl<'a> Layout<'a> {
         let items = tree.items;
 
         let (left, top) = (edges.left(), edges.top());
+        let is_grid = matches!(style.display, Display::Grid | Display::InlineGrid);
+        let content_height = f64::from(output.size.height);
         let mut out = Content {
             height: output.size.height.into(),
             ..Content::default()
@@ -435,11 +441,56 @@ impl<'a> Layout<'a> {
                 }
             };
             let (x, y) = (place(one.static_position.x), place(one.static_position.y));
+            let item_style = self.style(node);
+            let is_auto =
+                |line: &taffy::GridPlacement<String>| matches!(line, taffy::GridPlacement::Auto);
+            let lines = [
+                is_auto(&item_style.grid_row_start),
+                is_auto(&item_style.grid_row_end),
+                is_auto(&item_style.grid_column_start),
+                is_auto(&item_style.grid_column_end),
+            ];
+            let area = if is_grid && style.is_positioned() && !lines.iter().all(|&one| one) {
+                let across = one.static_position.x.area;
+                let down = one.static_position.y.area;
+                let pad_left = edges.border[3];
+                let pad_top = edges.border[0];
+                let pad_right = edges.border[3] + edges.padding[3] + width + edges.padding[1];
+                let pad_bottom =
+                    edges.border[0] + edges.padding[0] + content_height + edges.padding[2];
+                let (raw_start_x, raw_end_x) = (f64::from(across.start), f64::from(across.end));
+                let (raw_start_y, raw_end_y) = (f64::from(down.start), f64::from(down.end));
+                let start_x = if lines[2] {
+                    pad_left
+                } else {
+                    left + raw_start_x
+                };
+                let end_x = if lines[3] {
+                    pad_right
+                } else {
+                    left + raw_end_x
+                };
+                let start_y = if lines[0] { pad_top } else { top + raw_start_y };
+                let end_y = if lines[1] {
+                    pad_bottom
+                } else {
+                    top + raw_end_y
+                };
+                Some(Rect {
+                    x: start_x,
+                    y: start_y,
+                    width: end_x - start_x,
+                    height: end_y - start_y,
+                })
+            } else {
+                None
+            };
             out.free.push(Free {
                 node,
                 x: left + x.0,
                 y: top + y.0,
                 share: (x.1, y.1),
+                area,
             });
         }
         let mut all = Vec::new();
@@ -575,18 +626,16 @@ impl<'a> Layout<'a> {
             ..taffy::Style::default()
         };
         if style.is_out() {
-            let auto = taffy::GridPlacement::Auto;
-            let lines = [
-                &style.grid_row_start,
-                &style.grid_row_end,
-                &style.grid_column_start,
-                &style.grid_column_end,
-            ];
-            if is_grid && parent.is_positioned() && lines.into_iter().any(|line| *line != auto) {
-                return Err(self.unsupported(node, "an absolute position in an area of a `grid`"));
-            }
             let style = taffy::Style {
                 position: taffy::Position::Absolute,
+                grid_row: Line {
+                    start: style.grid_row_start.clone(),
+                    end: style.grid_row_end.clone(),
+                },
+                grid_column: Line {
+                    start: style.grid_column_start.clone(),
+                    end: style.grid_column_end.clone(),
+                },
                 ..placed
             };
             return Ok((style, None));

@@ -142,7 +142,7 @@ off), and the rest differ mostly where Chromium deviates from MathML Core, or ha
 ## what it found
 
 Updated on 2027-01-02, after looking for what was ignored or drawn wrong without a message, and with the later-list
-items. Of 462 pages, **375** match Chrome Headless Shell, **0** hang, **0** crash and **0** are refused. Of the 40
+items. Of 487 pages, **400** match Chrome Headless Shell, **0** hang, **0** crash and **0** are refused. Of the 40
 `extreme` pages, 36 are drawn, and `tile-tiny`, `border-image-thin`, `columns-in-columns` and `columns-low-empty` are
 refused. No page and no word of the readable sample books changed (every third document of them; one duplicated copy
 stays undrawn with the same refusal before and after), and the W3C book results are unchanged.
@@ -218,6 +218,13 @@ stays undrawn with the same refusal before and after), and the W3C book results 
   `margin-top`, clears inherited `text-indent` on `::first-letter`, and consumes `text-indent` once it moves an
   `initial-letter` float (`drop-ind` 0 px; Chrome 147 double-indents `il-ind` by `2em`); static `font-stretch` families
   (`ff-stretch` 0 px).
+- **Rare CSS:** `@scope` start/end/nested scopes (`scope-basic`, `scope-root`, `scope-to`, `scope-nested`); relative
+  colors and `currentcolor` in `color-mix()` (`color-rel`, `color-cur`); numeric `calc()` functions and stacking
+  (`calc-num`); old `-webkit-box` layout (`webkit-box`); `empty-cells: hide` (`empty-cells`); inside markers before a
+  block (`inside-marker`); `clip: rect()` on absolute boxes (`clip-*`); absolute grid items in grid areas and with
+  insets (`grid-abs-*`, `gridpad-*`); and system font keywords (`sys-font`). All 25 are within the comparison
+  threshold (at most 60 px and no word off); `calc-num`, `inside-marker` and `grid-abs-span` keep 29, 14 and 8 px
+  of antialiasing or rounding difference, and the rest are 0/0.
 - **Individual transforms, gradients, list styles, and effects:** `translate`, `rotate`, and `scale` (fixing the
   silent drop of `translate`; `tr-indiv` 0/0); `radial-gradient`, `conic-gradient` (rotated via `paint_transform` to
   avoid `vello_cpu`'s 0/2π seam clamp), `repeating-linear-gradient`, `repeating-radial-gradient`,
@@ -261,6 +268,8 @@ stays undrawn with the same refusal before and after), and the W3C book results 
 | Small-caps height/width differences (`fl2`, `fl-caps`, `ff-petite` 285 px, `ff-allsmall` 853 px). | `fl2`, `fl-caps`, `ff-petite`, `ff-allsmall` |
 | Ruby vertical headroom differs from Chrome 147 by ~6 px on `line-height: normal` paragraphs (`ru-*`, kept as-is to preserve the 99.7% real-novel match), `ru-v` obeys `ruby-overhang: none` while Chrome 147 ignores it (wrapping `字` to column 2), `ruby-position: inter-character` is unsupported in Chrome 147, and `ruby-merge` does not visually merge yet. | `ru-*`, `ru-v` |
 | `text-spacing-trim` differs where Chrome lacks full CSS Text 4 support (`trim-start`, `trim-both`, `space-first`). | `tr-*`, `trim-*` |
+| `@scope` does not use scope proximity when two scoped rules compete; source order and specificity decide instead. | |
+| Old `-webkit-box` details (for example its own intrinsic sizing or `box-lines`) can differ because it is mapped onto modern flex. | `webkit-box` |
 | `rel-inline` is off by +8.9 px (Chrome 147 anchors `right: 0` to `b`'s unshifted line-1 end instead of its `left: 10px`-shifted padding box), `sh-inline` has a 260 px shadow difference, and `marker` (`four`) is off by +1.0 px. | `rel-inline`, `sh-inline`, `marker` |
 | A `drop-shadow()` on a part of a text that has more than one line is over the line before, as each line is drawn on its own. | `in-lines` |
 | A background that goes on from one column to the next starts the height of the upper border too late in Chrome. | `col-box` |

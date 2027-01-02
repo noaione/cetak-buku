@@ -370,21 +370,21 @@ means that it is drawn, though it can still differ from Chromium as [what it fou
 
 | # | item | status | notes |
 | --- | --- | --- | --- |
-| 1 | colors made from another one with `from`, and `currentcolor` in `color-mix()` | refused | These forms of `color-mix()` are not drawn. |
-| 2 | `calc()` where only a number can be, and its larger functions | refused | Such as in `z-index`, and functions such as `abs()`, `hypot()`, `mod()`, `rem()`, `round()`, `sign()` and `tan2()`. |
+| 1 | colors made from another one with `from`, and `currentcolor` in `color-mix()` | done | Relative colors (`rgb(from ...)`, `hsl(from ...)`, `oklch(from ...)`, `color(from ...)` and the other CSS Color 4 spaces, with channel calculations) and `color-mix()`/`contrast-color()` with `currentcolor`, including inside `background` and borders. |
+| 2 | `calc()` where only a number can be, and its larger functions | done | Numbers and integers in every number property (such as `z-index`, `order`, `opacity`, `font-weight`, `counter-*`, grid lines and ratios), with `abs()`, `mod()`, `rem()`, `round()`, `hypot()`, `sign()` and `tan2()` for numbers, angles and lengths. |
 | 3 | string markers, extra counters and `<ol reversed>` | done | String `list-style-type: "<string>"`, `arabic-indic`, `persian`, `hebrew`, `armenian`, `georgian`, `cjk-ideographic` and `disclosure-*` counters, and `<ol reversed>`. |
 | 4 | `counter-reset: reversed()`, `@counter-style` and gradient markers | refused | `counter-reset: reversed()` and a gradient marker are refused with an error. The `@counter-style` rule itself is ignored, while a custom `list-style-type` that uses it is refused. |
-| 5 | `word-break: auto-phrase`, and system fonts by name | refused | `word-break: auto-phrase` and a system font by name, such as `font: caption`, `icon`, `menu` or `status-bar`, are refused. |
-| 6 | `-webkit-box` | refused | The older `flex`. |
-| 7 | `subgrid`, `masonry`, `last baseline`, `anchor-center` and absolute grid items | refused | `subgrid`, `masonry`, `last baseline` and `anchor-center` alignment are not supported in `flex` and `grid`, and neither is an absolute position in an area of a `grid`. |
-| 8 | 3D transforms that need a perspective, `zoom`, `clip` and `offset-path` | refused | `perspective`, `matrix3d()` with a perspective component, a three-value `transform-origin`, `zoom`, `clip` and `offset-path`. All other 3D transforms are done. |
-| 9 | `@scope` | refused | The at-rule is refused with an error. |
+| 5 | `word-break: auto-phrase`, and system fonts by name | partial | `font: caption`, `icon`, `menu`, `message-box`, `small-caption` and `status-bar` use the system sans font (Arial and its metric-compatible fallbacks, 16px normal), as Chrome Headless on macOS has them. `word-break: auto-phrase` is still refused. |
+| 6 | `-webkit-box` | done | `display: -webkit-box` and `-webkit-inline-box`, with the older `-webkit-box-orient`, `-webkit-box-direction`, `-webkit-box-pack`, `-webkit-box-align`, `-webkit-box-flex` and `-webkit-box-ordinal-group` properties mapped onto `flex`. The old flex algorithm is not implemented separately, so detailed intrinsic sizing of the oldest boxes can differ from Chrome. |
+| 7 | `subgrid`, `masonry`, `last baseline`, `anchor-center` and absolute grid items | partial | Absolute grid items are drawn in their grid area (including spanning lines, `auto` edges, padding/border and insets). `subgrid`, `masonry`, `last baseline` and `anchor-center` are still refused. |
+| 8 | 3D transforms that need a perspective, `zoom`, `clip` and `offset-path` | partial | `clip: rect()` for absolutely and fixed positioned boxes is done (percentages are invalid as in Chrome; combining `clip` with `clip-path` is refused with an error). `perspective`, `matrix3d()` with a perspective component, a three-value `transform-origin`, `zoom` and `offset-path` are still refused. All other 3D transforms are done. |
+| 9 | `@scope` | done | Scoped rules with root selector lists, bare scopes, `to` limits and nested `@scope`, including `:scope`. Scope proximity between competing scopes is not resolved; see `docs/comparing.md`. |
 | 10 | `backdrop-filter` | refused | Only `none` is accepted. |
-| 11 | `empty-cells: hide` | refused | `show` is the only accepted value. |
+| 11 | `empty-cells: hide` | done | In the separate borders model, empty cells do not paint their background or border while their space stays in the table. |
 | 12 | `revert-layer` | done | Rolls back the whole cascade layer, including important declarations and custom properties; `inherit`, `initial`, `unset` and `revert` also work. |
 | 13 | color and bitmap glyphs | refused | Colored or bitmap font glyphs, such as emoji fonts, are refused with an error. |
 | 14 | malformed table structures | refused | A table part that is not in a table, text next to cells, and something next to cells or columns are refused with an error. |
-| 15 | an inside list marker with no line | refused | An inside marker on a list item without a line is refused with an error. |
+| 15 | an inside list marker with no line | done | An inside marker on an item whose first child is a block gets its own line before the block, as in Chrome. Default symbolic markers also include Chrome’s 1em gap. |
 | 16 | flex or grid boxes more than 40 deep | refused | At most 40 of these boxes can be in each other, as each takes a lot of the stack. |
 
 ### 5. large, for other kinds of books

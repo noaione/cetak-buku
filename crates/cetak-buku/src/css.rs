@@ -145,6 +145,8 @@ pub enum Wide {
     Unset,
     /// What it is without the rules of the book.
     Revert,
+    /// What it is without the rules of its cascade layer.
+    RevertLayer,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1225,7 +1227,7 @@ fn later(name: &str, text: &str) -> Option<Action> {
     // The other color is only known for an element.
     let is_mixed = ["color-mix(", "contrast-color(", "light-dark("];
     let is_mixed = is_mixed.iter().any(|one| lower.contains(one)) && lower.contains("currentcolor");
-    if is_mixed || functions.iter().any(|one| lower.contains(one)) || lower.starts_with("revert") {
+    if is_mixed || functions.iter().any(|one| lower.contains(one)) {
         return unsupported();
     }
     // The same as for lengths, but not read there yet.
@@ -1444,6 +1446,7 @@ fn value(name: &str, input: &mut Parser, base: &str) -> Parsed<Vec<(String, Acti
             "initial" => Wide::Initial,
             "unset" => Wide::Unset,
             "revert" => Wide::Revert,
+            "revert-layer" => Wide::RevertLayer,
             // Text only goes from the left to the right, so its start is the same everywhere.
             "match-parent" if name == "text-align" => Wide::Inherit,
             _ => return Err(input.new_error_for_next_token::<()>()),

@@ -1922,6 +1922,72 @@ fn a_rule_can_go_back_to_what_is_there_without_it() {
 }
 
 #[test]
+fn revert_layer_rolls_back_the_whole_layer() {
+    let page = "body { margin: 0 } div { width: 10px; height: 10px }";
+    let color = |css: &str, expected| {
+        check(&format!("{page} {css}"), "<div/>", &[(5, 5, expected)]);
+    };
+    color(
+        "@layer a, b; @layer a { div { background: blue } } \
+         @layer b { div { background: red; background: revert-layer } }",
+        BLUE,
+    );
+    color(
+        "@layer a, b; @layer a { div { background: blue } } \
+         @layer b { div { background: red !important; background: revert-layer !important } }",
+        BLUE,
+    );
+    color(
+        "@layer a, b; @layer a { div { background: blue } } \
+         @layer b { div { background: red; background: revert-layer !important } }",
+        BLUE,
+    );
+    color(
+        "@layer a, b; @layer a { div { background: blue; background: revert-layer } } \
+         @layer b { div { background: red } }",
+        RED,
+    );
+    color(
+        "@layer a { div { background: blue } } \
+         div { background: red; background: revert-layer }",
+        BLUE,
+    );
+    color(
+        "@layer a, b; @layer a { div { background: blue } } \
+         @layer b { div { background: revert-layer } } div { background: revert-layer }",
+        BLUE,
+    );
+    color(
+        "@layer a { div { background: red; background: revert-layer } }",
+        WHITE,
+    );
+    color(
+        "@layer a { div { background: blue } } div { background: red }",
+        RED,
+    );
+    check(
+        &format!("{page} @layer a {{ div {{ background: blue }} }}"),
+        "<div style=\"background: revert-layer\"/>",
+        &[(5, 5, BLUE)],
+    );
+    check(
+        &format!("{page} @layer a {{ div {{ background: blue }} }} div {{ background: lime }}"),
+        "<div style=\"background: red; background: revert-layer !important\"/>",
+        &[(5, 5, GREEN)],
+    );
+    color(
+        "@layer a, b; @layer a { div { --c: blue } } \
+         @layer b { div { --c: red; --c: revert-layer } } div { background: var(--c) }",
+        BLUE,
+    );
+    color(
+        "@layer a { div { --c: blue } } div { --c: red; --c: revert-layer; background: var(--c) }",
+        BLUE,
+    );
+    color("div { --c: revert-layer; background: var(--c) }", WHITE);
+}
+
+#[test]
 fn a_float_is_on_one_page() {
     // Ten lines of 10 fit on a page.
     let css = "i { float: left; width: 50px; height: 40px }";

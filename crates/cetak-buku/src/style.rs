@@ -1907,7 +1907,7 @@ impl Style {
                 let inherit = match wide {
                     Wide::Inherit => true,
                     Wide::Initial => false,
-                    Wide::Unset | Wide::Revert => property.is_inherited(),
+                    Wide::Unset | Wide::Revert | Wide::RevertLayer => property.is_inherited(),
                 };
                 self.copy(*property, if inherit { around } else { first });
             }
@@ -2375,8 +2375,16 @@ pub fn styles(
             }));
         }
         let all_own = own.iter();
-        found.extend(all_own.map(|one| ((one.important, 2, u32::MAX, (0, 0, 0), usize::MAX), one)));
+        found.extend(all_own.map(|one| {
+            // An inline important declaration is in the same layer, with the reversed order of layers.
+            let layer = if one.important { 0 } else { u32::MAX };
+            ((one.important, 2, layer, (0, 0, 0), usize::MAX), one)
+        }));
         found.sort_by_key(|(order, _)| *order);
+        let found = without_revert_layer(found, |(important, origin, layer, ..)| {
+            let layer = if important { u32::MAX - layer } else { layer };
+            (origin, layer)
+        });
         let named = found.iter().filter_map(|(_, one)| match &one.action {
             Action::Named(value) => Some((one.name.as_str(), value.as_str())),
             _ => None,
@@ -2387,6 +2395,10 @@ pub fn styles(
             .iter()
             .flat_map(|(order, all)| all.iter().map(|one| (*order, one)));
         let found: Vec<(_, &Declaration)> = found.collect();
+        let found = without_revert_layer(found, |(important, origin, layer, ..)| {
+            let layer = if important { u32::MAX - layer } else { layer };
+            (origin, layer)
+        });
 
         let mut style = around.inside();
         // It is only in the middle if nothing around it says where text is.
@@ -2658,6 +2670,56 @@ pub fn styles(
 }
 
 /// The declarations with the values that this element has for the names in them.
+/// Whether a declaration rolls its cascade layer back.
+fn is_revert_layer(declaration: &Declaration) -> bool {
+    matches!(declaration.action, Action::Wide(_, Wide::RevertLayer))
+        || (declaration.name.starts_with("--")
+            && matches!(&declaration.action, Action::Named(value) if value.eq_ignore_ascii_case("revert-layer")))
+}
+
+/// Removes `revert-layer` declarations, and the whole layer that each winning one belongs to.
+fn without_revert_layer<T: Copy>(
+    found: Vec<(T, &Declaration)>,
+    layer_of: impl Fn(T) -> (u8, u32),
+) -> Vec<(T, &Declaration)> {
+    let mut gone = vec![false; found.len()];
+    loop {
+        let mut winners: HashMap<&str, usize> = HashMap::new();
+        for (at, (_, declaration)) in found.iter().enumerate() {
+            if !gone[at] {
+                winners.insert(declaration.name.as_str(), at);
+            }
+        }
+        let mut changed = false;
+        for winner in winners.into_values() {
+            let (order, declaration) = found[winner];
+            if !is_revert_layer(declaration) {
+                continue;
+            }
+            let (origin, layer) = layer_of(order);
+            for (at, (other_order, other)) in found.iter().enumerate() {
+                if gone[at] || other.name != declaration.name {
+                    continue;
+                }
+                if layer_of(*other_order) == (origin, layer) {
+                    gone[at] = true;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    found
+        .into_iter()
+        .enumerate()
+        .filter_map(|(at, (order, declaration))| {
+            (!gone[at] && !is_revert_layer(declaration)).then_some((order, declaration))
+        })
+        .collect()
+}
+
 fn filled<'a, T: Copy>(
     found: &[(T, &'a Declaration)],
     variables: &Variables,
@@ -2805,6 +2867,10 @@ pub fn first_lines(
             continue;
         }
         found.sort_by_key(|(order, _)| *order);
+        found = without_revert_layer(found, |(important, origin, layer, ..)| {
+            let layer = if important { u32::MAX - layer } else { layer };
+            (origin, layer)
+        });
         let mut chain = Vec::new();
         let mut cur = Some(owner);
         while let Some(id) = cur {

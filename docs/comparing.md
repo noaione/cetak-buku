@@ -141,8 +141,8 @@ off), and the rest differ mostly where Chromium deviates from MathML Core, or ha
 
 ## what it found
 
-Updated on 2027-01-02, after looking for what was ignored or drawn wrong without a message, and with columns. Of 445
-pages, **361** match Chrome Headless Shell, **0** hang, **0** crash, and **1** is refused (`wm-table`). Of the 40 `extreme` pages, 36 are drawn, and
+Updated on 2027-01-02, after looking for what was ignored or drawn wrong without a message, and with columns. Of 446
+pages, **362** match Chrome Headless Shell, **0** hang, **0** crash, and **1** is refused (`wm-table`). Of the 40 `extreme` pages, 36 are drawn, and
 `tile-tiny`, `border-image-thin`, `columns-in-columns` and `columns-low-empty` are refused. No page and no word of the
 readable sample books changed (every third document of them; one duplicated copy stays undrawn with the same refusal
 before and after), and the W3C book results are unchanged.

@@ -374,7 +374,7 @@ means that it is drawn, though it can still differ from Chromium as [what it fou
 | 9 | `@scope` | refused | The at-rule is refused with an error. |
 | 10 | `backdrop-filter` | refused | Only `none` is accepted. |
 | 11 | `empty-cells: hide` | refused | `show` is the only accepted value. |
-| 12 | `revert-layer` | refused | The CSS-wide keyword is refused with an error; `inherit`, `initial`, `unset` and `revert` work. |
+| 12 | `revert-layer` | done | Rolls back the whole cascade layer, including important declarations and custom properties; `inherit`, `initial`, `unset` and `revert` also work. |
 | 13 | color and bitmap glyphs | refused | Colored or bitmap font glyphs, such as emoji fonts, are refused with an error. |
 | 14 | malformed table structures | refused | A table part that is not in a table, text next to cells, and something next to cells or columns are refused with an error. |
 | 15 | an inside list marker with no line | refused | An inside marker on a list item without a line is refused with an error. |

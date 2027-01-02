@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use crate::families::{JAPANESE, KOREAN, SIMPLIFIED, TRADITIONAL, of_language};
@@ -12,8 +12,12 @@ use harfrust::font::glyph::outline::{DrawMemory, DrawOptions, PathSink};
 use harfrust::font::metrics::LineBox;
 use harfrust::font::variation::Variation;
 use harfrust::{Buffer, Direction, Feature, Font, GlyphId, ShapeOptions, ShaperFont, Tag, shape};
+use icu_properties::CodePointSetData;
+use icu_properties::props::Emoji;
+use read_fonts::model::glyph::bitmap::{BitmapSource, Origin, Pixels as FontPixels};
+use read_fonts::model::glyph::color::PaintSink;
 use usvg::{FontData, FontFamily, FontKey, FontResolver};
-use vello_cpu::kurbo::BezPath;
+use vello_cpu::kurbo::{Affine, BezPath};
 
 use crate::css::{FontFace, Source};
 use crate::style::{Caps, FontStyle, FontUnit, LineHeight, LineStyle, Property, Style, Thickness};
@@ -43,6 +47,17 @@ const SYMBOLS: &[&str] = &[
     "Arial Unicode MS",
 ];
 
+/// What has colored or bitmap characters, such as emoji.
+const EMOJI: &[&str] = &[
+    "Apple Color Emoji",
+    "Noto Color Emoji",
+    "Segoe UI Emoji",
+    "Segoe UI Symbol",
+    "Twemoji Mozilla",
+    "EmojiOne Color",
+    "Noto Emoji",
+];
+
 /// What stands for a kind of font, as in a browser. Those of Liberation have letters of the same width
 /// as the ones before them, for computers without those.
 const GENERIC: &[(&str, &[&str])] = &[
@@ -62,10 +77,47 @@ const MAX_FONT: u32 = 128 << 20;
 /// From here on a font is bold.
 const BOLD: u16 = 600;
 
+/// Where a bitmap glyph goes and how large it is, in its font's own pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct BitmapMetrics {
+    pub width: u32,
+    pub height: u32,
+    pub ppem_x: u16,
+    pub ppem_y: u16,
+    pub x_bearing: i32,
+    pub y_bearing: i32,
+    pub inner_x_bearing: i32,
+    pub inner_y_bearing: i32,
+    /// Whether the inner bearings are of the top left or bottom left corner.
+    pub top_left: bool,
+    pub units_per_em: u16,
+    pub mask: bool,
+}
+
+/// The pixels of a bitmap glyph, as its font stores them.
+pub enum BitmapPixels {
+    Png(Vec<u8>),
+    Rgba(Vec<u8>),
+    Mask(Vec<u8>),
+}
+
+pub struct BitmapGlyphData {
+    pub pixels: BitmapPixels,
+    pub metrics: BitmapMetrics,
+}
+
+static NEXT_FACE: AtomicUsize = AtomicUsize::new(1);
+
 /// A font at any size.
 #[derive(Clone)]
 pub struct Face {
     font: Font,
+    /// A number of its own, so that caches can tell two faces apart.
+    id: usize,
+    /// The font has a table of bitmaps, whatever the glyph.
+    has_bitmaps: bool,
+    /// The font has outlines of its own, so its monochrome bitmaps are hints only.
+    has_outlines: bool,
     /// Its number in the file.
     index: u32,
     /// For a font of the system.
@@ -184,7 +236,12 @@ impl Face {
             .as_ref()
             .map(|one| of(one.thickness.to_f64()));
         let x_height = metrics.x_height.map(|x| x.to_f64()).filter(|&x| x > 0.0);
+        let has_bitmaps = !font.bitmap_strikes().is_empty();
+        let has_outlines = !font.outline_glyphs().is_empty();
         Some(Self {
+            id: NEXT_FACE.fetch_add(1, Ordering::Relaxed),
+            has_bitmaps,
+            has_outlines,
             line: [
                 of(line.ascender.to_f64()),
                 -of(line.descender.to_f64()),
@@ -232,6 +289,7 @@ impl Face {
         };
         match found {
             Some(found) => Self {
+                id: self.id,
                 fake,
                 variations: all,
                 name: self.name.clone(),
@@ -287,12 +345,42 @@ impl Face {
     }
 
     pub fn metrics(&self, size: f64) -> Metrics {
+        if self.apple_emoji() {
+            let ascent = self.emoji_ascent(size);
+            let ratio = match self.line[0] {
+                0.0 => 0.3125,
+                one => self.line[1] / one,
+            };
+            let descent = ascent * ratio;
+            return Metrics {
+                ascent: ascent.round(),
+                descent: descent.round(),
+                gap: 0.0,
+                x_height: self.x_height * size,
+            };
+        }
         let [ascent, descent, gap] = self.line.map(|part| part * size);
         Metrics {
             ascent: ascent.round(),
             descent: descent.round(),
             gap: gap.max(0.0).round(),
             x_height: self.x_height * size,
+        }
+    }
+
+    /// Whether this is Apple's color emoji font, whose CoreText metrics grow differently at small sizes.
+    fn apple_emoji(&self) -> bool {
+        self.name.to_ascii_lowercase().contains("apple color emoji")
+    }
+
+    /// The ascent CoreText gives Apple's emoji at `size`: more than an em below 24 px.
+    fn emoji_ascent(&self, size: f64) -> f64 {
+        if size <= 16.0 {
+            size * 1.25
+        } else if size <= 24.0 {
+            12.0 + size * 0.5
+        } else {
+            size
         }
     }
 
@@ -378,6 +466,7 @@ impl Face {
         }
         match Self::new(self.font.instance_builder().variations(all.clone()).build()) {
             Some(found) => Arc::new(Self {
+                id: self.id,
                 fake: self.fake,
                 variations: all,
                 name: self.name.clone(),
@@ -491,6 +580,17 @@ impl Face {
         shape(&ShaperFont::new(&self.font), &mut buffer, options)
             .map_err(|error| PaintError::Text(format!("cannot place `{text}`: {error}")))?;
         let times = size / f64::from(self.font.metrics().units_per_em);
+        let emoji_times = match self.apple_emoji() {
+            true => self.emoji_ascent(size) / f64::from(self.font.metrics().units_per_em),
+            false => times,
+        };
+        let advance = |raw: i32| {
+            let raw = f64::from(raw);
+            match self.apple_emoji() {
+                true => (raw * emoji_times).round(),
+                false => raw * times,
+            }
+        };
         let infos = buffer.glyph_infos().iter();
         let all = infos
             .zip(buffer.glyph_positions())
@@ -499,8 +599,8 @@ impl Face {
                 x: f64::from(place.x_offset) * times,
                 y: f64::from(place.y_offset) * times,
                 advance: match down {
-                    true => -f64::from(place.y_advance) * times,
-                    false => f64::from(place.x_advance) * times,
+                    true => -advance(place.y_advance),
+                    false => advance(place.x_advance),
                 },
                 at: info.cluster as usize,
             });
@@ -557,12 +657,177 @@ impl Face {
         let _ = outline.draw(&DrawOptions::new(), DrawMemory::default(), &mut pen);
     }
 
-    /// Whether a glyph has colors or is an image, such as an emoji.
-    pub fn is_drawing(&self, glyph: u32) -> bool {
-        let glyph = GlyphId::new(glyph);
-        self.font.color_glyphs().get(glyph).is_some()
-            || self.font.bitmap_strikes().iter().next().is_some()
-                && self.font.outline_glyphs().get(glyph).is_none()
+    /// Where the font's design grid is in the text: its baseline at `(x, y)`, `size` pixels to the em.
+    pub(crate) fn glyph_place(&self, size: f64, (x, y): (f64, f64), stand: Stand) -> Affine {
+        let times = size / f64::from(self.font.metrics().units_per_em);
+        let slant = if self.fake.slanted { SLANT } else { 0.0 };
+        let (a, b, c, d) = match stand {
+            Stand::Along => (times, 0.0, times * slant, -times),
+            Stand::Upright(turn) => (0.0, -times * turn, -times, -times * slant * turn),
+        };
+        Affine::new([a, b, c, d, x, y])
+    }
+
+    /// A number that tells this face from the others.
+    pub(crate) fn id(&self) -> usize {
+        self.id
+    }
+
+    /// Whether this font stores bitmaps.
+    pub(crate) fn has_bitmaps(&self) -> bool {
+        self.has_bitmaps
+    }
+
+    /// Whether a glyph is stored as a color painting, such as the layers of COLR.
+    pub fn is_color(&self, glyph: u32) -> bool {
+        self.font.color_glyphs().get(GlyphId::new(glyph)).is_some()
+    }
+
+    /// The bitmap of a glyph, from the largest strike the font has.
+    pub fn bitmap_glyph(&self, glyph: u32) -> Option<BitmapGlyphData> {
+        if !self.has_bitmaps {
+            return None;
+        }
+        let strikes = self.font.bitmap_strikes();
+        let source = strikes.source();
+        // Monochrome bitmaps of a font with outlines are hints: browsers draw
+        // the outlines and leave the bitmaps to a caller that wants them.
+        if source == Some(BitmapSource::Ebdt) && self.has_outlines {
+            return None;
+        }
+        let bitmap = strikes.select_bitmap(GlyphId::new(glyph), None)?;
+        let mask = matches!(bitmap.pixels(), FontPixels::Mask(_));
+        let pixels = match bitmap.pixels() {
+            FontPixels::Png(data) => BitmapPixels::Png(data.to_vec()),
+            FontPixels::Bgra(bgra) => {
+                let mut data = Vec::with_capacity(bgra.data().len());
+                for pixel in bgra.data().as_chunks::<4>().0 {
+                    let (b, g, r, a) = (pixel[0], pixel[1], pixel[2], pixel[3]);
+                    let plain = |value: u8| {
+                        if a == 0 {
+                            0
+                        } else {
+                            ((u16::from(value) * 255 + u16::from(a) / 2) / u16::from(a)).min(255)
+                                as u8
+                        }
+                    };
+                    data.extend([plain(r), plain(g), plain(b), a]);
+                }
+                BitmapPixels::Rgba(data)
+            }
+            FontPixels::Mask(mask) => {
+                let total = usize::try_from(bitmap.width())
+                    .ok()?
+                    .checked_mul(usize::try_from(bitmap.height()).ok()?)?;
+                let mut alpha = vec![0u8; total];
+                if !mask.decode_into(&mut alpha) {
+                    return None;
+                }
+                BitmapPixels::Mask(alpha)
+            }
+        };
+        let mut y_bearing = bitmap.y_bearing();
+        // CoreText hangs Apple's emoji an eighth of an em below the baseline, and
+        // Chrome on macOS takes it from there, though the font does not say so.
+        if source == Some(BitmapSource::Sbix)
+            && self.apple_emoji()
+            && bitmap.inner_x_bearing() == 0
+            && bitmap.inner_y_bearing() == 0
+        {
+            y_bearing -= i32::from(self.font.units_per_em() / 8);
+        }
+        Some(BitmapGlyphData {
+            pixels,
+            metrics: BitmapMetrics {
+                width: bitmap.width(),
+                height: bitmap.height(),
+                ppem_x: bitmap.ppem_x(),
+                ppem_y: bitmap.ppem_y(),
+                x_bearing: bitmap.x_bearing(),
+                y_bearing,
+                inner_x_bearing: bitmap.inner_x_bearing(),
+                inner_y_bearing: bitmap.inner_y_bearing(),
+                top_left: matches!(bitmap.origin(), Origin::TopLeft),
+                units_per_em: self.font.units_per_em(),
+                mask,
+            },
+        })
+    }
+
+    /// Paints a color glyph, if it has one, into `sink`.
+    pub fn paint_color(&self, glyph: u32, sink: &mut impl PaintSink) -> Result<bool, String> {
+        let Some(color) = self.font.color_glyphs().get(GlyphId::new(glyph)) else {
+            return Ok(false);
+        };
+        color
+            .paint(sink)
+            .map(|()| true)
+            .map_err(|error| format!("{error:?}"))
+    }
+
+    /// The default palette of a color font, when it has one.
+    pub fn palette(&self) -> Vec<[u8; 4]> {
+        self.font
+            .palettes()
+            .get(0)
+            .map(|palette| {
+                palette
+                    .colors()
+                    .iter()
+                    .map(|one| [one.red, one.green, one.blue, one.alpha])
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The outline of a glyph in font units, with y up.
+    pub fn outline_units(&self, glyph: u32) -> Option<BezPath> {
+        let outline = self.font.outline_glyphs().get(GlyphId::new(glyph))?;
+        let mut path = BezPath::new();
+        let mut pen = RawPen(&mut path);
+        let _ = outline.draw(&DrawOptions::new(), DrawMemory::default(), &mut pen);
+        Some(path)
+    }
+
+    /// The bounds of what a color glyph paints, in font units.
+    pub fn color_bounds(&self, glyph: u32) -> Option<[f32; 4]> {
+        let color = self.font.color_glyphs().get(GlyphId::new(glyph))?;
+        let extents = color.extents().ok()?;
+        Some([
+            extents.x_bearing,
+            extents.y_bearing,
+            extents.width,
+            extents.height,
+        ])
+    }
+}
+
+struct RawPen<'a>(&'a mut BezPath);
+
+impl PathSink for RawPen<'_> {
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.0.move_to((f64::from(x), f64::from(y)));
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        self.0.line_to((f64::from(x), f64::from(y)));
+    }
+
+    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
+        self.0
+            .quad_to((f64::from(cx), f64::from(cy)), (f64::from(x), f64::from(y)));
+    }
+
+    fn curve_to(&mut self, ax: f32, ay: f32, bx: f32, by: f32, x: f32, y: f32) {
+        self.0.curve_to(
+            (f64::from(ax), f64::from(ay)),
+            (f64::from(bx), f64::from(by)),
+            (f64::from(x), f64::from(y)),
+        );
+    }
+
+    fn close(&mut self) {
+        self.0.close_path();
     }
 }
 
@@ -891,7 +1156,9 @@ impl Fonts {
         ];
         let all = all.into_iter().flatten().filter(|_| is_cjk(letter));
         let names = all.flat_map(|families| families[sans].iter());
-        let mut names = names.chain(SYMBOLS);
+        let is_emoji = CodePointSetData::new::<Emoji>().contains(letter);
+        let emoji = is_emoji.then_some(EMOJI).into_iter().flatten();
+        let mut names = emoji.chain(names).chain(SYMBOLS);
         let found = names.find_map(|name| has(self.by_name(name, style)));
         let found = found.or_else(|| {
             let system = self.system();
@@ -900,7 +1167,13 @@ impl Fonts {
                 let plain = |face: &&FaceInfo| {
                     face.style == fontdb::Style::Normal && face.weight == fontdb::Weight::NORMAL
                 };
-                let mut faces = system.faces().filter(plain);
+                let not_last = |face: &&FaceInfo| {
+                    face.families.iter().all(|(name, _)| {
+                        !name.eq_ignore_ascii_case(".LastResort")
+                            && !name.eq_ignore_ascii_case("LastResort")
+                    })
+                };
+                let mut faces = system.faces().filter(plain).filter(not_last);
                 let found =
                     faces.find(|face| read(system, face, None).is_some_and(|one| one.has(letter)));
                 found.map(|face| face.id)

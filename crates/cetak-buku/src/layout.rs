@@ -23,11 +23,13 @@ use vello_cpu::kurbo::{Affine, BezPath, PathEl, Point};
 
 use crate::css::FontFace;
 use crate::doc::{Document, Kind};
-use crate::font::{Face, Fonts, Glyph, Line, Metrics, Stack, Stand, TextKind};
+use crate::font::{
+    BitmapMetrics, BitmapPixels, Face, Fonts, Glyph, Line, Metrics, Stack, Stand, TextKind,
+};
 use crate::math;
 use crate::pages::Rooms;
 use crate::paint::BgMap;
-use crate::pixels::{Drawn, Images, Loaded};
+use crate::pixels::{Drawn, Images, Loaded, Picture as ImagePicture, Pixels};
 use crate::style::{
     Auto, BasicShape, BgImage, BoxDecorationBreak, BoxSizing, Caps, Case, Clear, Color, Display,
     Float, Hyphens, Length, LineBreak, LineHeight, LineStyle, ListPlace, ListStyle, ObjectFit,
@@ -137,8 +139,10 @@ pub struct Text {
     pub face: Arc<Face>,
     pub size: f64,
     pub stand: Stand,
+    /// The text node that the letters come from, so its word can go on across faces.
+    node: usize,
     /// The number of each glyph and where its baseline starts.
-    pub glyphs: Vec<(u32, f64, f64)>,
+    pub glyphs: Vec<PlacedGlyph>,
     pub x: f64,
     pub width: f64,
     pub baseline: f64,
@@ -438,6 +442,26 @@ struct Note {
     less: f64,
 }
 
+/// A bitmap glyph, and where its picture goes from the glyph's baseline origin, in CSS pixels.
+#[derive(Clone, Copy)]
+pub struct GlyphBitmap {
+    pub image: usize,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    /// It is a mask, which takes the color of the text.
+    pub mask: bool,
+}
+
+#[derive(Clone)]
+pub struct PlacedGlyph {
+    pub id: u32,
+    pub x: f64,
+    pub y: f64,
+    pub bitmap: Option<GlyphBitmap>,
+}
+
 #[derive(Clone)]
 struct Letters {
     /// The element that the text is in.
@@ -447,7 +471,7 @@ struct Letters {
     face: Arc<Face>,
     stand: Stand,
     /// The number of each glyph and its place from the start of this.
-    glyphs: Vec<(u32, f64, f64)>,
+    glyphs: Vec<PlacedGlyph>,
     width: f64,
     text: String,
     /// A space that is not there at the start and end of a line.
@@ -471,8 +495,8 @@ struct Letters {
 impl Letters {
     /// Adds room on both sides.
     fn widen(&mut self, before: f64, after: f64) {
-        for (_, x, _) in &mut self.glyphs {
-            *x += before;
+        for glyph in &mut self.glyphs {
+            glyph.x += before;
         }
         self.width += before + after;
     }
@@ -573,6 +597,8 @@ pub struct Layout<'a> {
     heights_of: HashMap<(usize, u32), (f64, Option<Baseline>)>,
     /// What the marks next to the text of an element look like.
     marks: HashMap<usize, Rc<Mark>>,
+    /// Bitmap glyphs that are already images, with how their font stores them.
+    glyph_bitmaps: HashMap<(usize, u32), (usize, BitmapMetrics)>,
     /// How far the notes before the next block go down, and the margin after them.
     near: (f64, Margin),
     /// All floats so far in the box that keeps them in, and where the box in it that is laid out now is.
@@ -627,6 +653,7 @@ impl<'a> Layout<'a> {
             widths: HashMap::new(),
             heights_of: HashMap::new(),
             marks: HashMap::new(),
+            glyph_bitmaps: HashMap::new(),
             near: Default::default(),
             floats: Vec::new(),
             flow: (0.0, 0.0),
@@ -3630,10 +3657,6 @@ impl<'a> Layout<'a> {
                     glyphs.peek().map_or(run.len(), |next| next.at)
                 };
                 let letters = run.get(first.at..end).unwrap_or_default();
-                if placed.iter().any(|&(glyph, ..)| face.is_drawing(glyph)) {
-                    let node = node_at(*start + first.at);
-                    return Err(self.unsupported(node, format!("`{letters}` in colors")));
-                }
                 if letters == " " || letters == "\u{A0}" {
                     width += word_spacing;
                 }
@@ -3663,11 +3686,21 @@ impl<'a> Layout<'a> {
                         .collect();
                     hyphen = Some(dash.iter().map(|one| one.advance).sum());
                 }
+                let mut placed_glyphs = Vec::with_capacity(placed.len());
+                for (id, left, below) in placed {
+                    let bitmap = self.glyph_bitmap(&face, id, size)?;
+                    placed_glyphs.push(PlacedGlyph {
+                        id,
+                        x: left,
+                        y: below,
+                        bitmap,
+                    });
+                }
                 let one = Letters {
                     node: node_at(*start + first.at),
                     size,
                     face: Arc::clone(&face),
-                    glyphs: placed,
+                    glyphs: placed_glyphs,
                     width: if hyphen.is_some() {
                         0.0
                     } else {
@@ -3820,7 +3853,12 @@ impl<'a> Layout<'a> {
         let mut right = -wide * times / 2.0;
         let mut placed = Vec::with_capacity(glyphs.len());
         for one in glyphs {
-            placed.push((one.id, down - one.y, -(right + one.x * times)));
+            placed.push(PlacedGlyph {
+                id: one.id,
+                x: down - one.y,
+                y: -(right + one.x * times),
+                bitmap: None,
+            });
             right += one.advance * times;
         }
         Ok(Letters {
@@ -5458,7 +5496,12 @@ impl<'a> Layout<'a> {
                                             face,
                                             glyphs: glyph
                                                 .into_iter()
-                                                .map(|g| (g.id, g.x, -g.y))
+                                                .map(|g| PlacedGlyph {
+                                                    id: g.id,
+                                                    x: g.x,
+                                                    y: -g.y,
+                                                    bitmap: None,
+                                                })
                                                 .collect(),
                                             width: gw,
                                             text: s,
@@ -5765,7 +5808,15 @@ impl<'a> Layout<'a> {
                                 node: cnode,
                                 size: note_em,
                                 face,
-                                glyphs: glyph.into_iter().map(|g| (g.id, g.x, -g.y)).collect(),
+                                glyphs: glyph
+                                    .into_iter()
+                                    .map(|g| PlacedGlyph {
+                                        id: g.id,
+                                        x: g.x,
+                                        y: -g.y,
+                                        bitmap: None,
+                                    })
+                                    .collect(),
                                 width: gw,
                                 text: s,
                                 space: false,
@@ -6363,9 +6414,17 @@ impl<'a> Layout<'a> {
                 size: style.em(),
                 glyphs: glyphs
                     .iter()
-                    .map(|one| match self.stands() {
-                        true => (one.id, -one.y, -one.x),
-                        false => (one.id, one.x, -one.y),
+                    .map(|one| {
+                        let (x, y) = match self.stands() {
+                            true => (-one.y, -one.x),
+                            false => (one.x, -one.y),
+                        };
+                        PlacedGlyph {
+                            id: one.id,
+                            x,
+                            y,
+                            bitmap: None,
+                        }
                     })
                     .collect(),
                 stand: match self.stands() {
@@ -6672,17 +6731,32 @@ impl<'a> Layout<'a> {
         };
         if !out.last().is_some_and(fits) {
             let size = letters.size;
+            // A word goes on across a change of face within the same text node.
+            let mut carried = None;
+            if let Some(Piece::Text(previous)) = out
+                .iter_mut()
+                .rev()
+                .find(|piece| matches!(piece, Piece::Text(text) if text.node == letters.node))
+                && let Some(word) = previous.words.last()
+                && (word.text.is_empty() || (word.x + word.width - x).abs() <= 0.01)
+            {
+                carried = previous.words.pop();
+            }
             out.push(Piece::Text(Text {
                 face: Arc::clone(&letters.face),
                 size,
                 stand: letters.stand,
+                node: letters.node,
                 glyphs: Vec::new(),
                 x,
                 width: 0.0,
                 baseline,
-                metrics: self.around(letters.face.metrics(size)),
+                metrics: {
+                    let stack = self.stack(letters.node)?;
+                    self.around(stack[0].metrics(size))
+                },
                 lines: self.decorations(container, letters.node, &letters.face, style.em())?,
-                words: Vec::new(),
+                words: carried.into_iter().collect(),
                 style: Rc::clone(style),
             }));
         }
@@ -6690,8 +6764,12 @@ impl<'a> Layout<'a> {
             return Ok(());
         };
         let glyphs = letters.glyphs.iter();
-        text.glyphs
-            .extend(glyphs.map(|&(id, left, down)| (id, x + left, baseline + down)));
+        text.glyphs.extend(glyphs.map(|glyph| PlacedGlyph {
+            id: glyph.id,
+            x: x + glyph.x,
+            y: baseline + glyph.y,
+            bitmap: glyph.bitmap,
+        }));
         let end = x + letters.width;
         // Text without spaces has no words, so each character is one.
         let is_one = is_wide_text(&letters.text)
@@ -6921,6 +6999,76 @@ impl<'a> Layout<'a> {
             }
         }
         Ok((least.max(part - over), most.max(line) + floats))
+    }
+
+    /// The picture of a glyph that is a bitmap, which takes the largest strike of its font.
+    fn glyph_bitmap(
+        &mut self,
+        face: &Face,
+        glyph: u32,
+        size: f64,
+    ) -> Result<Option<GlyphBitmap>, PaintError> {
+        if !face.has_bitmaps() {
+            return Ok(None);
+        }
+        let key = (face.id(), glyph);
+        let (image, metrics) = match self.glyph_bitmaps.get(&key).copied() {
+            Some(found) => found,
+            None => {
+                let Some(data) = face.bitmap_glyph(glyph) else {
+                    return Ok(None);
+                };
+                let metrics = data.metrics;
+                let picture: Arc<dyn ImagePicture> = match data.pixels {
+                    BitmapPixels::Png(bytes) => {
+                        self.book
+                            .images
+                            .open(bytes)
+                            .map_err(|error| PaintError::Image {
+                                path: format!("the bitmap glyph U+{glyph:04X}"),
+                                error,
+                            })?
+                    }
+                    BitmapPixels::Rgba(data) => Arc::new(Drawn(Pixels {
+                        data,
+                        size: (metrics.width, metrics.height),
+                    })),
+                    BitmapPixels::Mask(alpha) => {
+                        let mut data = Vec::with_capacity(alpha.len() * 4);
+                        for a in alpha {
+                            data.extend([255, 255, 255, a]);
+                        }
+                        Arc::new(Drawn(Pixels {
+                            data,
+                            size: (metrics.width, metrics.height),
+                        }))
+                    }
+                };
+                let at = self.images.len();
+                self.images
+                    .push((format!("glyph {} U+{glyph:04X}", face.id()), picture));
+                self.glyph_bitmaps.insert(key, (at, metrics));
+                (at, metrics)
+            }
+        };
+        let scale = size / f64::from(metrics.units_per_em.max(1));
+        let across = size / f64::from(metrics.ppem_x.max(1));
+        let down = size / f64::from(metrics.ppem_y.max(1));
+        let top = if metrics.top_left {
+            metrics.inner_y_bearing
+        } else {
+            metrics.inner_y_bearing + metrics.height as i32
+        };
+        let x = f64::from(metrics.x_bearing) * scale + f64::from(metrics.inner_x_bearing) * across;
+        let up = f64::from(metrics.y_bearing) * scale + f64::from(top) * down;
+        Ok(Some(GlyphBitmap {
+            image,
+            x,
+            y: -up,
+            width: f64::from(metrics.width) * across,
+            height: f64::from(metrics.height) * down,
+            mask: metrics.mask,
+        }))
     }
 
     fn image(&mut self, node: usize, link: &str) -> Result<Source, PaintError> {
@@ -7969,9 +8117,9 @@ fn shift_piece(mut piece: Piece, dx: f64, dy: f64) -> Piece {
         Piece::Text(text) => {
             text.x += dx;
             text.baseline += dy;
-            for (_, gx, gy) in &mut text.glyphs {
-                *gx += dx;
-                *gy += dy;
+            for glyph in &mut text.glyphs {
+                glyph.x += dx;
+                glyph.y += dy;
             }
             for word in &mut text.words {
                 word.x += dx;

@@ -251,8 +251,9 @@ def pages(args):
             extra = path.parent / name
             extra.parent.mkdir(parents=True, exist_ok=True)
             extra.write_text(data, encoding="utf-8")
-    # MathML pages ask for the same STIX font that formulary ships.
+    # MathML pages ask for the same STIX font that formulary ships, and color glyph tests for their test font.
     shutil.copyfile(ROOT / "crates/formulary/fonts/STIXTwoMath-Regular.otf", folder / "page" / "STIXTwoMath-Regular.otf")
+    shutil.copyfile(ROOT / "crates/cetak-buku/tests/color.ttf", folder / "page" / "color.ttf")
     build()
     theirs = in_chrome(chrome, paths, folder / "chrome")
 

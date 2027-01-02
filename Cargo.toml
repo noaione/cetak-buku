@@ -75,7 +75,7 @@ skrifa = { version = "0.50.0", default-features = false }
 roxmltree = { version = "0.21.3", default-features = false }
 
 ## Error handling
-thiserror = "2.0.28"
+thiserror = "2"
 
 ## Tests and examples
 # MIT or Apache-2.0

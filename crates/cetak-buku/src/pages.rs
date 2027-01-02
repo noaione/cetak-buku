@@ -773,10 +773,10 @@ fn clip_turned_fragment(fragment: &mut Fragment, lo: f64, hi: f64) {
                     .iter()
                     .map(|word| (word.x, word.x + word.width))
                     .collect();
-                text.glyphs.retain(|&(_, x, _)| {
+                text.glyphs.retain(|glyph| {
                     ranges
                         .iter()
-                        .any(|&(from, to)| x >= from - TINY && x <= to + TINY)
+                        .any(|&(from, to)| glyph.x >= from - TINY && glyph.x <= to + TINY)
                 });
                 if !text.words.is_empty() || !text.glyphs.is_empty() {
                     kept.push(piece);
@@ -975,8 +975,8 @@ pub fn moved(mut piece: Piece, by: f64) -> Piece {
         }
         Piece::Text(text) => {
             text.baseline += by;
-            for (_, _, y) in &mut text.glyphs {
-                *y += by;
+            for glyph in &mut text.glyphs {
+                glyph.y += by;
             }
         }
         Piece::Math(_, _) => {}

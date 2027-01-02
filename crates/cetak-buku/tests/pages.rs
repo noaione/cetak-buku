@@ -67,7 +67,9 @@ fn draw_as(view: &str, css: &str, body: &str) -> Result<Page, PaintError> {
         let data = match link {
             "a.png" => picture(),
             "font.ttf" => fs::read(font()).ok()?,
-            "square.ttf" | "small.woff" | "small.woff2" => fs::read(tests().join(link)).ok()?,
+            "square.ttf" | "small.woff" | "small.woff2" | "color.ttf" | "bitmap.ttf" => {
+                fs::read(tests().join(link)).ok()?
+            }
             "a.svg" => format!("<?xml version=\"1.0\"?>\n{SVG}").into_bytes(),
             "clip.svg" => b"<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><clipPath id=\"half\" transform=\"translate(10 0)\"><rect x=\"0\" y=\"0\" width=\"20\" height=\"40\"/></clipPath><clipPath id=\"turned\"><rect x=\"0\" y=\"0\" width=\"40\" height=\"20\" transform=\"rotate(90 20 20)\"/></clipPath></defs></svg>".to_vec(),
             "filter.svg" => b"<svg xmlns=\"http://www.w3.org/2000/svg\"><defs><filter id=\"gray\"><feColorMatrix type=\"saturate\" values=\"0\"/></filter></defs></svg>".to_vec(),
@@ -1667,7 +1669,7 @@ fn a_value_can_have_a_name() {
             "{value}"
         );
     }
-    assert!(places("b::before { content: 'var(' }", "<p><b/></p>").starts_with("var 0,5"));
+    assert!(places("b::before { content: 'var(' }", "<p><b/></p>").starts_with("var( 0,5"));
     let css = "div { --a: 5px; --both: 0 var(--a) } p { margin: var(--both); --a: 50px }";
     assert_eq!(places(css, "<div><p>一</p></div>"), "一 5,5");
     // It does not become longer without an end.
@@ -5812,4 +5814,126 @@ fn system_font_names_work() {
     // A rule can make it larger or smaller.
     let large = draw("p { font: caption; font-size: 40px }", "<p>x</p>").unwrap();
     assert!(large.words[0].height > 20.0, "{:?}", large.words[0]);
+}
+
+#[test]
+fn a_color_font_draws_its_glyphs() {
+    let css = "@font-face { font-family: C; src: url(color.ttf) }\
+               body { margin: 0 } p { margin: 10px; font: 16px/24px C }";
+    let page = draw_as("width=200,height=70", css, "<p>ABCDE<br/>FGHIJ</p>").unwrap();
+    let image = page.image().unwrap();
+    let px = |x: usize, y: usize| color(&image, x, y);
+    let near = |got: [u8; 3], want: [u8; 3], tolerance: u8| {
+        got.iter()
+            .zip(want)
+            .all(|(a, b)| a.abs_diff(b) <= tolerance)
+    };
+
+    // A is the COLR v0 layers: red all over, blue inside.
+    assert_eq!(px(12, 14), [200, 30, 30]);
+    assert_eq!(px(18, 20), [30, 60, 220]);
+    // B is clipped to its left half by its clip box.
+    assert_eq!(px(28, 20), [30, 170, 60]);
+    assert_eq!(px(38, 20), WHITE);
+    // C is a linear gradient, and F has three stops.
+    assert!(near(px(44, 20), [200, 32, 53], 4), "{:?}", px(44, 20));
+    assert!(near(px(56, 20), [200, 39, 166], 4), "{:?}", px(56, 20));
+    assert!(near(px(12, 44), [212, 83, 30], 6), "{:?}", px(12, 44));
+    assert!(near(px(18, 44), [238, 190, 39], 6), "{:?}", px(18, 44));
+    assert!(near(px(24, 44), [208, 70, 152], 6), "{:?}", px(24, 44));
+    // D is a radial gradient, centered and padded with its last color at the corners.
+    assert_eq!(px(60, 14), [200, 40, 180]);
+    assert!(near(px(66, 20), [200, 31, 45], 4), "{:?}", px(66, 20));
+    // E is a sweep gradient, padded with magenta in its empty quarter.
+    assert!(near(px(86, 24), [200, 40, 180], 3), "{:?}", px(86, 24));
+    assert_ne!(px(78, 15), px(86, 24));
+    // G is a transformed green square.
+    assert_eq!(px(34, 44), [30, 170, 60]);
+    assert_eq!(px(28, 38), WHITE);
+    // H composites a blue square onto red, like the layers of A.
+    assert_eq!(px(44, 38), [200, 30, 30]);
+    assert_eq!(px(50, 44), [30, 60, 220]);
+    // I is green with half an alpha over white.
+    assert!(near(px(62, 44), [142, 212, 157], 4), "{:?}", px(62, 44));
+    // J keeps only the source inside the backdrop.
+    assert_eq!(px(78, 44), [30, 60, 220]);
+    assert_eq!(px(86, 44), WHITE);
+}
+
+#[test]
+fn a_bitmap_font_draws_its_glyph() {
+    let css = "@font-face { font-family: B; src: url(bitmap.ttf) }\
+               body { margin: 0 } p { margin: 10px; font: 16px/24px B }";
+    let image = draw_as("width=60,height=60", css, "<p>A</p>")
+        .unwrap()
+        .image()
+        .unwrap();
+    assert_eq!(color(&image, 14, 16), [200, 30, 30]);
+    assert_eq!(color(&image, 22, 16), [30, 170, 60]);
+    assert_eq!(color(&image, 14, 24), [30, 60, 220]);
+    assert_eq!(color(&image, 22, 24), [240, 200, 30]);
+}
+
+#[test]
+fn an_svg_foreign_object_draws_a_bitmap_glyph() {
+    let css = "@font-face { font-family: B; src: url(bitmap.ttf) } body { margin: 0 }";
+    let body = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60\" height=\"60\">\
+                <foreignObject x=\"10\" y=\"10\" width=\"40\" height=\"40\">\
+                <div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"margin:0;font:16px/24px B\">A</div>\
+                </foreignObject></svg>";
+    let image = draw_as("width=60,height=60", css, body)
+        .unwrap()
+        .image()
+        .unwrap();
+    // The SVG is its own viewport, so the image is at the origin of the foreign object.
+    let nonwhite = |x: usize| (10..40).any(|y| color(&image, x, y) != WHITE);
+    assert!(nonwhite(10));
+    assert!(!nonwhite(39));
+    assert!(color(&image, 12, 12) != WHITE);
+}
+
+#[test]
+fn a_color_glyph_in_an_svg_foreign_object_is_rasterized() {
+    let css = "@font-face { font-family: C; src: url(color.ttf) } body { margin: 0 }";
+    let body = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"60\" height=\"60\">\
+                <foreignObject x=\"10\" y=\"10\" width=\"40\" height=\"40\">\
+                <div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"margin:0;font:16px/24px C\">A</div>\
+                </foreignObject></svg>";
+    let image = draw_as("width=60,height=60", css, body)
+        .unwrap()
+        .image()
+        .unwrap();
+    let near = |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 4);
+    assert!(
+        near(color(&image, 12, 14), [200, 30, 30]),
+        "{:?}",
+        color(&image, 12, 14)
+    );
+    assert_eq!(color(&image, 18, 20), [30, 60, 220]);
+}
+
+#[test]
+fn text_shadows_cover_bitmap_and_color_glyphs() {
+    for (family, file) in [("B", "bitmap.ttf"), ("C", "color.ttf")] {
+        let css = format!(
+            "@font-face {{ font-family: {family}; src: url({file}) }}\
+             body {{ margin: 0 }} p {{ margin: 10px; font: 16px/24px {family}; text-shadow: 4px 4px 0 red }}"
+        );
+        let image = draw_as("width=60,height=60", &css, "<p>A</p>")
+            .unwrap()
+            .image()
+            .unwrap();
+        assert_eq!(color(&image, 28, 30), RED, "{family}");
+    }
+}
+
+#[test]
+fn words_go_on_across_a_fallback_face() {
+    let css = "@font-face { font-family: B; src: url(bitmap.ttf) }\
+               body { margin: 0; font: 16px Georgia } p { margin: 6px; font-family: B, Georgia }";
+    let page = draw_as("width=200,height=60", css, "<p>Hi A!</p>").unwrap();
+    let words: Vec<&str> = page.words.iter().map(|word| word.text.as_str()).collect();
+    assert_eq!(words, ["Hi", "A!"]);
+    assert!((page.words[1].y - page.words[0].y).abs() < 0.1);
+    assert!(page.words[1].x > page.words[0].x + page.words[0].width);
 }

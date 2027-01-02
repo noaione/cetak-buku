@@ -17,10 +17,17 @@ use vello_cpu::peniko::{
     ImageQuality, ImageSampler, Mix,
 };
 use vello_cpu::{
-    Image as Brush, ImageSource, Mask, PixelMetadata, Pixmap, RenderContext, Resources,
+    Image as Brush, ImageSource, Mask, PixelMetadata, Pixmap, RenderContext, Resources, Tint,
+    TintMode,
 };
 
-use crate::font::Face;
+use read_fonts::model::glyph::color::{
+    Brush as ColorBrush, ColorStop as ColorStopDef, CompositeMode as ColorComposite,
+    Extend as ColorExtend, PaintSink,
+};
+use read_fonts::types::{BoundingBox as FontBounds, GlyphId as FontGlyph, Matrix as FontMatrix};
+
+use crate::font::{Face, Stand};
 use crate::layout::{Fragment, Picture, Piece, Rect, Text};
 use crate::math::{self, Item as MathItem};
 use crate::pixels::{self, Drawn as Made, Images, Loaded, Pixels};
@@ -867,6 +874,12 @@ impl AsSvg<'_> {
         })
     }
 
+    fn image_data(&self, index: usize) -> Result<String, PaintError> {
+        let image = &*self.images[index].1;
+        let pixels = image.pixels().map_err(PaintError::Edit)?;
+        Ok(png_data_url(pixels))
+    }
+
     fn png_data(&self, picture: &Picture, part: Option<Area>) -> Result<String, PaintError> {
         let image = &*self.images[picture.image].1;
         let pixels = match part {
@@ -927,12 +940,32 @@ impl AsSvg<'_> {
             return Ok(());
         }
         let mut path = BezPath::new();
-        for &(glyph, x, y) in &text.glyphs {
-            text.face
-                .outline(glyph, text.size, (x, y), text.stand, &mut path);
+        let mut bitmaps = Vec::new();
+        for glyph in &text.glyphs {
+            if let Some(bitmap) = glyph.bitmap {
+                if bitmap.mask {
+                    return Err(self.unsupported("a mask bitmap glyph"));
+                }
+                bitmaps.push((glyph, bitmap));
+                continue;
+            }
+            if text.face.is_color(glyph.id) {
+                return Err(self.unsupported("a color font glyph"));
+            }
+            text.face.outline(
+                glyph.id,
+                text.size,
+                (glyph.x, glyph.y),
+                text.stand,
+                &mut path,
+            );
         }
-        if path.elements().is_empty() {
+        let has_path = !path.elements().is_empty();
+        if !has_path && bitmaps.is_empty() {
             return Ok(());
+        }
+        if !bitmaps.is_empty() && !text.style.text_shadow.is_empty() {
+            return Err(self.unsupported("a text shadow on a bitmap glyph"));
         }
         let data = path.to_svg();
         let fill_color = text
@@ -942,7 +975,7 @@ impl AsSvg<'_> {
         let stroke_width = text.style.text_stroke_width.value.clamp(0.0, 512.0);
         let mut body = String::new();
         self.emit_text_lines(text, &path, false, &mut body);
-        if !text.style.text_shadow.is_empty() {
+        if has_path && !text.style.text_shadow.is_empty() {
             let is_vertical = text.style.is_vertical();
             for shadow in text.style.text_shadow.iter().rev() {
                 let color = text.style.rgba(shadow.color);
@@ -979,7 +1012,7 @@ impl AsSvg<'_> {
             }
         }
         let draw_fill = |out: &mut String| {
-            if fill_color[3] > 0 {
+            if has_path && fill_color[3] > 0 {
                 let _ = write!(
                     out,
                     "<path d=\"{data}\"{}/>",
@@ -988,7 +1021,7 @@ impl AsSvg<'_> {
             }
         };
         let draw_stroke = |out: &mut String| {
-            if stroke_width > 0.0 && stroke_color[3] > 0 {
+            if has_path && stroke_width > 0.0 && stroke_color[3] > 0 {
                 let _ = write!(
                     out,
                     "<path d=\"{data}\" fill=\"none\"{} stroke-width=\"{stroke_width}\"/>",
@@ -1003,7 +1036,28 @@ impl AsSvg<'_> {
             draw_fill(&mut body);
             draw_stroke(&mut body);
         }
-        if let Some(thick) = text.face.bolder(text.size)
+        for (glyph, bitmap) in bitmaps {
+            let data = self.image_data(bitmap.image)?;
+            let image_place = match text.stand {
+                Stand::Along => Affine::translate((glyph.x + bitmap.x, glyph.y + bitmap.y)),
+                Stand::Upright(times) => Affine::new([
+                    0.0,
+                    -times,
+                    1.0,
+                    0.0,
+                    glyph.x + bitmap.y,
+                    glyph.y - times * bitmap.x,
+                ]),
+            };
+            let [a, b, c, d, e, f] = image_place.as_coeffs();
+            let _ = write!(
+                body,
+                "<image x=\"0\" y=\"0\" width=\"{}\" height=\"{}\" preserveAspectRatio=\"none\" href=\"{data}\" transform=\"matrix({a} {b} {c} {d} {e} {f})\"/>",
+                bitmap.width, bitmap.height
+            );
+        }
+        if has_path
+            && let Some(thick) = text.face.bolder(text.size)
             && fill_color[3] > 0
         {
             let _ = write!(
@@ -3316,12 +3370,56 @@ fn text_clip_path(fragment: &Fragment, place: Affine, out: &mut BezPath) {
         match piece {
             Piece::Text(text) if text.style.visibility == Visibility::Visible => {
                 let mut path = BezPath::new();
-                for &(glyph, x, y) in &text.glyphs {
-                    text.face
-                        .outline(glyph, text.size, (x, y), text.stand, &mut path);
-                }
-                if place != Affine::IDENTITY {
-                    path.apply_affine(place);
+                for glyph in &text.glyphs {
+                    let mut shape = if let Some(bitmap) = glyph.bitmap {
+                        let mut shape =
+                            Area::new(0.0, 0.0, bitmap.width, bitmap.height).to_path(0.0);
+                        let image_place = match text.stand {
+                            Stand::Along => {
+                                Affine::translate((glyph.x + bitmap.x, glyph.y + bitmap.y))
+                            }
+                            Stand::Upright(times) => Affine::new([
+                                0.0,
+                                -times,
+                                1.0,
+                                0.0,
+                                glyph.x + bitmap.y,
+                                glyph.y - times * bitmap.x,
+                            ]),
+                        };
+                        shape.apply_affine(image_place);
+                        shape
+                    } else if text.face.is_color(glyph.id)
+                        && let Some([x, y, width, height]) = text.face.color_bounds(glyph.id)
+                    {
+                        let mut shape = Area::new(
+                            f64::from(x),
+                            f64::from(y - height),
+                            f64::from(x + width),
+                            f64::from(y),
+                        )
+                        .to_path(0.0);
+                        shape.apply_affine(text.face.glyph_place(
+                            text.size,
+                            (glyph.x, glyph.y),
+                            text.stand,
+                        ));
+                        shape
+                    } else {
+                        let mut shape = BezPath::new();
+                        text.face.outline(
+                            glyph.id,
+                            text.size,
+                            (glyph.x, glyph.y),
+                            text.stand,
+                            &mut shape,
+                        );
+                        shape
+                    };
+                    if place != Affine::IDENTITY {
+                        shape.apply_affine(place);
+                    }
+                    path.extend(shape);
                 }
                 out.extend(path);
             }
@@ -4940,7 +5038,7 @@ fn render_ops(
             What::Math(math, rect, color) => {
                 render_math(context, math, *rect, *color, place, book, book.bg_images)?
             }
-            What::Text(text) => render_text(context, text),
+            What::Text(text) => render_text(context, text, book)?,
             What::Together(opacity, ops) => {
                 context.push_opacity_layer(*opacity as f32);
                 render_ops(context, ops, book, view)?;
@@ -6407,15 +6505,42 @@ fn math_border_box(items: &[MathItem], inherited: [u8; 4]) -> Option<BorderBox> 
     })
 }
 
-fn render_text(context: &mut RenderContext, text: &Text) {
+fn render_text(context: &mut RenderContext, text: &Text, book: Book) -> Result<(), PaintError> {
     if text.style.visibility != Visibility::Visible {
-        return;
+        return Ok(());
     }
+    let place = *context.transform();
     let mut path = BezPath::new();
-    for &(glyph, x, y) in &text.glyphs {
-        text.face
-            .outline(glyph, text.size, (x, y), text.stand, &mut path);
+    for glyph in &text.glyphs {
+        if glyph.bitmap.is_some() || text.face.is_color(glyph.id) {
+            continue;
+        }
+        text.face.outline(
+            glyph.id,
+            text.size,
+            (glyph.x, glyph.y),
+            text.stand,
+            &mut path,
+        );
     }
+    let image_place = |glyph: &crate::layout::PlacedGlyph, bitmap: &crate::layout::GlyphBitmap| {
+        match text.stand {
+            Stand::Along => Affine::translate((glyph.x + bitmap.x, glyph.y + bitmap.y)),
+            Stand::Upright(times) => Affine::new([
+                0.0,
+                -times,
+                1.0,
+                0.0,
+                glyph.x + bitmap.y,
+                glyph.y - times * bitmap.x,
+            ]),
+        }
+    };
+    let any_bitmap = text.glyphs.iter().any(|glyph| glyph.bitmap.is_some());
+    let any_color = text
+        .glyphs
+        .iter()
+        .any(|glyph| glyph.bitmap.is_none() && text.face.is_color(glyph.id));
     render_lines(context, text, &path, false);
     let is_vertical = text.style.is_vertical();
     for shadow in text.style.text_shadow.iter().rev() {
@@ -6431,24 +6556,73 @@ fn render_text(context: &mut RenderContext, text: &Text) {
         } else {
             (shadow.x.value, shadow.y.value)
         };
-        let shifted = Affine::translate((ox, oy)) * path.clone();
+        let shift = Affine::translate((ox, oy));
         let std_dev = (shadow.blur.value * 0.5).clamp(0.0, 256.0) as f32;
-        context.set_paint(paint(color));
-        if std_dev > 0.0 {
-            let filter = Filter::from_primitive(FilterPrimitive::gaussian_blur(
-                std_dev,
-                EdgeMode::default(),
-            ));
-            context.push_filter_layer(filter);
-            context.fill_path(&shifted);
-            context.pop_layer();
-        } else {
-            context.fill_path(&shifted);
+        let filter =
+            || Filter::from_primitive(FilterPrimitive::gaussian_blur(std_dev, EdgeMode::default()));
+        if !path.elements().is_empty() || any_bitmap {
+            if std_dev > 0.0 {
+                context.push_filter_layer(filter());
+            }
+            if !path.elements().is_empty() {
+                let shifted = shift * path.clone();
+                context.set_paint(paint(color));
+                context.fill_path(&shifted);
+            }
+            for glyph in &text.glyphs {
+                let Some(bitmap) = glyph.bitmap else {
+                    continue;
+                };
+                let picture = &*book.images[bitmap.image].1;
+                let rect = Area::new(0.0, 0.0, bitmap.width, bitmap.height);
+                context.set_tint(Some(Tint {
+                    color: paint(color),
+                    mode: TintMode::AlphaMask,
+                }));
+                pixmap(
+                    context,
+                    (picture, book.library),
+                    &mut None,
+                    rect,
+                    rect,
+                    place * shift * image_place(glyph, &bitmap),
+                )?;
+                context.reset_tint();
+                context.set_transform(place);
+            }
+            if std_dev > 0.0 {
+                context.pop_layer();
+            }
+        }
+        if any_color {
+            let opacity = f32::from(color[3]) / 255.0;
+            let layer = std_dev > 0.0 || opacity < 1.0;
+            if std_dev > 0.0 {
+                context.push_layer(None, None, Some(opacity), None, Some(filter()));
+            } else if opacity < 1.0 {
+                context.push_opacity_layer(opacity);
+            }
+            let solid = [color[0], color[1], color[2], 255];
+            for glyph in &text.glyphs {
+                if glyph.bitmap.is_some() || !text.face.is_color(glyph.id) {
+                    continue;
+                }
+                let transform = shift
+                    * text
+                        .face
+                        .glyph_place(text.size, (glyph.x, glyph.y), text.stand);
+                draw_color_glyph(context, text, glyph, place, transform, Some(solid))?;
+                context.set_transform(place);
+            }
+            if layer {
+                context.pop_layer();
+            }
         }
     }
     let fill_color = text.style.text_fill_color.unwrap_or(text.style.color);
+    let fill = text.style.rgba(fill_color);
     let draw_fill = |context: &mut RenderContext| {
-        context.set_paint(paint(text.style.rgba(fill_color)));
+        context.set_paint(paint(fill));
         context.fill_path(&path);
     };
     let draw_stroke = |context: &mut RenderContext| {
@@ -6467,14 +6641,357 @@ fn render_text(context: &mut RenderContext, text: &Text) {
         draw_fill(context);
         draw_stroke(context);
     }
+    context.set_transform(place);
+    for glyph in &text.glyphs {
+        if let Some(bitmap) = glyph.bitmap {
+            let picture = &*book.images[bitmap.image].1;
+            let rect = Area::new(0.0, 0.0, bitmap.width, bitmap.height);
+            if bitmap.mask {
+                context.set_tint(Some(Tint {
+                    color: paint(fill),
+                    mode: TintMode::AlphaMask,
+                }));
+            }
+            pixmap(
+                context,
+                (picture, book.library),
+                &mut None,
+                rect,
+                rect,
+                place * image_place(glyph, &bitmap),
+            )?;
+            if bitmap.mask {
+                context.reset_tint();
+            }
+            context.set_transform(place);
+        } else if text.face.is_color(glyph.id) {
+            let transform = text
+                .face
+                .glyph_place(text.size, (glyph.x, glyph.y), text.stand);
+            draw_color_glyph(context, text, glyph, place, transform, None)?;
+            context.set_transform(place);
+        }
+    }
     if let Some(thick) = text.face.bolder(text.size) {
         // shortcut: text that can be seen through is darker where the two meet, use a layer if a book
         // has such text in a font without bold letters.
-        context.set_paint(paint(text.style.rgba(fill_color)));
+        context.set_paint(paint(fill));
         context.set_stroke(Stroke::new(thick));
         context.stroke_path(&path);
     }
     render_lines(context, text, &path, true);
+    Ok(())
+}
+
+struct ColorSink<'a> {
+    context: &'a mut RenderContext,
+    face: &'a Face,
+    palette: Vec<[u8; 4]>,
+    transforms: Vec<Affine>,
+    /// The clip in the text's own coordinates, at each depth.
+    clips: Vec<BezPath>,
+    /// The whole viewport in the text's own coordinates, for a fill with no clip.
+    page: Area,
+    /// A single color for every fill, for a text shadow rather than the glyph itself.
+    override_color: Option<[u8; 4]>,
+    error: Option<PaintError>,
+}
+
+impl ColorSink<'_> {
+    fn transform(&self) -> Affine {
+        self.transforms.last().copied().unwrap_or(Affine::IDENTITY)
+    }
+
+    fn color(&self, index: u16, alpha: f32) -> AlphaColor<Srgb> {
+        let [r, g, b, a] = self
+            .palette
+            .get(index as usize)
+            .copied()
+            .unwrap_or([0, 0, 0, 0]);
+        let alpha = f64::from(a) * f64::from(alpha.clamp(0.0, 1.0));
+        paint([r, g, b, alpha.round().clamp(0.0, 255.0) as u8])
+    }
+
+    fn stops(&self, stops: &[ColorStopDef], reverse: bool) -> Vec<ColorStop> {
+        let one = |stop: &ColorStopDef| -> ColorStop {
+            let offset = if reverse {
+                1.0 - stop.offset
+            } else {
+                stop.offset
+            };
+            (offset, self.color(stop.palette_index, stop.alpha)).into()
+        };
+        if reverse {
+            stops.iter().rev().map(one).collect()
+        } else {
+            stops.iter().map(one).collect()
+        }
+    }
+
+    fn retract(&self, extend: ColorExtend) -> Extend {
+        match extend {
+            ColorExtend::Pad | ColorExtend::Unknown => Extend::Pad,
+            ColorExtend::Repeat => Extend::Repeat,
+            ColorExtend::Reflect => Extend::Reflect,
+        }
+    }
+
+    fn fill(&mut self, brush: ColorBrush<'_>) {
+        if self.error.is_some() {
+            return;
+        }
+        let path = match self.clips.last() {
+            Some(path) => path.clone(),
+            None => self.page.to_path(0.0),
+        };
+        if path.elements().is_empty() || self.clips.iter().any(|c| c.elements().is_empty()) {
+            return;
+        }
+        let transform = self.transform();
+        if let Some(color) = self.override_color {
+            self.context.set_paint(paint(color));
+            self.context.reset_paint_transform();
+        } else {
+            match brush {
+                ColorBrush::Solid {
+                    palette_index,
+                    alpha,
+                } => {
+                    self.context.set_paint(self.color(palette_index, alpha));
+                    self.context.reset_paint_transform();
+                }
+                ColorBrush::LinearGradient {
+                    p0,
+                    p1,
+                    color_stops,
+                    extend,
+                } => {
+                    let stops = self.stops(color_stops, false);
+                    let gradient = Gradient::new_linear((p0.x, p0.y), (p1.x, p1.y))
+                        .with_stops(&*stops)
+                        .with_extend(self.retract(extend));
+                    self.context.set_paint(gradient);
+                    self.context.set_paint_transform(transform);
+                }
+                ColorBrush::RadialGradient {
+                    c0,
+                    r0,
+                    c1,
+                    r1,
+                    color_stops,
+                    extend,
+                } => {
+                    if r0 < 0.0 || r1 < 0.0 {
+                        self.error = Some(PaintError::Font(
+                            "a radial gradient in a color glyph has a negative radius".into(),
+                        ));
+                        return;
+                    }
+                    let stops = self.stops(color_stops, false);
+                    let gradient =
+                        Gradient::new_two_point_radial((c0.x, c0.y), r0, (c1.x, c1.y), r1)
+                            .with_stops(&*stops)
+                            .with_extend(self.retract(extend));
+                    self.context.set_paint(gradient);
+                    self.context.set_paint_transform(transform);
+                }
+                ColorBrush::SweepGradient {
+                    c0,
+                    start_angle,
+                    end_angle,
+                    color_stops,
+                    extend,
+                } => {
+                    let start = f64::from(start_angle).to_radians();
+                    let end = f64::from(end_angle).to_radians();
+                    if end <= start {
+                        self.error = Some(PaintError::Font(
+                            "a sweep gradient in a color glyph has no angle".into(),
+                        ));
+                        return;
+                    }
+                    // The font's angles go clockwise on a y-down grid, while its
+                    // outlines are on a y-up one. The gradient is in a mirrored
+                    // space so that its angles can be used as they are.
+                    let stops = self.stops(color_stops, false);
+                    let gradient = Gradient::new_sweep((c0.x, -c0.y), start as f32, end as f32)
+                        .with_stops(&*stops)
+                        .with_extend(self.retract(extend));
+                    let mirror = Affine::new([1.0, 0.0, 0.0, -1.0, 0.0, 0.0]);
+                    self.context.set_paint(gradient);
+                    self.context.set_paint_transform(transform * mirror);
+                }
+            }
+        }
+        self.context.set_fill_rule(Fill::NonZero);
+        self.context.fill_path(&path);
+        self.context.reset_paint_transform();
+    }
+}
+
+impl PaintSink for ColorSink<'_> {
+    fn push_transform(&mut self, transform: FontMatrix<f32>) {
+        let [xx, yx, xy, yy, dx, dy] = transform.elements().map(f64::from);
+        let next = self.transform() * Affine::new([xx, yx, xy, yy, dx, dy]);
+        self.transforms.push(next);
+    }
+
+    fn pop_transform(&mut self) {
+        if self.transforms.len() > 1 {
+            self.transforms.pop();
+        }
+    }
+
+    fn push_clip_glyph(&mut self, glyph: FontGlyph) {
+        let mut path = self.face.outline_units(glyph.to_u32()).unwrap_or_default();
+        path.apply_affine(self.transform());
+        self.context.set_fill_rule(Fill::NonZero);
+        self.context.push_clip_path(&path);
+        self.clips.push(path);
+    }
+
+    fn push_clip_box(&mut self, clip_box: FontBounds<f32>) {
+        let mut path = if clip_box.x_min < clip_box.x_max && clip_box.y_min < clip_box.y_max {
+            Area::new(
+                f64::from(clip_box.x_min),
+                f64::from(clip_box.y_min),
+                f64::from(clip_box.x_max),
+                f64::from(clip_box.y_max),
+            )
+            .to_path(0.01)
+        } else {
+            BezPath::new()
+        };
+        path.apply_affine(self.transform());
+        self.context.set_fill_rule(Fill::NonZero);
+        self.context.push_clip_path(&path);
+        self.clips.push(path);
+    }
+
+    fn pop_clip(&mut self) {
+        if self.clips.pop().is_some() {
+            self.context.pop_clip();
+        }
+    }
+
+    fn fill(&mut self, brush: ColorBrush<'_>) {
+        ColorSink::fill(self, brush);
+    }
+
+    fn fill_glyph(
+        &mut self,
+        glyph: FontGlyph,
+        brush_transform: Option<FontMatrix<f32>>,
+        brush: ColorBrush<'_>,
+    ) {
+        self.push_clip_glyph(glyph);
+        if let Some(transform) = brush_transform {
+            self.push_transform(transform);
+            self.fill(brush);
+            self.pop_transform();
+        } else {
+            self.fill(brush);
+        }
+        self.pop_clip();
+    }
+
+    fn push_layer(&mut self, mode: ColorComposite) {
+        let blend = color_blend(mode);
+        match blend {
+            Some(blend) => self.context.push_blend_layer(blend),
+            None => {
+                if self.error.is_none() {
+                    self.error = Some(PaintError::Font(
+                        "a color glyph uses a composite mode that cannot be drawn".into(),
+                    ));
+                }
+                self.context.push_blend_layer(PenikoBlend::default());
+            }
+        }
+    }
+
+    fn pop_layer(&mut self) {
+        self.context.pop_layer();
+    }
+}
+
+fn color_blend(mode: ColorComposite) -> Option<PenikoBlend> {
+    use read_fonts::model::glyph::color::CompositeMode::*;
+    let mix = |mix, compose| Some(PenikoBlend::new(mix, compose));
+    match mode {
+        Clear => Some(PenikoBlend::new(Mix::Normal, Compose::Clear)),
+        Src => Some(PenikoBlend::new(Mix::Normal, Compose::Copy)),
+        Dest => Some(PenikoBlend::new(Mix::Normal, Compose::Dest)),
+        SrcOver => Some(PenikoBlend::new(Mix::Normal, Compose::SrcOver)),
+        DestOver => Some(PenikoBlend::new(Mix::Normal, Compose::DestOver)),
+        SrcIn => Some(PenikoBlend::new(Mix::Normal, Compose::SrcIn)),
+        DestIn => Some(PenikoBlend::new(Mix::Normal, Compose::DestIn)),
+        SrcOut => Some(PenikoBlend::new(Mix::Normal, Compose::SrcOut)),
+        DestOut => Some(PenikoBlend::new(Mix::Normal, Compose::DestOut)),
+        SrcAtop => Some(PenikoBlend::new(Mix::Normal, Compose::SrcAtop)),
+        DestAtop => Some(PenikoBlend::new(Mix::Normal, Compose::DestAtop)),
+        Xor => Some(PenikoBlend::new(Mix::Normal, Compose::Xor)),
+        Plus => Some(PenikoBlend::new(Mix::Normal, Compose::Plus)),
+        Screen => mix(Mix::Screen, Compose::SrcOver),
+        Overlay => mix(Mix::Overlay, Compose::SrcOver),
+        Darken => mix(Mix::Darken, Compose::SrcOver),
+        Lighten => mix(Mix::Lighten, Compose::SrcOver),
+        ColorDodge => mix(Mix::ColorDodge, Compose::SrcOver),
+        ColorBurn => mix(Mix::ColorBurn, Compose::SrcOver),
+        HardLight => mix(Mix::HardLight, Compose::SrcOver),
+        SoftLight => mix(Mix::SoftLight, Compose::SrcOver),
+        Difference => mix(Mix::Difference, Compose::SrcOver),
+        Exclusion => mix(Mix::Exclusion, Compose::SrcOver),
+        Multiply => mix(Mix::Multiply, Compose::SrcOver),
+        HslHue => mix(Mix::Hue, Compose::SrcOver),
+        HslSaturation => mix(Mix::Saturation, Compose::SrcOver),
+        HslColor => mix(Mix::Color, Compose::SrcOver),
+        HslLuminosity => mix(Mix::Luminosity, Compose::SrcOver),
+        Unknown => None,
+    }
+}
+
+fn draw_color_glyph(
+    context: &mut RenderContext,
+    text: &Text,
+    glyph: &crate::layout::PlacedGlyph,
+    place: Affine,
+    transform: Affine,
+    override_color: Option<[u8; 4]>,
+) -> Result<(), PaintError> {
+    let face = &*text.face;
+    let whole = Area::new(
+        0.0,
+        0.0,
+        f64::from(context.width()),
+        f64::from(context.height()),
+    );
+    let page = place.inverse().transform_rect_bbox(whole);
+    let mut sink = ColorSink {
+        context,
+        face,
+        palette: face.palette(),
+        transforms: vec![transform],
+        clips: Vec::new(),
+        page,
+        override_color,
+        error: None,
+    };
+    let result = face.paint_color(glyph.id, &mut sink);
+    let error = sink.error.take();
+    sink.context.set_transform(place);
+    sink.context.reset_paint_transform();
+    sink.context.set_fill_rule(Fill::NonZero);
+    if let Some(error) = error {
+        return Err(error);
+    }
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) => Err(PaintError::Font(format!(
+            "the color glyph U+{:04X} cannot be drawn: {error}",
+            glyph.id
+        ))),
+    }
 }
 
 /// An image, and what resizes it.

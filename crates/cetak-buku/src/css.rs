@@ -2553,6 +2553,13 @@ fn border_colors([top, right, bottom, left]: [Color; 4]) -> [Set; 4] {
     ]
 }
 
+/// A CSS color value as a string, for presentation attributes such as `mathbackground`.
+pub(crate) fn color_value(text: &str) -> Option<Color> {
+    let mut input = Parser::new(text);
+    let found = color(&mut input).ok()?;
+    input.is_exhausted().then_some(found)
+}
+
 pub fn word<T>(input: &mut Parser, parse: impl Fn(&str) -> Option<T>) -> Parsed<T> {
     let word = input.expect_ident()?.to_ascii_lowercase();
     parse(&word).ok_or_else(|| input.new_error_for_next_token())

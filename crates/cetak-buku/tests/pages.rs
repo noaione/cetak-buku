@@ -5438,3 +5438,84 @@ fn clip_path_boxes_work_for_a_part_of_a_line() {
         "padding is outside content-box"
     );
 }
+
+#[test]
+fn mathml_breaks_lines_in_its_text() {
+    let css = "@font-face { font-family: BookMath; src: url(math.otf) } \
+               body { margin: 0 } math { font-family: BookMath; font-size: 24px }";
+    let page = draw_as(
+        "width=300, height=120",
+        css,
+        "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mtext>Hello<br/>World!</mtext></math>",
+    )
+    .unwrap();
+    let word = |page: &Page, text: &str| {
+        page.words
+            .iter()
+            .find(|word| word.text == text)
+            .unwrap_or_else(|| panic!("{text} missing in {:?}", page.words))
+            .clone()
+    };
+    let hello = word(&page, "Hello");
+    let world = word(&page, "World!");
+    assert!((hello.x - world.x).abs() < 0.1, "{hello:?} {world:?}");
+    assert!(
+        (world.y - hello.y - 30.0).abs() < 0.1,
+        "{hello:?} {world:?}"
+    );
+    // Empty lines from breaks next to each other are not kept.
+    let page = draw_as(
+        "width=300, height=120",
+        css,
+        "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mtext>one<br/><br/>two</mtext></math>",
+    )
+    .unwrap();
+    let one = word(&page, "one");
+    let two = word(&page, "two");
+    assert!((two.y - one.y - 30.0).abs() < 0.1, "{one:?} {two:?}");
+}
+
+#[test]
+fn mathml_takes_css_effects() {
+    let base = "@font-face { font-family: BookMath; src: url(math.otf) } \
+                body { margin: 0 } math { font-family: BookMath; font-size: 30px }";
+    let formula = "<math xmlns=\"http://www.w3.org/1998/Math/MathML\"><mrow><mi>x</mi><mo>+</mo><mn>2</mn></mrow></math>";
+    let words = |css: &str| {
+        draw_as("width=300, height=120", &format!("{base} {css}"), formula)
+            .unwrap()
+            .words
+    };
+    let plain = words("");
+    let moved = words("mrow { transform: translate(20px, 5px) }");
+    for (one, other) in plain.iter().zip(&moved) {
+        assert!((other.x - one.x - 20.0).abs() < 0.1, "{one:?} {other:?}");
+        assert!((other.y - one.y - 5.0).abs() < 0.1, "{one:?} {other:?}");
+    }
+    let opaque = draw_as(
+        "width=300, height=120",
+        &format!("{base} mrow {{ color: black; opacity: 0.5 }}"),
+        formula,
+    )
+    .unwrap();
+    let (pixels, _) = rgb8(&opaque.image().unwrap());
+    let darkest = pixels.chunks(3).map(|rgb| rgb[0]).min().unwrap_or(255);
+    assert!(darkest > 100, "half-opacity text stayed black: {darkest}");
+    // Text shadows and decorations are drawn inside the formula too.
+    let red = draw_as(
+        "width=300, height=120",
+        &format!(
+            "{base} mrow {{ color: black; text-shadow: 4px 4px red; \
+             text-decoration: underline; text-decoration-color: red }}"
+        ),
+        formula,
+    )
+    .unwrap();
+    let (pixels, _) = rgb8(&red.image().unwrap());
+    assert!(
+        pixels
+            .chunks(3)
+            .any(|rgb| rgb[0] > 200 && rgb[1] < 80 && rgb[2] < 80),
+        "red shadow or underline missing"
+    );
+}
+

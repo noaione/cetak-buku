@@ -65,7 +65,10 @@ pub fn parse(source: &str) -> Result<MathRoot, ParseError> {
         styles.display_style = None;
     }
     if !styles.is_empty() {
-        children = vec![Node::Styled { styles, children }];
+        children = vec![Node::Styled {
+            styles: Box::new(styles),
+            children,
+        }];
     }
     Ok(MathRoot {
         display,
@@ -107,7 +110,7 @@ fn parse_node(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
         parsed
     } else {
         Node::Styled {
-            styles,
+            styles: Box::new(styles),
             children: vec![parsed],
         }
     }
@@ -155,6 +158,20 @@ fn apply_style_string(style: &str, styles: &mut StyleOverrides) {
         };
         let name = name.trim().to_ascii_lowercase();
         let value = value.trim();
+        if name == "--math-effect" {
+            if let Ok(id) = value.parse::<usize>() {
+                styles.effect = Some(id);
+            }
+            continue;
+        }
+        if name == "--math-shadow" {
+            styles.shadow = value == "1";
+            continue;
+        }
+        if name == "--math-decoration" {
+            styles.decoration = value == "1";
+            continue;
+        }
         if let Ok(px) = parse_px(value) {
             match name.as_str() {
                 "padding-top" => styles.padding.get_or_insert([0.0; 4])[0] = px,
@@ -464,7 +481,7 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
         // `<merror>` renders its contents with the Core user-agent styling:
         // a red border over a light-yellow background.
         "merror" => Node::Styled {
-            styles: StyleOverrides {
+            styles: Box::new(StyleOverrides {
                 background: Some(Color::rgb(0xFF, 0xFF, 0xE0)),
                 box_border: Some(
                     [BorderSide {
@@ -474,7 +491,7 @@ fn parse_element(node: roxmltree::Node, warnings: &mut Vec<Warning>) -> Node {
                     }; 4],
                 ),
                 ..StyleOverrides::default()
-            },
+            }),
             children: parse_children(node, warnings),
         },
         // Deprecated `<mfenced>` desugars to its equivalent mrow: open fence,
@@ -758,10 +775,7 @@ fn parse_phrasing(parent: roxmltree::Node) -> Vec<Node> {
             continue;
         }
         if child.tag_name().name() == "br" {
-            out.push(Node::Text {
-                text: " ".to_owned(),
-                source: " ".to_owned(),
-            });
+            out.push(Node::Break);
             continue;
         }
         let mut parsed = parse_phrasing(child);
@@ -799,7 +813,7 @@ fn parse_phrasing(parent: roxmltree::Node) -> Vec<Node> {
             out.push(inner);
         } else {
             out.push(Node::Styled {
-                styles,
+                styles: Box::new(styles),
                 children: vec![inner],
             });
         }

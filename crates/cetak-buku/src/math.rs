@@ -11,8 +11,8 @@ use crate::css::FontFace;
 use crate::doc::{Document, Kind};
 use crate::font::{Face, Fonts, TextKind};
 use crate::style::{
-    BasicShape, BoxSizing, Case, Display, Length, LineHeight, Position, Property, Style, Styles,
-    TextDirection, Unit, Visibility,
+    BlendMode, BorderStyle, BoxSizing, Case, Display, Length, LineHeight, Position, Property,
+    Style, Styles, TextDirection, Unit, Visibility, px,
 };
 
 /// A laid out formula, in CSS pixels, with its baseline at `y = 0` before painting.
@@ -24,6 +24,7 @@ pub struct Math {
     pub descent: f64,
     pub items: Vec<Item>,
     pub words: Vec<MathWord>,
+    pub root_style: Rc<Style>,
 }
 
 /// A token of the formula, for `Page::words`.
@@ -77,6 +78,16 @@ pub enum Item {
         height: f64,
         color: [u8; 4],
     },
+    Group {
+        style: Rc<Style>,
+        x: f64,
+        y: f64,
+        width: f64,
+        height: f64,
+        shadow: bool,
+        decoration: bool,
+        items: Vec<Item>,
+    },
 }
 
 /// A face selection for one MathML element, or one inherited by its subtree.
@@ -99,6 +110,7 @@ struct Builder<'a, 'b, 'c> {
     root_font_size: f64,
     root_line_height: f64,
     specs: Vec<FaceSpec>,
+    effects: Vec<Style>,
 }
 
 impl Builder<'_, '_, '_> {
@@ -184,6 +196,7 @@ pub fn of<'a, 'b, 'c>(
         .cloned()
         .unwrap_or_default();
     let (glyph, math, stack) = fonts.math_faces(&root_style, kind, css_faces, files)?;
+    let root_line = line_height_px(&root_style, &glyph);
     let page_root = styles
         .first()
         .and_then(Option::as_deref)
@@ -196,15 +209,16 @@ pub fn of<'a, 'b, 'c>(
         first_lines,
         flows: kind.flows,
         root_font_size: page_root.em(),
-        root_line_height: line_height_px(&page_root),
+        root_line_height: root_line,
         specs: vec![FaceSpec {
             glyph,
             math,
             stack,
-            style: root_style,
+            style: root_style.clone(),
             language: kind.language.to_owned(),
             flows: kind.flows,
         }],
+        effects: Vec::new(),
     };
     let markup = markup(document, styles, node, &mut builder)?;
     let tree = formulary::parse(&markup)
@@ -216,7 +230,8 @@ pub fn of<'a, 'b, 'c>(
         });
     }
 
-    let specs = builder.specs;
+    let specs = std::mem::take(&mut builder.specs);
+    let effects = std::mem::take(&mut builder.effects);
     let mut missing = vec![Vec::new(); specs.len()];
     collect_missing(&tree.children, 0, &specs, &mut missing);
 
@@ -314,80 +329,7 @@ pub fn of<'a, 'b, 'c>(
         },
     );
     let color = |one: formulary::Color| Some([one.r, one.g, one.b, one.a]);
-    let mut items = Vec::with_capacity(laid.items.len());
-    for item in laid.items {
-        match item {
-            formulary::Item::Glyph {
-                id,
-                x,
-                y,
-                size,
-                advance,
-                color: ink,
-                mirrored,
-            } => items.push(Item::Glyph {
-                glyph: u32::from(id.0),
-                face: id.face(),
-                x: f64::from(x),
-                y: f64::from(y),
-                size: f64::from(size),
-                advance: f64::from(advance),
-                color: ink.and_then(color),
-                mirrored,
-            }),
-            formulary::Item::Rule {
-                x,
-                y,
-                w,
-                h,
-                color: ink,
-            } => items.push(Item::Rule {
-                x: f64::from(x),
-                y: f64::from(y),
-                width: f64::from(w),
-                height: f64::from(h),
-                color: ink.and_then(color),
-            }),
-            formulary::Item::Border {
-                x,
-                y,
-                w,
-                h,
-                color: ink,
-                style,
-            } => items.push(Item::Border {
-                x: f64::from(x),
-                y: f64::from(y),
-                width: f64::from(w),
-                height: f64::from(h),
-                color: ink.and_then(color),
-                style: match style {
-                    formulary::ast::LineStyle::Solid => crate::style::BorderStyle::Solid,
-                    formulary::ast::LineStyle::Dashed => crate::style::BorderStyle::Dashed,
-                    formulary::ast::LineStyle::Dotted => crate::style::BorderStyle::Dotted,
-                    formulary::ast::LineStyle::Double => crate::style::BorderStyle::Double,
-                    formulary::ast::LineStyle::Inset => crate::style::BorderStyle::Inset,
-                    formulary::ast::LineStyle::Outset => crate::style::BorderStyle::Outset,
-                    formulary::ast::LineStyle::Groove => crate::style::BorderStyle::Groove,
-                    formulary::ast::LineStyle::Ridge => crate::style::BorderStyle::Ridge,
-                },
-            }),
-            formulary::Item::Background {
-                x,
-                y,
-                w,
-                h,
-                color: ink,
-            } => items.push(Item::Background {
-                x: f64::from(x),
-                y: f64::from(y),
-                width: f64::from(w),
-                height: f64::from(h),
-                color: [ink.r, ink.g, ink.b, ink.a],
-            }),
-            _ => {}
-        }
-    }
+    let items = convert_items(laid.items, &effects, &color);
     let items = merge_backgrounds(items);
     Ok(Math {
         faces,
@@ -395,6 +337,7 @@ pub fn of<'a, 'b, 'c>(
         ascent: f64::from(laid.ascent).max(0.0),
         descent: f64::from(laid.descent).max(0.0),
         items,
+        root_style: Rc::new(root_style),
         words: laid
             .words
             .into_iter()
@@ -410,6 +353,111 @@ pub fn of<'a, 'b, 'c>(
     })
 }
 
+fn convert_items(
+    items: Vec<formulary::Item>,
+    effects: &[Style],
+    color: &impl Fn(formulary::Color) -> Option<[u8; 4]>,
+) -> Vec<Item> {
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            formulary::Item::Glyph {
+                id,
+                x,
+                y,
+                size,
+                advance,
+                color: ink,
+                mirrored,
+            } => out.push(Item::Glyph {
+                glyph: u32::from(id.0),
+                face: id.face(),
+                x: f64::from(x),
+                y: f64::from(y),
+                size: f64::from(size),
+                advance: f64::from(advance),
+                color: ink.and_then(color),
+                mirrored,
+            }),
+            formulary::Item::Rule {
+                x,
+                y,
+                w,
+                h,
+                color: ink,
+            } => out.push(Item::Rule {
+                x: f64::from(x),
+                y: f64::from(y),
+                width: f64::from(w),
+                height: f64::from(h),
+                color: ink.and_then(color),
+            }),
+            formulary::Item::Border {
+                x,
+                y,
+                w,
+                h,
+                color: ink,
+                style,
+            } => out.push(Item::Border {
+                x: f64::from(x),
+                y: f64::from(y),
+                width: f64::from(w),
+                height: f64::from(h),
+                color: ink.and_then(color),
+                style: match style {
+                    formulary::ast::LineStyle::Solid => BorderStyle::Solid,
+                    formulary::ast::LineStyle::Dashed => BorderStyle::Dashed,
+                    formulary::ast::LineStyle::Dotted => BorderStyle::Dotted,
+                    formulary::ast::LineStyle::Double => BorderStyle::Double,
+                    formulary::ast::LineStyle::Inset => BorderStyle::Inset,
+                    formulary::ast::LineStyle::Outset => BorderStyle::Outset,
+                    formulary::ast::LineStyle::Groove => BorderStyle::Groove,
+                    formulary::ast::LineStyle::Ridge => BorderStyle::Ridge,
+                },
+            }),
+            formulary::Item::Background {
+                x,
+                y,
+                w,
+                h,
+                color: ink,
+            } => out.push(Item::Background {
+                x: f64::from(x),
+                y: f64::from(y),
+                width: f64::from(w),
+                height: f64::from(h),
+                color: [ink.r, ink.g, ink.b, ink.a],
+            }),
+            formulary::Item::Group {
+                effect,
+                x,
+                y,
+                width,
+                height,
+                shadow,
+                decoration,
+                items,
+            } => {
+                if let Some(style) = effects.get(effect) {
+                    out.push(Item::Group {
+                        style: Rc::new(style.clone()),
+                        x: f64::from(x),
+                        y: f64::from(y),
+                        width: f64::from(width),
+                        height: f64::from(height),
+                        shadow,
+                        decoration,
+                        items: convert_items(items, effects, color),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 fn css_length(length: Length) -> Option<String> {
     match length.unit {
         Unit::Px => Some(format!("{}px", length.value)),
@@ -418,9 +466,12 @@ fn css_length(length: Length) -> Option<String> {
     }
 }
 
-fn line_height_px(style: &Style) -> f64 {
+fn line_height_px(style: &Style, face: &Face) -> f64 {
     match style.line_height {
-        LineHeight::Normal => style.em() * 1.2,
+        LineHeight::Normal => {
+            let metrics = face.metrics(style.em());
+            metrics.ascent + metrics.descent + metrics.gap
+        }
         LineHeight::Times(times) => style.em() * times,
         LineHeight::Is(length) => length.of(style.em()),
     }
@@ -468,6 +519,39 @@ fn transformed(text: &str, case: Case) -> String {
                 .collect()
         }
     }
+}
+
+fn math_size(text: &str, inherited: f64) -> Option<f64> {
+    let text = text.trim();
+    if let Some(percent) = text.strip_suffix('%') {
+        let value: f64 = percent.trim().parse().ok()?;
+        return Some(inherited * value / 100.0);
+    }
+    if let Some(em) = text.strip_suffix("em") {
+        let value: f64 = em.trim().parse().ok()?;
+        return Some(inherited * value);
+    }
+    if let Some(px) = text.strip_suffix("px") {
+        let value: f64 = px.trim().parse().ok()?;
+        return Some(value);
+    }
+    None
+}
+
+fn math_effects(style: &Style) -> bool {
+    style.opacity != 1.0
+        || style.has_transform()
+        || !style.filter.is_empty()
+        || style.mix_blend_mode != BlendMode::Normal
+        || style.isolated
+        || style.clip_path.is_some()
+        || !style.mask_image.is_empty()
+        || style.mask_box_image.is_some()
+        || style.box_reflect.is_some()
+        || !style.background_image.is_empty()
+        || !style.box_shadow.is_empty()
+        || style.is_round()
+        || !matches!(style.outline_style, BorderStyle::None | BorderStyle::Hidden)
 }
 
 fn write_node<'a, 'b, 'c>(
@@ -521,8 +605,8 @@ fn write_node<'a, 'b, 'c>(
             let has_background = style.specified(Property::BackgroundColor) && !is_root;
             let size = style.em();
             let has_size = style.specified(Property::FontSize);
-            let line = line_height_px(&style);
-            let parent_line = line_height_px(&parent_style);
+            let line = line_height_px(&style, &builder.specs[face].glyph);
+            let parent_line = line_height_px(&parent_style, &builder.specs[parent_face].glyph);
 
             // Computed CSS that formulary understands, as a compact style
             // string. Box geometry belongs to the surrounding page for the
@@ -532,6 +616,39 @@ fn write_node<'a, 'b, 'c>(
                 use std::fmt::Write as _;
                 let _ = write!(css, "{name}:{value};");
             };
+            let own_shadow =
+                !style.text_shadow.is_empty() && style.text_shadow != parent_style.text_shadow;
+            let own_decoration = style.text_decoration.iter().any(|&line| line);
+            if !is_root && (math_effects(&style) || own_shadow || own_decoration) {
+                let id = builder.effects.len();
+                let mut effect_style = style.clone();
+                if !style.specified(Property::BackgroundColor)
+                    && let Some(attr) = element.get("mathbackground")
+                    && let Some(found) = crate::css::color_value(attr)
+                {
+                    effect_style.background_color = found;
+                }
+                if !style.specified(Property::Color)
+                    && let Some(attr) = element.get("mathcolor")
+                    && let Some(found) = crate::css::color_value(attr)
+                {
+                    effect_style.color = found;
+                }
+                if !style.specified(Property::FontSize)
+                    && let Some(attr) = element.get("mathsize")
+                    && let Some(size) = math_size(attr, style.em())
+                {
+                    effect_style.font_size = px(size);
+                }
+                builder.effects.push(effect_style);
+                put("--math-effect", id.to_string());
+                if own_shadow {
+                    put("--math-shadow", "1".into());
+                }
+                if own_decoration {
+                    put("--math-decoration", "1".into());
+                }
+            }
             if is_root {
                 put("line-height", format!("{line}px"));
                 put("--math-rem", format!("{}px", builder.root_font_size));
@@ -653,15 +770,6 @@ fn write_node<'a, 'b, 'c>(
                         && let Some(text) = css_length(length)
                     {
                         put(name, text);
-                    }
-                }
-                if let Some(clip) = &style.clip_path
-                    && let BasicShape::Inset(sides, _) = &clip.shape
-                {
-                    let sides: Vec<String> =
-                        sides.iter().filter_map(|&one| css_length(one)).collect();
-                    if sides.len() == 4 {
-                        put("clip-path", format!("inset({})", sides.join(" ")));
                     }
                 }
             }
@@ -865,6 +973,7 @@ fn collect_node_missing(
         }
     };
     match node {
+        Node::Break => {}
         Node::Identifier { text, .. }
         | Node::Number { text, .. }
         | Node::Text { text, .. }

@@ -117,6 +117,7 @@ pub fn to_svg_with_fonts(layout: &Layout, fonts: &[MathFont]) -> String {
                     fill(Some(color))
                 );
             }
+            Item::Group { .. } => {}
         }
     }
     svg.push_str("</g>\n</svg>\n");

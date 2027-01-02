@@ -20,13 +20,15 @@ use vello_cpu::{
     Image as Brush, ImageSource, Mask, PixelMetadata, Pixmap, RenderContext, Resources,
 };
 
+use crate::font::Face;
 use crate::layout::{Fragment, Picture, Piece, Rect, Text};
 use crate::math::{self, Item as MathItem};
 use crate::pixels::{self, Drawn as Made, Images, Loaded, Pixels};
 use crate::style::{
     BasicShape, BgBox, BgImage, BgSize, BlendMode, BorderStyle, BoxReflect, ClipPath, Color,
     FilterOp, GradientKind, ImageSide, Length, LineStyle, ListStyle, MaskComposite, MaskMode,
-    ReflectSide, Repeat, ShapeBase, ShapeCommand, Style, Visibility, WritingMode, fitting, px,
+    ReflectSide, Repeat, ShapeBase, ShapeCommand, SkipInk, Style, Visibility, WritingMode, fitting,
+    px,
 };
 use crate::svg::Svg;
 use crate::{Files, PaintError, Word};
@@ -167,6 +169,7 @@ pub(crate) fn svg_fragment(
         prefix,
         element,
         images,
+        bg_images,
         next: 0,
         defs: String::new(),
         body: String::new(),
@@ -189,6 +192,7 @@ struct AsSvg<'a> {
     prefix: &'a str,
     element: &'a str,
     images: &'a [Loaded],
+    bg_images: &'a BgMap,
     next: usize,
     defs: String,
     body: String,
@@ -342,6 +346,7 @@ pub(crate) fn fragment_png(
         images,
         library,
         files,
+        bg_images,
     };
     let pixels = render(&ops, book, (size, &spare), Affine::scale(factor), false)?;
     Ok(png_data_url(pixels))
@@ -1174,6 +1179,28 @@ impl AsSvg<'_> {
             _ => 1.0,
         };
         let top = rect.y + math.ascent * scale;
+        let root = &math.root_style;
+        if root.text_decoration.iter().any(|&line| line) {
+            self.emit_math_decorations(math, root, &math.items, rect, top, scale, false);
+        }
+        let region = Area::new(rect.x, rect.y, rect.x + rect.width, rect.y + rect.height);
+        self.emit_math_shadows(math, root, &math.items, rect, top, scale, region);
+        self.emit_math_items(math, &math.items, rect, scale, inherited)?;
+        if root.text_decoration.iter().any(|&line| line) {
+            self.emit_math_decorations(math, root, &math.items, rect, top, scale, true);
+        }
+        Ok(())
+    }
+
+    fn emit_math_items(
+        &mut self,
+        math: &math::Math,
+        items: &[MathItem],
+        rect: Rect,
+        scale: f64,
+        inherited: [u8; 4],
+    ) -> Result<(), PaintError> {
+        let top = rect.y + math.ascent * scale;
         let area = |x: f64, y: f64, width: f64, height: f64| {
             Area::new(
                 rect.x + x * scale,
@@ -1194,8 +1221,8 @@ impl AsSvg<'_> {
             );
         };
         let mut at = 0;
-        while at < math.items.len() {
-            if let Some(border) = math_border_box(&math.items[at..], inherited) {
+        while at < items.len() {
+            if let Some(border) = math_border_box(&items[at..], inherited) {
                 let local = Rect {
                     x: rect.x + border.x * scale,
                     y: top + border.y * scale,
@@ -1222,7 +1249,7 @@ impl AsSvg<'_> {
                 at += 4;
                 continue;
             }
-            match math.items[at] {
+            match &items[at] {
                 MathItem::Background {
                     x,
                     y,
@@ -1236,14 +1263,14 @@ impl AsSvg<'_> {
                     width,
                     height,
                     color: Some(color),
-                } => fill(&mut self.body, area(x, y, width, height), color),
+                } => fill(&mut self.body, area(*x, *y, *width, *height), *color),
                 MathItem::Rule {
                     x,
                     y,
                     width,
                     height,
                     color: None,
-                } => fill(&mut self.body, area(x, y, width, height), inherited),
+                } => fill(&mut self.body, area(*x, *y, *width, *height), inherited),
                 MathItem::Glyph {
                     glyph,
                     face,
@@ -1255,12 +1282,12 @@ impl AsSvg<'_> {
                     mirrored,
                 } => {
                     let mut path = BezPath::new();
-                    math.faces[usize::from(face)].outline_math(
-                        glyph,
-                        size * scale,
-                        (rect.x + x * scale, top + y * scale),
-                        mirrored,
-                        advance * scale,
+                    math.faces[usize::from(*face)].outline_math(
+                        *glyph,
+                        *size * scale,
+                        (rect.x + *x * scale, top + *y * scale),
+                        *mirrored,
+                        *advance * scale,
                         &mut path,
                     );
                     let _ = write!(
@@ -1279,13 +1306,354 @@ impl AsSvg<'_> {
                     ..
                 } => fill(
                     &mut self.body,
-                    area(x, y, width, height),
+                    area(*x, *y, *width, *height),
                     color.unwrap_or(inherited),
                 ),
+                MathItem::Group {
+                    style,
+                    x,
+                    y,
+                    width,
+                    height,
+                    shadow,
+                    decoration,
+                    items: children,
+                } => self.emit_math_group(
+                    math,
+                    style,
+                    area(*x, *y, *width, *height),
+                    children,
+                    rect,
+                    scale,
+                    inherited,
+                    *shadow,
+                    *decoration,
+                )?,
             }
             at += 1;
         }
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_math_group(
+        &mut self,
+        math: &math::Math,
+        style: &Style,
+        group: Area,
+        items: &[MathItem],
+        rect: Rect,
+        scale: f64,
+        inherited: [u8; 4],
+        shadow: bool,
+        decoration: bool,
+    ) -> Result<(), PaintError> {
+        let top = rect.y + math.ascent * scale;
+        let mut opened = 0usize;
+        if style.mix_blend_mode != BlendMode::Normal {
+            let _ = write!(
+                self.body,
+                "<g style=\"mix-blend-mode:{}\">",
+                blend_keyword(style.mix_blend_mode)
+            );
+            opened += 1;
+        }
+        if let Some((path, rule)) = math_clip(style, group) {
+            let id = self.add_clip(&path, rule == Fill::EvenOdd);
+            let _ = write!(self.body, "<g clip-path=\"url(#{id})\">");
+            opened += 1;
+        }
+        if !style.mask_image.is_empty() {
+            let layers = math_mask_layers(style, group, self.bg_images);
+            let alpha_only = layers
+                .iter()
+                .all(|layer| !matches!(layer.mode, MaskMode::Luminance));
+            let adds_only = style
+                .mask_composite
+                .iter()
+                .all(|mode| matches!(mode, MaskComposite::Add))
+                || layers.len() <= 1;
+            if layers.len() > 1 && !adds_only {
+                return Err(self.unsupported("a CSS mask with composites in MathML"));
+            }
+            let mut content = String::new();
+            for layer in &layers {
+                content.push_str(&self.capture_ops(&layer.ops)?);
+            }
+            let id = self.next_id();
+            let kind = if alpha_only { "alpha" } else { "luminance" };
+            let _ = write!(
+                self.defs,
+                "<mask id=\"{id}\" maskUnits=\"userSpaceOnUse\" x=\"-100000\" y=\"-100000\" width=\"200000\" height=\"200000\" maskContentUnits=\"userSpaceOnUse\" mask-type=\"{kind}\">{content}</mask>"
+            );
+            let _ = write!(self.body, "<g mask=\"url(#{id})\">");
+            opened += 1;
+        }
+        let opacity = style.opacity;
+        if opacity != 1.0 {
+            let _ = write!(self.body, "<g opacity=\"{opacity}\">");
+            opened += 1;
+        }
+        if !style.filter.is_empty() {
+            let id = self.filter_from_ops(&style.filter, style)?;
+            let _ = write!(self.body, "<g filter=\"url(#{id})\">");
+            opened += 1;
+        }
+        let transform = math_group_transform(style, group);
+        let coeffs = transform.as_coeffs();
+        let identity = coeffs[0] == 1.0
+            && coeffs[1] == 0.0
+            && coeffs[2] == 0.0
+            && coeffs[3] == 1.0
+            && coeffs[4] == 0.0
+            && coeffs[5] == 0.0;
+        if !identity {
+            let _ = write!(
+                self.body,
+                "<g transform=\"matrix({} {} {} {} {} {})\">",
+                coeffs[0], coeffs[1], coeffs[2], coeffs[3], coeffs[4], coeffs[5]
+            );
+            opened += 1;
+        }
+        let chrome = math_chrome(style, group, self.bg_images);
+        if !chrome.is_empty() {
+            self.emit_ops(&chrome)?;
+        }
+        if decoration {
+            self.emit_math_decorations(math, style, items, rect, top, scale, false);
+        }
+        if shadow {
+            self.emit_math_shadows(math, style, items, rect, top, scale, group);
+        }
+        self.emit_math_items(math, items, rect, scale, inherited)?;
+        if decoration {
+            self.emit_math_decorations(math, style, items, rect, top, scale, true);
+        }
+        for _ in 0..opened {
+            self.body.push_str("</g>");
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_math_shadows(
+        &mut self,
+        math: &math::Math,
+        style: &Style,
+        items: &[MathItem],
+        rect: Rect,
+        top: f64,
+        scale: f64,
+        region: Area,
+    ) {
+        if style.text_shadow.is_empty() {
+            return;
+        }
+        let mut body = String::new();
+        for shadow in style.text_shadow.iter().rev() {
+            let [r, g, b, a] = style.rgba(shadow.color);
+            if a == 0 {
+                continue;
+            }
+            let ox = shadow.x.value * scale;
+            let oy = shadow.y.value * scale;
+            let std_dev = (shadow.blur.value * 0.5 * scale).clamp(0.0, 256.0) as f32;
+            let filter = if std_dev > 0.0 {
+                Some(self.add_blur_filter(f64::from(std_dev), region))
+            } else {
+                None
+            };
+            if let Some(id) = &filter {
+                let _ = write!(body, "<g filter=\"url(#{id})\">");
+            }
+            walk_math_glyphs(
+                items,
+                rect,
+                top,
+                scale,
+                Affine::IDENTITY,
+                true,
+                &mut |item, place| {
+                    let mut path = BezPath::new();
+                    math_glyph_outline(math, item, rect, top, scale, &mut path);
+                    if path.elements().is_empty() {
+                        return;
+                    }
+                    let place = place * Affine::translate((ox, oy));
+                    let coeffs = place.as_coeffs();
+                    let identity = coeffs[0] == 1.0
+                        && coeffs[1] == 0.0
+                        && coeffs[2] == 0.0
+                        && coeffs[3] == 1.0
+                        && coeffs[4] == 0.0
+                        && coeffs[5] == 0.0;
+                    let transform = if identity {
+                        String::new()
+                    } else {
+                        format!(
+                            " transform=\"matrix({} {} {} {} {} {})\"",
+                            coeffs[0], coeffs[1], coeffs[2], coeffs[3], coeffs[4], coeffs[5]
+                        )
+                    };
+                    let _ = write!(
+                        body,
+                        "<path d=\"{}\"{}{}/>",
+                        path.to_svg(),
+                        transform,
+                        color_attr("fill", [r, g, b, a])
+                    );
+                },
+            );
+            if filter.is_some() {
+                body.push_str("</g>");
+            }
+        }
+        self.body.push_str(&body);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_math_decorations(
+        &mut self,
+        math: &math::Math,
+        style: &Style,
+        items: &[MathItem],
+        rect: Rect,
+        top: f64,
+        scale: f64,
+        through: bool,
+    ) {
+        let Some(face) = math_first_face(math, items) else {
+            return;
+        };
+        let lines: Vec<MathDecoLine> = math_deco_lines(style, face)
+            .into_iter()
+            .filter(|line| line.through == through)
+            .collect();
+        if lines.is_empty() {
+            return;
+        }
+        let color = style.rgba(style.decoration_color);
+        if color[3] == 0 {
+            return;
+        }
+        let mut body = String::new();
+        walk_math_glyphs(
+            items,
+            rect,
+            top,
+            scale,
+            Affine::IDENTITY,
+            false,
+            &mut |item, place| {
+                let MathItem::Glyph { x, y, advance, .. } = item else {
+                    return;
+                };
+                let left = rect.x + *x * scale;
+                let right = left + *advance * scale;
+                if right <= left {
+                    return;
+                }
+                let baseline = top + *y * scale;
+                let mut glyph_path = BezPath::new();
+                math_glyph_outline(math, item, rect, top, scale, &mut glyph_path);
+                let coeffs = place.as_coeffs();
+                let identity = coeffs[0] == 1.0
+                    && coeffs[1] == 0.0
+                    && coeffs[2] == 0.0
+                    && coeffs[3] == 1.0
+                    && coeffs[4] == 0.0
+                    && coeffs[5] == 0.0;
+                let transform = if identity {
+                    String::new()
+                } else {
+                    format!(
+                        " transform=\"matrix({} {} {} {} {} {})\"",
+                        coeffs[0], coeffs[1], coeffs[2], coeffs[3], coeffs[4], coeffs[5]
+                    )
+                };
+                let _ = write!(body, "<g{transform}>");
+                for line in &lines {
+                    let line_top = baseline + line.top * scale;
+                    let thickness = (line.thickness * scale).max(1.0);
+                    let spans = match line.skip_ink {
+                        true => ink_spans(
+                            &glyph_path,
+                            (left, right),
+                            (line_top, line_top + thickness),
+                            thickness.max(1.5),
+                        ),
+                        false => vec![(left, right)],
+                    };
+                    for (s0, s1) in spans {
+                        if s1 <= s0 {
+                            continue;
+                        }
+                        match line.style {
+                            LineStyle::Solid => {
+                                let _ = write!(
+                                    body,
+                                    "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"{}/>",
+                                    s0,
+                                    line_top,
+                                    s1 - s0,
+                                    thickness,
+                                    color_attr("fill", color)
+                                );
+                            }
+                            LineStyle::Double => {
+                                for top in [line_top, line_top + line.second * scale] {
+                                    let _ = write!(
+                                        body,
+                                        "<rect x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"{}/>",
+                                        s0,
+                                        top,
+                                        s1 - s0,
+                                        thickness,
+                                        color_attr("fill", color)
+                                    );
+                                }
+                            }
+                            style @ (LineStyle::Dotted | LineStyle::Dashed) => {
+                                let border = if style == LineStyle::Dotted {
+                                    BorderStyle::Dotted
+                                } else {
+                                    BorderStyle::Dashed
+                                };
+                                let rounded = thickness.round();
+                                let middle =
+                                    (line_top + thickness / 2.0).floor() + rounded % 2.0 / 2.0;
+                                let round = border == BorderStyle::Dotted && rounded > 3.0;
+                                let inset = if round { rounded / 2.0 } else { 0.0 };
+                                let mut path = BezPath::new();
+                                path.move_to((s0 + inset, middle));
+                                path.line_to(((s1 - inset).max(s0 + inset), middle));
+                                let _ = write!(
+                                    body,
+                                    "<path d=\"{}\"{}/>",
+                                    dashed(&path, rounded, border).to_svg(),
+                                    color_attr("fill", color)
+                                );
+                            }
+                            LineStyle::Wavy => {
+                                let _ = write!(
+                                    body,
+                                    "<path d=\"{}\" fill=\"none\" stroke=\"#{:02x}{:02x}{:02x}\" stroke-opacity=\"{}\" stroke-width=\"{}\" />",
+                                    wave(s0, s1, line_top + line.second * scale, thickness)
+                                        .to_svg(),
+                                    color[0],
+                                    color[1],
+                                    color[2],
+                                    f64::from(color[3]) / 255.0,
+                                    thickness
+                                );
+                            }
+                        }
+                    }
+                }
+                body.push_str("</g>");
+            },
+        );
+        self.body.push_str(&body);
     }
 
     fn filter_from_ops(
@@ -1427,15 +1795,18 @@ fn find_words(ops: &[Op], order: &HashMap<usize, usize>, all: &mut Vec<(usize, W
                     (true, true) => rect.width / math.width,
                     _ => 1.0,
                 };
+                let formula_top = rect.y + math.ascent * scale;
                 for word in &math.words {
                     let metrics = math.faces[usize::from(word.face)].metrics(word.size * scale);
-                    let top = rect.y + math.ascent * scale + word.baseline * scale - metrics.ascent;
+                    let top = formula_top + word.baseline * scale - metrics.ascent;
                     let area = Area::new(
                         rect.x + word.x * scale,
                         top,
                         rect.x + (word.x + word.width) * scale,
                         top + metrics.ascent + metrics.descent,
                     );
+                    let affine = math_word_affine(math, word, *rect, formula_top, scale);
+                    let area = affine.transform_rect_bbox(area);
                     let area = op.place.transform_rect_bbox(area);
                     all.push((
                         at,
@@ -1452,6 +1823,60 @@ fn find_words(ops: &[Op], order: &HashMap<usize, usize>, all: &mut Vec<(usize, W
             _ => {}
         }
     }
+}
+
+fn math_word_affine(
+    math: &math::Math,
+    word: &math::MathWord,
+    rect: Rect,
+    top: f64,
+    scale: f64,
+) -> Affine {
+    fn walk(
+        items: &[MathItem],
+        word: &math::MathWord,
+        rect: Rect,
+        top: f64,
+        scale: f64,
+        affine: Affine,
+    ) -> Affine {
+        let mut found = affine;
+        for item in items {
+            let MathItem::Group {
+                style,
+                x,
+                y,
+                width,
+                height,
+                items: children,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            let inside = word.x >= *x - 1e-3
+                && word.x <= *x + *width + 1e-3
+                && word.baseline >= *y - 1e-3
+                && word.baseline <= *y + *height + 1e-3;
+            let next = if inside {
+                let group = Area::new(
+                    rect.x + *x * scale,
+                    top + *y * scale,
+                    rect.x + (*x + *width) * scale,
+                    top + (*y + *height) * scale,
+                );
+                let local = math_group_transform(style, group);
+                found = affine * local;
+                found
+            } else {
+                affine
+            };
+            found = walk(children, word, rect, top, scale, next);
+        }
+        found
+    }
+    let _ = math;
+    walk(&math.items, word, rect, top, scale, Affine::IDENTITY)
 }
 
 /// How a page becomes pixels.
@@ -1624,6 +2049,7 @@ pub fn draw(
                 images,
                 library,
                 files,
+                bg_images,
             },
             (size, spare),
             view,
@@ -3970,6 +4396,7 @@ struct Book<'a> {
     images: &'a [Loaded],
     library: &'a dyn Images,
     files: &'a Files<'a>,
+    bg_images: &'a BgMap,
 }
 
 /// The memory of pages that are done.
@@ -4510,7 +4937,9 @@ fn render_ops(
                 drawing.draw(context, book.library, view * op.place * place)?;
                 context.pop_clip();
             }
-            What::Math(math, rect, color) => render_math(context, math, *rect, *color, place),
+            What::Math(math, rect, color) => {
+                render_math(context, math, *rect, *color, place, book, book.bg_images)?
+            }
             What::Text(text) => render_text(context, text),
             What::Together(opacity, ops) => {
                 context.push_opacity_layer(*opacity as f32);
@@ -4926,13 +5355,798 @@ fn render_lines(context: &mut RenderContext, text: &Text, path: &BezPath, throug
     }
 }
 
+/// The transform of a MathML element's box in the coordinates of its formula.
+fn math_group_transform(style: &Style, rect: Area) -> Affine {
+    if !style.has_transform() {
+        return Affine::IDENTITY;
+    }
+    let (width, height) = (rect.width(), rect.height());
+    let [left, top] = style.transform_origin;
+    let origin = Point::new(left.of(width), top.of(height)).to_vec2();
+    Affine::translate((rect.x0, rect.y0))
+        * Affine::translate(origin)
+        * Affine::new(style.transformed((width, height)))
+        * Affine::translate(-origin)
+        * Affine::translate((-rect.x0, -rect.y0))
+}
+
+/// The background, border, shadow and outline of one MathML element.
+fn math_chrome<'a>(style: &Style, rect: Area, bg_images: &BgMap) -> Vec<Op<'a>> {
+    let mut out = Vec::new();
+    if style.visibility != Visibility::Visible {
+        return out;
+    }
+    let whole = Rect {
+        x: rect.x0,
+        y: rect.y0,
+        width: rect.width(),
+        height: rect.height(),
+    };
+    let state = State {
+        place: Affine::IDENTITY,
+        clips: Rc::default(),
+    };
+    look(
+        style,
+        whole,
+        style.border(),
+        true,
+        &state,
+        bg_images,
+        &mut out,
+    );
+    out
+}
+
+/// What `clip-path` leaves of a box in MathML, in the coordinates of the formula.
+fn math_clip(style: &Style, whole: Area) -> Option<(BezPath, Fill)> {
+    let ClipPath { shape, area: kind } = style.clip_path.as_ref()?;
+    let round = style.corners((whole.width(), whole.height()));
+    let (inside, corners) = bg_box(*kind, whole, style.border(), round, style);
+    let (x, y, width, height) = (inside.x0, inside.y0, inside.width(), inside.height());
+    let round_path = |radius: (f64, f64), center: (f64, f64)| {
+        let radius = (radius.0.max(1e-6), radius.1.max(1e-6));
+        Ellipse::new((x + center.0, y + center.1), radius, 0.0).to_path(0.01)
+    };
+    let (path, rule) = match shape {
+        BasicShape::None => return Some((rounded(inside, corners), Fill::NonZero)),
+        BasicShape::Circle { radius, center } => {
+            let (cx, cy) = (center[0].of(width), center[1].of(height));
+            let whole = width.hypot(height) / std::f64::consts::SQRT_2;
+            let radius = radius.of(&[cx, width - cx, cy, height - cy], whole);
+            (round_path((radius, radius), (cx, cy)), Fill::NonZero)
+        }
+        BasicShape::Ellipse { radius, center } => {
+            let (cx, cy) = (center[0].of(width), center[1].of(height));
+            let across = radius[0].of(&[cx, width - cx], width);
+            let down = radius[1].of(&[cy, height - cy], height);
+            (round_path((across, down), (cx, cy)), Fill::NonZero)
+        }
+        BasicShape::Inset([top, right, bottom, left], corners) => {
+            let (x0, y0) = (left.of(width), top.of(height));
+            let x1 = (width - right.of(width)).max(x0);
+            let y1 = (height - bottom.of(height)).max(y0);
+            let corners = (**corners).map(|[across, down]| (across.of(width), down.of(height)));
+            let corners = fitting(corners, (x1 - x0, y1 - y0));
+            let inside = Area::new(x + x0, y + y0, x + x1, y + y1);
+            (rounded(inside, corners), Fill::NonZero)
+        }
+        BasicShape::Polygon(is_even_odd, points) => {
+            let mut path = BezPath::new();
+            for (at, [across, down]) in points.iter().enumerate() {
+                let point = (x + across.of(width), y + down.of(height));
+                match at {
+                    0 => path.move_to(point),
+                    _ => path.line_to(point),
+                }
+            }
+            path.close_path();
+            (path, rule_of(*is_even_odd))
+        }
+        BasicShape::Path(is_even_odd, path) => (
+            Affine::translate((x, y)) * path.clone(),
+            rule_of(*is_even_odd),
+        ),
+        BasicShape::PathIn(is_even_odd, path) => (
+            Affine::new([width, 0.0, 0.0, height, x, y]) * path.clone(),
+            rule_of(*is_even_odd),
+        ),
+        BasicShape::Shape {
+            even_odd,
+            from,
+            commands,
+        } => {
+            let mut path = shape_path(from, commands, width, height);
+            path.apply_affine(Affine::translate((x, y)));
+            (path, rule_of(*even_odd))
+        }
+        BasicShape::Reference { .. } => return None,
+    };
+    Some((path, rule))
+}
+
+struct MathDecoLine {
+    top: f64,
+    thickness: f64,
+    style: LineStyle,
+    second: f64,
+    through: bool,
+    skip_ink: bool,
+}
+
+fn math_deco_lines(style: &Style, face: &Face) -> Vec<MathDecoLine> {
+    let [under, over, through] = style.text_decoration;
+    let em = style.em();
+    let metrics = face.metrics(em);
+    let exact = face.thickness(style.decoration_thickness, em);
+    let thickness = exact.floor();
+    let far = style.underline_offset.map_or(0.0, |far| far.of(em));
+    let below = metrics.descent + 1.0;
+    let above = -metrics.ascent - thickness;
+    let first = if style.underline_place.under {
+        below + far
+    } else if style.underline_offset.is_some() {
+        far
+    } else {
+        (exact / 2.0 - 1e-6).ceil().max(1.0)
+    };
+    let other = above;
+    let middle = (metrics.ascent * 2.0 / 3.0 - exact / 2.0).round() - metrics.ascent;
+    let is_wave = style.decoration_style == LineStyle::Wavy;
+    let next = exact + 1.0;
+    let (next, next_middle) = if is_wave {
+        (next, 0.0)
+    } else {
+        (next.round(), next.floor())
+    };
+    let skip_under = style.skip_ink != SkipInk::None;
+    let skip_over = style.skip_ink == SkipInk::All;
+    [
+        (under, first, next, false, skip_under),
+        (over, other, -next, false, skip_over),
+        (through, middle, next_middle, true, false),
+    ]
+    .into_iter()
+    .filter(|line| line.0)
+    .map(|(_, top, second, through, skip_ink)| MathDecoLine {
+        top,
+        thickness,
+        style: style.decoration_style,
+        second,
+        through,
+        skip_ink,
+    })
+    .collect()
+}
+
+fn math_first_face<'a>(math: &'a math::Math, items: &[MathItem]) -> Option<&'a Arc<Face>> {
+    for item in items {
+        match item {
+            MathItem::Glyph { face, .. } => {
+                if let Some(found) = math.faces.get(usize::from(*face)) {
+                    return Some(found);
+                }
+            }
+            MathItem::Group { items, .. } => {
+                if let Some(found) = math_first_face(math, items) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    math.faces.first()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_math_glyphs<F: FnMut(&MathItem, Affine)>(
+    items: &[MathItem],
+    rect: Rect,
+    top: f64,
+    scale: f64,
+    transform: Affine,
+    skip_own_shadow: bool,
+    f: &mut F,
+) {
+    let area = |x: f64, y: f64, width: f64, height: f64| {
+        Area::new(
+            rect.x + x * scale,
+            top + y * scale,
+            rect.x + (x + width) * scale,
+            top + (y + height) * scale,
+        )
+    };
+    for item in items {
+        match item {
+            MathItem::Glyph { .. } => f(item, transform),
+            MathItem::Group {
+                style,
+                x,
+                y,
+                width,
+                height,
+                shadow,
+                items: children,
+                ..
+            } => {
+                if skip_own_shadow && *shadow {
+                    continue;
+                }
+                let group = area(*x, *y, *width, *height);
+                let transform = transform * math_group_transform(style, group);
+                walk_math_glyphs(children, rect, top, scale, transform, skip_own_shadow, f);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn math_glyph_outline(
+    math: &math::Math,
+    item: &MathItem,
+    rect: Rect,
+    top: f64,
+    scale: f64,
+    out: &mut BezPath,
+) {
+    if let MathItem::Glyph {
+        glyph,
+        face,
+        x,
+        y,
+        size,
+        advance,
+        mirrored,
+        ..
+    } = item
+    {
+        math.faces[usize::from(*face)].outline_math(
+            *glyph,
+            *size * scale,
+            (rect.x + *x * scale, top + *y * scale),
+            *mirrored,
+            *advance * scale,
+            out,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_math_shadows(
+    context: &mut RenderContext,
+    math: &math::Math,
+    style: &Style,
+    items: &[MathItem],
+    rect: Rect,
+    top: f64,
+    scale: f64,
+    transform: Affine,
+) {
+    if style.text_shadow.is_empty() {
+        return;
+    }
+    for shadow in style.text_shadow.iter().rev() {
+        let [r, g, b, a] = style.rgba(shadow.color);
+        if a == 0 {
+            continue;
+        }
+        let ox = shadow.x.value * scale;
+        let oy = shadow.y.value * scale;
+        let std_dev = (shadow.blur.value * 0.5 * scale).clamp(0.0, 256.0) as f32;
+        context.set_paint(paint([r, g, b, a]));
+        if std_dev > 0.0 {
+            context.push_filter_layer(Filter::from_primitive(FilterPrimitive::gaussian_blur(
+                std_dev,
+                EdgeMode::default(),
+            )));
+        }
+        walk_math_glyphs(
+            items,
+            rect,
+            top,
+            scale,
+            transform,
+            true,
+            &mut |item, place| {
+                let mut path = BezPath::new();
+                math_glyph_outline(math, item, rect, top, scale, &mut path);
+                if ox != 0.0 || oy != 0.0 {
+                    path.apply_affine(Affine::translate((ox, oy)));
+                }
+                if !path.elements().is_empty() {
+                    context.set_transform(place);
+                    context.fill_path(&path);
+                }
+            },
+        );
+        if std_dev > 0.0 {
+            context.pop_layer();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_math_decorations(
+    context: &mut RenderContext,
+    math: &math::Math,
+    style: &Style,
+    items: &[MathItem],
+    rect: Rect,
+    top: f64,
+    scale: f64,
+    transform: Affine,
+    through: bool,
+) {
+    let Some(face) = math_first_face(math, items) else {
+        return;
+    };
+    let lines: Vec<MathDecoLine> = math_deco_lines(style, face)
+        .into_iter()
+        .filter(|line| line.through == through)
+        .collect();
+    if lines.is_empty() {
+        return;
+    }
+    let color = style.rgba(style.decoration_color);
+    if color[3] == 0 {
+        return;
+    }
+    context.set_paint(paint(color));
+    walk_math_glyphs(
+        items,
+        rect,
+        top,
+        scale,
+        transform,
+        false,
+        &mut |item, place| {
+            let MathItem::Glyph { x, y, advance, .. } = item else {
+                return;
+            };
+            let left = rect.x + *x * scale;
+            let right = left + *advance * scale;
+            if right <= left {
+                return;
+            }
+            let baseline = top + *y * scale;
+            let mut glyph_path = BezPath::new();
+            math_glyph_outline(math, item, rect, top, scale, &mut glyph_path);
+            for line in &lines {
+                let line_top = baseline + line.top * scale;
+                let thickness = (line.thickness * scale).max(1.0);
+                context.set_transform(place);
+                let spans = match line.skip_ink {
+                    true => ink_spans(
+                        &glyph_path,
+                        (left, right),
+                        (line_top, line_top + thickness),
+                        thickness.max(1.5),
+                    ),
+                    false => vec![(left, right)],
+                };
+                for (s0, s1) in spans {
+                    if s1 <= s0 {
+                        continue;
+                    }
+                    let rect =
+                        |from: f64, to: f64, top: f64| Area::new(from, top, to, top + thickness);
+                    match line.style {
+                        LineStyle::Solid => context.fill_rect(&rect(s0, s1, line_top)),
+                        LineStyle::Double => {
+                            context.fill_rect(&rect(s0, s1, line_top));
+                            context.fill_rect(&rect(s0, s1, line_top + line.second * scale));
+                        }
+                        style @ (LineStyle::Dotted | LineStyle::Dashed) => {
+                            let border = if style == LineStyle::Dotted {
+                                BorderStyle::Dotted
+                            } else {
+                                BorderStyle::Dashed
+                            };
+                            let rounded = thickness.round();
+                            let middle = (line_top + thickness / 2.0).floor() + rounded % 2.0 / 2.0;
+                            let round = border == BorderStyle::Dotted && rounded > 3.0;
+                            let inset = if round { rounded / 2.0 } else { 0.0 };
+                            let mut path = BezPath::new();
+                            path.move_to((s0 + inset, middle));
+                            path.line_to(((s1 - inset).max(s0 + inset), middle));
+                            context.fill_path(&dashed(&path, rounded, border));
+                        }
+                        LineStyle::Wavy => {
+                            context.set_stroke(Stroke::new(thickness));
+                            context.stroke_path(&wave(
+                                s0,
+                                s1,
+                                line_top + line.second * scale,
+                                thickness,
+                            ));
+                        }
+                    }
+                }
+            }
+        },
+    );
+}
+
+fn math_mask_layers<'a>(style: &Style, rect: Area, bg_images: &BgMap) -> Vec<MaskLayer<'a>> {
+    if style.mask_image.is_empty() {
+        return Vec::new();
+    }
+    let round = style.corners((rect.width(), rect.height()));
+    let border = style.border();
+    let (origin_area, _) = bg_box(style.mask_origin, rect, border, round, style);
+    let (clip_area, clip_round) = if style.mask_clip == BgBox::NoClip {
+        (rect, [(0.0, 0.0); 4])
+    } else {
+        bg_box(style.mask_clip, rect, border, round, style)
+    };
+    let shape = rounded(clip_area, clip_round);
+    let mut fake = Style::clone(style);
+    fake.background_image = Rc::clone(&style.mask_image);
+    fake.background_size = Rc::clone(&style.mask_size);
+    fake.background_position = Rc::clone(&style.mask_position);
+    fake.background_repeat = Rc::clone(&style.mask_repeat);
+    let mut found: Vec<(usize, MaskMode, Op<'a>)> = Vec::new();
+    for (at, what) in tiles_indexed(&fake, origin_area, &shape, bg_images) {
+        found.push((
+            at,
+            mask_mode(style, at),
+            Op {
+                place: Affine::IDENTITY,
+                clips: Rc::default(),
+                what,
+            },
+        ));
+    }
+    found.sort_by_key(|(at, ..)| *at);
+    found
+        .into_iter()
+        .map(|(_, mode, op)| MaskLayer {
+            mode,
+            ops: vec![op],
+        })
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn render_math(
     context: &mut RenderContext,
     math: &math::Math,
     rect: Rect,
     inherited: [u8; 4],
     place: Affine,
-) {
+    book: Book,
+    bg_images: &BgMap,
+) -> Result<(), PaintError> {
+    let scale = match (math.width > 0.0, rect.width > 0.0) {
+        (true, true) => rect.width / math.width,
+        _ => 1.0,
+    };
+    let top = rect.y + math.ascent * scale;
+    let root = &math.root_style;
+    if root.text_decoration.iter().any(|&line| line) {
+        draw_math_decorations(
+            context,
+            math,
+            root,
+            &math.items,
+            rect,
+            top,
+            scale,
+            place,
+            false,
+        );
+    }
+    draw_math_shadows(context, math, root, &math.items, rect, top, scale, place);
+    render_math_items(
+        context,
+        math,
+        &math.items,
+        rect,
+        inherited,
+        place,
+        book,
+        bg_images,
+    )?;
+    if root.text_decoration.iter().any(|&line| line) {
+        draw_math_decorations(
+            context,
+            math,
+            root,
+            &math.items,
+            rect,
+            top,
+            scale,
+            place,
+            true,
+        );
+    }
+    context.set_transform(place);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_math_group(
+    context: &mut RenderContext,
+    math: &math::Math,
+    style: &Style,
+    group: Area,
+    items: &[MathItem],
+    rect: Rect,
+    inherited: [u8; 4],
+    base: Affine,
+    book: Book,
+    bg_images: &BgMap,
+    shadow: bool,
+    decoration: bool,
+) -> Result<(), PaintError> {
+    let child = base * math_group_transform(style, group);
+    let clip = math_clip(style, group);
+    if style
+        .filter
+        .iter()
+        .any(|op| matches!(op, FilterOp::Url { .. }))
+    {
+        return Err(PaintError::Unsupported {
+            what: "a CSS `filter: url()`".into(),
+            element: "MathML".into(),
+        });
+    }
+    let pixel_filters = style
+        .filter
+        .iter()
+        .any(|op| has_color_matrix(op) || matches!(op, FilterOp::Svg { .. }));
+    let mut blend = false;
+    if style.mix_blend_mode != BlendMode::Normal {
+        context.push_blend_layer(PenikoBlend::new(
+            mix(style.mix_blend_mode),
+            Compose::SrcOver,
+        ));
+        blend = true;
+    }
+    if let Some((path, rule)) = &clip {
+        context.set_transform(child);
+        context.set_fill_rule(*rule);
+        context.push_clip_layer(path);
+        context.set_fill_rule(Fill::NonZero);
+    }
+    let mut mask = false;
+    if !style.mask_image.is_empty() {
+        let (width, height) = (context.width(), context.height());
+        let layers = math_mask_layers(style, group, bg_images);
+        let mut combined: Option<Vec<u8>> = None;
+        for (at, layer) in layers.iter().enumerate() {
+            let pixmap = render_pixmap_layers(width, height, &layer.ops, book, child)?;
+            let data = pixmap.take_rgba8(ImageAlphaType::Alpha);
+            let values: Vec<u8> = data
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|pixel| match layer.mode {
+                    MaskMode::Luminance => {
+                        let luma = 0.2126 * f64::from(pixel[0])
+                            + 0.7152 * f64::from(pixel[1])
+                            + 0.0722 * f64::from(pixel[2]);
+                        (luma * f64::from(pixel[3]) / 255.0).round() as u8
+                    }
+                    MaskMode::Alpha | MaskMode::MatchSource => pixel[3],
+                })
+                .collect();
+            combined = Some(match combined {
+                None => values,
+                Some(mut previous) => {
+                    let mode = style
+                        .mask_composite
+                        .iter()
+                        .cycle()
+                        .nth(at.saturating_sub(1))
+                        .copied()
+                        .unwrap_or(MaskComposite::Add);
+                    for (one, other) in previous.iter_mut().zip(values) {
+                        *one = mask_combine(*one, other, mode);
+                    }
+                    previous
+                }
+            });
+        }
+        let values = combined.unwrap_or_else(|| vec![0; usize::from(width) * usize::from(height)]);
+        context.push_mask_layer(Mask::from_parts(values, width, height));
+        mask = true;
+    }
+    let opacity_layer = style.opacity != 1.0 || style.isolated;
+    if opacity_layer {
+        context.push_opacity_layer(if style.opacity != 1.0 {
+            style.opacity as f32
+        } else {
+            1.0
+        });
+    }
+    let mut filter_layers = 0usize;
+    if !style.filter.is_empty() && !pixel_filters {
+        for op in style.filter.iter().rev() {
+            match op {
+                FilterOp::Opacity(a) => {
+                    context.push_opacity_layer(*a as f32);
+                    filter_layers += 1;
+                }
+                FilterOp::Blur(r) => {
+                    let sigma = r.value.max(0.0) as f32;
+                    if sigma > 0.0 {
+                        context.push_filter_layer(Filter::from_primitive(
+                            FilterPrimitive::gaussian_blur(sigma, EdgeMode::None),
+                        ));
+                        filter_layers += 1;
+                    }
+                }
+                FilterOp::DropShadow(shadow) => {
+                    let [r, g, b, a] = style.rgba(shadow.color);
+                    context.push_filter_layer(Filter::from_primitive(
+                        FilterPrimitive::DropShadow {
+                            dx: shadow.x.value as f32,
+                            dy: shadow.y.value as f32,
+                            std_deviation: (shadow.blur.value.max(0.0) * 0.5) as f32,
+                            color: AlphaColor::from_rgba8(r, g, b, a),
+                            edge_mode: EdgeMode::None,
+                        },
+                    ));
+                    filter_layers += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    if pixel_filters {
+        let (width, height) = (context.width(), context.height());
+        let mut temp = RenderContext::new(width, height);
+        render_math_group_body(
+            &mut temp, math, style, group, items, rect, inherited, child, book, bg_images, shadow,
+            decoration,
+        )?;
+        temp.flush();
+        let mut pixmap = Pixmap::new(width, height);
+        temp.render(&mut pixmap, &mut Resources::default());
+        for op in style.filter.iter() {
+            pixmap = match op {
+                FilterOp::Opacity(a) => apply_opacity(pixmap, width, height, *a),
+                FilterOp::Blur(r) => {
+                    let sigma = r.value.max(0.0) as f32;
+                    if sigma > 0.0 {
+                        spatial_filter(
+                            pixmap,
+                            width,
+                            height,
+                            Filter::from_primitive(FilterPrimitive::gaussian_blur(
+                                sigma,
+                                EdgeMode::None,
+                            )),
+                        )
+                    } else {
+                        pixmap
+                    }
+                }
+                FilterOp::DropShadow(shadow) => {
+                    let [r, g, b, a] = style.rgba(shadow.color);
+                    spatial_filter(
+                        pixmap,
+                        width,
+                        height,
+                        Filter::from_primitive(FilterPrimitive::DropShadow {
+                            dx: shadow.x.value as f32,
+                            dy: shadow.y.value as f32,
+                            std_deviation: (shadow.blur.value.max(0.0) * 0.5) as f32,
+                            color: AlphaColor::from_rgba8(r, g, b, a),
+                            edge_mode: EdgeMode::None,
+                        }),
+                    )
+                }
+                FilterOp::Svg { defs, id, base } => crate::svg::apply_css_filter(
+                    pixmap,
+                    defs,
+                    id,
+                    base,
+                    (group.width(), group.height()),
+                    child,
+                    book.files,
+                    book.library,
+                )?,
+                FilterOp::Url { .. } => unreachable!(),
+                other => {
+                    if let Some(matrix) = filter_matrix(other) {
+                        apply_matrix(pixmap, width, height, matrix)
+                    } else {
+                        pixmap
+                    }
+                }
+            };
+        }
+        context.set_transform(Affine::IDENTITY);
+        context.set_paint(Brush {
+            image: ImageSource::Pixmap(Arc::new(pixmap)),
+            sampler: ImageSampler {
+                x_extend: Extend::Pad,
+                y_extend: Extend::Pad,
+                quality: ImageQuality::Low,
+                alpha: 1.0,
+            },
+        });
+        context.set_paint_transform(Affine::IDENTITY);
+        context.fill_rect(&Area::new(0.0, 0.0, f64::from(width), f64::from(height)));
+        context.reset_paint_transform();
+    } else {
+        render_math_group_body(
+            context, math, style, group, items, rect, inherited, child, book, bg_images, shadow,
+            decoration,
+        )?;
+    }
+    for _ in 0..filter_layers {
+        context.pop_layer();
+    }
+    if opacity_layer {
+        context.pop_layer();
+    }
+    if mask {
+        context.pop_layer();
+    }
+    if clip.is_some() {
+        context.pop_layer();
+    }
+    if blend {
+        context.pop_layer();
+    }
+    context.set_transform(base);
+    Ok(())
+}
+
+/// The background, border and contents of a MathML element, without its opacity, clip or filters.
+#[allow(clippy::too_many_arguments)]
+fn render_math_group_body(
+    context: &mut RenderContext,
+    math: &math::Math,
+    style: &Style,
+    group: Area,
+    items: &[MathItem],
+    rect: Rect,
+    inherited: [u8; 4],
+    base: Affine,
+    book: Book,
+    bg_images: &BgMap,
+    shadow: bool,
+    decoration: bool,
+) -> Result<(), PaintError> {
+    let scale = match (math.width > 0.0, rect.width > 0.0) {
+        (true, true) => rect.width / math.width,
+        _ => 1.0,
+    };
+    let top = rect.y + math.ascent * scale;
+    let chrome = math_chrome(style, group, bg_images);
+    if !chrome.is_empty() {
+        render_ops(context, &chrome, book, base)?;
+    }
+    if decoration {
+        draw_math_decorations(context, math, style, items, rect, top, scale, base, false);
+    }
+    if shadow {
+        draw_math_shadows(context, math, style, items, rect, top, scale, base);
+    }
+    render_math_items(context, math, items, rect, inherited, base, book, bg_images)?;
+    if decoration {
+        draw_math_decorations(context, math, style, items, rect, top, scale, base, true);
+    }
+    context.set_transform(base);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_math_items(
+    context: &mut RenderContext,
+    math: &math::Math,
+    items: &[MathItem],
+    rect: Rect,
+    inherited: [u8; 4],
+    base: Affine,
+    book: Book,
+    bg_images: &BgMap,
+) -> Result<(), PaintError> {
+    context.set_transform(base);
     let scale = match (math.width > 0.0, rect.width > 0.0) {
         (true, true) => rect.width / math.width,
         _ => 1.0,
@@ -4948,19 +6162,21 @@ fn render_math(
     };
     let fill_area = |x: f64, y: f64, width: f64, height: f64| {
         let raw = area(x, y, width, height);
-        snap_fill(raw, place).unwrap_or(raw)
+        snap_fill(raw, base).unwrap_or(raw)
     };
     let mut background: Option<([u8; 4], BezPath)> = None;
     let flush = |context: &mut RenderContext, background: &mut Option<([u8; 4], BezPath)>| {
         if let Some((color, path)) = background.take() {
+            context.set_transform(base);
             context.set_paint(paint(color));
             context.fill_path(&path);
         }
     };
     let mut at = 0;
-    while at < math.items.len() {
-        if let Some(border) = math_border_box(&math.items[at..], inherited) {
+    while at < items.len() {
+        if let Some(border) = math_border_box(&items[at..], inherited) {
             flush(context, &mut background);
+            context.set_transform(base);
             let local = Rect {
                 x: rect.x + border.x * scale,
                 y: top + border.y * scale,
@@ -4983,7 +6199,7 @@ fn render_math(
             at += 4;
             continue;
         }
-        match math.items[at] {
+        match &items[at] {
             MathItem::Background {
                 x,
                 y,
@@ -4991,12 +6207,12 @@ fn render_math(
                 height,
                 color,
             } => {
-                let area = fill_area(x, y, width, height);
+                let area = fill_area(*x, *y, *width, *height);
                 match &mut background {
-                    Some((same, path)) if *same == color => path.extend(area.to_path(0.1)),
+                    Some((same, path)) if *same == *color => path.extend(area.to_path(0.1)),
                     _ => {
                         flush(context, &mut background);
-                        background = Some((color, area.to_path(0.1)));
+                        background = Some((*color, area.to_path(0.1)));
                     }
                 }
             }
@@ -5008,8 +6224,9 @@ fn render_math(
                 color,
             } => {
                 flush(context, &mut background);
+                context.set_transform(base);
                 context.set_paint(paint(color.unwrap_or(inherited)));
-                context.fill_rect(&area(x, y, width, height));
+                context.fill_rect(&area(*x, *y, *width, *height));
             }
             MathItem::Glyph {
                 glyph,
@@ -5022,13 +6239,14 @@ fn render_math(
                 mirrored,
             } => {
                 flush(context, &mut background);
+                context.set_transform(base);
                 let mut path = BezPath::new();
-                math.faces[usize::from(face)].outline_math(
-                    glyph,
-                    size * scale,
-                    (rect.x + x * scale, top + y * scale),
-                    mirrored,
-                    advance * scale,
+                math.faces[usize::from(*face)].outline_math(
+                    *glyph,
+                    *size * scale,
+                    (rect.x + *x * scale, top + *y * scale),
+                    *mirrored,
+                    *advance * scale,
                     &mut path,
                 );
                 context.set_paint(paint(color.unwrap_or(inherited)));
@@ -5043,13 +6261,44 @@ fn render_math(
                 ..
             } => {
                 flush(context, &mut background);
+                context.set_transform(base);
                 context.set_paint(paint(color.unwrap_or(inherited)));
-                context.fill_rect(&area(x, y, width, height));
+                context.fill_rect(&area(*x, *y, *width, *height));
+            }
+            MathItem::Group {
+                style,
+                x,
+                y,
+                width,
+                height,
+                shadow,
+                decoration,
+                items: children,
+            } => {
+                flush(context, &mut background);
+                let group = area(*x, *y, *width, *height);
+                render_math_group(
+                    context,
+                    math,
+                    style,
+                    group,
+                    children,
+                    rect,
+                    inherited,
+                    base,
+                    book,
+                    bg_images,
+                    *shadow,
+                    *decoration,
+                )?;
+                context.set_transform(base);
             }
         }
         at += 1;
     }
     flush(context, &mut background);
+    context.set_transform(base);
+    Ok(())
 }
 
 /// Four consecutive border-side items forming a rectangle.

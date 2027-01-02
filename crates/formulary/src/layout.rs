@@ -110,6 +110,17 @@ pub enum Item {
         h: f32,
         color: Color,
     },
+    /// A box whose contents have CSS effects for the caller to paint.
+    Group {
+        effect: usize,
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+        shadow: bool,
+        decoration: bool,
+        items: Vec<Item>,
+    },
 }
 
 impl Item {
@@ -121,6 +132,13 @@ impl Item {
             | Item::Background { x, y, .. } => {
                 *x += dx;
                 *y += dy;
+            }
+            Item::Group { x, y, items, .. } => {
+                *x += dx;
+                *y += dy;
+                for item in items {
+                    item.translate(dx, dy);
+                }
             }
         }
     }
@@ -608,6 +626,7 @@ fn layout_node(ctx: &Ctx, node: &Node) -> MathBox {
         Node::Number { text, source }
         | Node::Text { text, source }
         | Node::String { text, source } => layout_token(ctx, text, source),
+        Node::Break => MathBox::empty(),
         // A single-child mrow is transparent: its child's operator spacing
         // and embellishments belong to the enclosing row, so no inner row is
         // formed (which would apply operator spacing a second time).
@@ -774,7 +793,7 @@ fn layout_absolute(
         [only] => layout_node(&inner, only),
         _ => layout_row(&inner, children),
     };
-    let mut b = decorate(&resolved, content, &inner);
+    let mut b = wrap_effect(&resolved, decorate(&resolved, content, &inner));
     let box_w = b.width;
     let box_h = b.ascent + b.descent;
     let x = match (left, right) {
@@ -962,6 +981,25 @@ fn strip_absolute(node: &Node, inside_relative: bool, out: &mut Vec<Node>) -> No
     }
 }
 
+fn wrap_effect(styles: &StyleOverrides, mut b: MathBox) -> MathBox {
+    let Some(effect) = styles.effect else {
+        return b;
+    };
+    let margin = styles.margin.unwrap_or([0.0; 4]);
+    let items = std::mem::take(&mut b.items);
+    b.items.push(Item::Group {
+        effect,
+        x: margin[3],
+        y: -b.ascent + margin[0],
+        width: (b.width - margin[1] - margin[3]).max(0.0),
+        height: (b.ascent + b.descent - margin[0] - margin[2]).max(0.0),
+        shadow: styles.shadow,
+        decoration: styles.decoration,
+        items,
+    });
+    b
+}
+
 fn layout_styled(ctx: &Ctx, styles: &StyleOverrides, children: &[Node]) -> MathBox {
     let inner = ctx.styled_child(styles);
     if styles.position == PositionMode::Relative {
@@ -978,7 +1016,7 @@ fn layout_styled(ctx: &Ctx, styles: &StyleOverrides, children: &[Node]) -> MathB
                 b.words.extend(placed.words);
             }
         }
-        return b;
+        return wrap_effect(styles, b);
     }
     // Style wrappers around a single element are transparent like
     // single-child mrows: the enclosing row owns the child's operator
@@ -987,7 +1025,7 @@ fn layout_styled(ctx: &Ctx, styles: &StyleOverrides, children: &[Node]) -> MathB
         [only] => layout_node(&inner, only),
         _ => layout_row(&inner, children),
     };
-    decorate(styles, b, &inner)
+    wrap_effect(styles, decorate(styles, b, &inner))
 }
 
 /// Apply the CSS box model (width/height, margin, border, padding,
@@ -1047,7 +1085,7 @@ fn decorate(styles: &StyleOverrides, mut b: MathBox, ctx: &Ctx) -> MathBox {
     b.ascent += top_edge;
     b.descent += bottom_edge;
 
-    if !ctx.visible {
+    if !ctx.visible || styles.effect.is_some() {
         return b;
     }
     // Background covers the border box (CSS background-clip: border-box).
@@ -2043,6 +2081,61 @@ fn layout_frac_fallback(ctx: &Ctx, children: &[Node]) -> MathBox {
 /// Horizontal concatenation on a shared baseline, with operator-dictionary
 /// spacing around `<mo>` children and vertical stretching of stretchy ones.
 fn layout_row(ctx: &Ctx, children: &[Node]) -> MathBox {
+    if children.iter().any(|c| matches!(c, Node::Break)) {
+        let mut lines: Vec<MathBox> = Vec::new();
+        let mut start = 0;
+        for (at, child) in children.iter().enumerate() {
+            if matches!(child, Node::Break) {
+                lines.push(layout_row(ctx, &children[start..at]));
+                start = at + 1;
+            }
+        }
+        lines.push(layout_row(ctx, &children[start..]));
+        lines.retain(|line| !line.items.is_empty() || !line.words.is_empty());
+        if lines.is_empty() {
+            return MathBox::empty();
+        }
+        let spacing = ctx.line_height.unwrap_or(ctx.size * 1.2);
+        let width = lines.iter().map(|b| b.width).fold(0.0_f32, f32::max);
+        let (font_ascent, font_descent) = ctx.font().line_metrics();
+        let (font_ascent, font_descent) = (font_ascent * ctx.scale, font_descent * ctx.scale);
+        let leading = (spacing - font_ascent - font_descent) / 2.0;
+        let line_count = lines.len();
+        let mut out = MathBox::empty();
+        out.width = width;
+        out.ascent = leading + font_ascent;
+        for (at, mut line) in lines.into_iter().enumerate() {
+            let offset = at as f32 * spacing;
+            let x = if ctx.rtl { width - line.width } else { 0.0 };
+            for item in &mut line.items {
+                item.translate(x, offset);
+            }
+            for word in &mut line.words {
+                word.x += x;
+                word.y += offset;
+            }
+            if at == 0 {
+                out.italic_correction = line.italic_correction;
+            }
+            out.descent = out.descent.max(offset + line.descent);
+            out.items.append(&mut line.items);
+            out.words.append(&mut line.words);
+        }
+        out.descent = out
+            .descent
+            .max((line_count as f32 - 1.0) * spacing + leading + font_descent);
+        let mut below = Vec::new();
+        let mut content = Vec::new();
+        for item in out.items {
+            match item {
+                Item::Background { .. } | Item::Border { .. } => below.push(item),
+                other => content.push(other),
+            }
+        }
+        below.extend(content);
+        out.items = below;
+        return out;
+    }
     layout_row_with(ctx, children, &|_, ctx| *ctx)
 }
 

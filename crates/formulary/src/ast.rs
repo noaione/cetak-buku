@@ -143,6 +143,12 @@ pub struct StyleOverrides {
     /// Root-element font size and line-height in px, for `rem` and `rlh`.
     pub root_font_size: Option<f32>,
     pub root_line_height: Option<f32>,
+    /// An opaque effect group identifier for the caller's paint layer.
+    pub effect: Option<usize>,
+    /// Paint text shadows for this element's glyphs.
+    pub shadow: bool,
+    /// Paint text decoration for this element's glyphs.
+    pub decoration: bool,
 }
 
 impl StyleOverrides {
@@ -297,7 +303,7 @@ fn node_has_arabic_text(node: &Node) -> bool {
             .iter()
             .flatten()
             .any(|cell| node_has_arabic_text(&cell.content)),
-        Node::Space { .. } => false,
+        Node::Space { .. } | Node::Break => false,
     }
 }
 
@@ -334,6 +340,8 @@ pub enum Node {
     Text { text: String, source: String },
     /// `<ms>` — a string literal, which is not space-like.
     String { text: String, source: String },
+    /// An explicit line break in HTML phrasing content inside `<mtext>`.
+    Break,
     /// `<mrow>` — horizontal grouping.
     Row(Vec<Node>),
     /// `<mfrac>` — numerator over denominator. Exactly two children.
@@ -377,7 +385,7 @@ pub enum Node {
     /// attributes (`displaystyle`, `scriptlevel`, `mathsize`, `mathcolor`,
     /// `mathbackground`), which parse into this wrapper around the element.
     Styled {
-        styles: StyleOverrides,
+        styles: Box<StyleOverrides>,
         children: Vec<Node>,
     },
     /// `<mphantom>` — occupies its children's space, draws nothing.

@@ -141,15 +141,21 @@ off), and the rest differ mostly where Chromium deviates from MathML Core, or ha
 
 ## what it found
 
-Updated on 2027-01-02, after looking for what was ignored or drawn wrong without a message, and with the later-list
-items. Of 487 pages, **400** match Chrome Headless Shell, **0** hang, **0** crash and **0** are refused. Of the 40
-`extreme` pages, 36 are drawn, and `tile-tiny`, `border-image-thin`, `columns-in-columns` and `columns-low-empty` are
-refused. No page and no word of the readable sample books changed (every third document of them; one duplicated copy
-stays undrawn with the same refusal before and after), and the W3C book results are unchanged.
+Updated on 2027-01-02, after looking for what was ignored or drawn wrong without a message, with the later-list
+items and color and bitmap glyphs. Of 491 pages, **409** match Chrome Headless Shell, **0** hang, **0** crash and
+**0** are refused. Of the 40 `extreme` pages, 36 are drawn, and `tile-tiny`, `border-image-thin`,
+`columns-in-columns` and `columns-low-empty` are refused. No page of the readable sample books changed (every third
+document of them; one duplicated copy stays undrawn with the same refusal before and after), while some word boxes of
+fallback glyphs moved in four books now that the line's primary font gives their height and a word goes on across a
+change of face in a text node, and the W3C book results are unchanged.
 
 ### fixed
 
 - **Ignored or wrong without a message:**
+  - Color and bitmap font glyphs: `COLR` v0/v1 layers, gradients, transforms, clip boxes and compositing
+    (`color-font`, `color-shadow` 0/0), and `sbix` emoji bitmaps, emoji fallback, their text shadows and mixed text at
+    small and large sizes (`emoji-font`, `emoji-mixed` 0/0). Color glyphs inside SVG `<foreignObject>` are rasterized
+    with the object. `EBDT` monochrome bitmaps are left to outlines when the font has them, as Chrome does.
   - A block that is higher than a page and has `opacity` or `transform` lost all text after its first page. It goes
     on now, and one that is turned stays in one piece if it fits on a page.
   - Backgrounds go on from where the page before ended, and do not start again on each page. One with `no-repeat` is
@@ -280,4 +286,5 @@ stays undrawn with the same refusal before and after), and the W3C book results 
 | `box-shadow` clipping across cut edges on page breaks (`shadow`, `vertical-novel`). | `shadow`, `vertical-novel` |
 | `rtl-first-line` background height differs by 1–2 device px (< 0.7 CSS px) on Geeza Pro (`x` bounds match identically), `rtl-list` outside bullet is ~0.96 CSS px off, `rtl-underline` has 12 px diff, and `rtl-harakat` / `rtl-ol-out` report `+4.0` / `+1.0` vertical box offsets at 0 diff px. | `rtl-first-line`, `rtl-list`, `rtl-underline`, `rtl-harakat`, `rtl-ol-out` |
 | `<details>` default `"Details"` label (intentionally omitted per `closed_details_hides_its_content`), `balance` (751 px; UA-defined), `shape-inset` (490 px), and the remaining mixed-writing-mode offsets (`wm-line-side` 870 px / 7 words, `wm-lr-rl` 247 px / 9 words, `wm-side-line` 141 px / 10 words, `wm-cell` 69 px). | `details`, `balance`, `shape-inset`, `wm-line-side`, `wm-lr-rl`, `wm-side-line`, `wm-cell` |
+| `background-clip: text` clips to the bounding box of a color glyph and the rectangle of a bitmap glyph instead of their ink coverage. | |
 

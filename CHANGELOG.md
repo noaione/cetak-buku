@@ -55,6 +55,11 @@ The first version.
 - **Other languages:** Arabic and Hebrew from right to left, and hyphens for 11 languages; the `extra-hyphenation` crate feature enables the rest of `hypher`'s languages.
 - **Fonts:** TrueType, OpenType, WOFF and WOFF2 of the book, and those of the system for each language.
   `Painter::taken` says which ones were used.
+- **Color and bitmap glyphs:** `COLR` v0 and v1 color glyphs with solid, linear, radial and sweep gradients,
+  transforms, clip boxes, palette alpha and composite modes; `sbix` and `CBDT` bitmap glyphs, monochrome `EBDT` when
+  the font has no outlines, emoji fallback, text shadows on them, and mixed text whose emoji follow Chrome's
+  small-size metrics and words stay whole across fallback faces. Color glyphs in SVG `<foreignObject>` are rasterized
+  with the object.
 - **Fonts of your choice:** `Painter::use_font` and `Painter::use_font_file` put an installed font or a file before the
   usual ones, for `serif` and the like or for a font that the book asks for and does not have.
 - **Cascade:** CSS layers work across style sheets, including anonymous and nested layers, and `revert-layer` rolls

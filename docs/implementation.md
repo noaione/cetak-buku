@@ -89,6 +89,7 @@ It works in five steps, and each can be tested without the next one:
 | which rule is for an element | our own, as the selectors are simple |
 | finding fonts | `fontdb` |
 | placing glyphs and their outlines | `harfrust` |
+| color and bitmap glyphs | `read-fonts` |
 | layout | our own |
 | places in `flex` and `grid` | `taffy`, MIT |
 | painting | `vello_cpu` and `kurbo` |
@@ -382,7 +383,7 @@ means that it is drawn, though it can still differ from Chromium as [what it fou
 | 10 | `backdrop-filter` | refused | Only `none` is accepted. |
 | 11 | `empty-cells: hide` | done | In the separate borders model, empty cells do not paint their background or border while their space stays in the table. |
 | 12 | `revert-layer` | done | Rolls back the whole cascade layer, including important declarations and custom properties; `inherit`, `initial`, `unset` and `revert` also work. |
-| 13 | color and bitmap glyphs | refused | Colored or bitmap font glyphs, such as emoji fonts, are refused with an error. |
+| 13 | color and bitmap glyphs | done | `COLR` v0 and v1 glyphs are drawn with solid, linear, radial and sweep gradients, transforms, clip boxes, palette alpha and composite modes. `sbix` PNG and `CBDT`/`EBDT` PNG, BGRA and mask bitmaps are drawn as images, with emoji fonts preferred for `Emoji` characters and `.LastResort` skipped by fallback. Monochrome `EBDT` bitmaps are left to outlines when the font has them, as Chrome does. Text shadows apply to both; color glyphs in SVG `<foreignObject>` are rasterized with the object. Mixed text uses CoreText's small-size metrics and advances for Apple Color Emoji, and a word goes on across a change of face in one text node. |
 | 14 | malformed table structures | refused | A table part that is not in a table, text next to cells, and something next to cells or columns are refused with an error. |
 | 15 | an inside list marker with no line | done | An inside marker on an item whose first child is a block gets its own line before the block, as in Chrome. Default symbolic markers also include Chrome’s 1em gap. |
 | 16 | flex or grid boxes more than 40 deep | refused | At most 40 of these boxes can be in each other, as each takes a lot of the stack. |

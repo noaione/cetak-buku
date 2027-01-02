@@ -122,7 +122,7 @@ The other pages of a book can still be drawn. That is up to the caller.
 
 ## fixed pages
 
-Done, apart from what is told below. Fixed-layout books with positioned text and SVG draw as expected. Against
+Done. Fixed-layout books with positioned text and SVG draw as expected. Against
 Chromium on macOS, nearly every comparable word lands within a pixel; lines are as high as `hhea` in the font says,
 also if the font asks for the values in `OS/2`.
 
@@ -138,8 +138,7 @@ And the specification has:
 
 - Rolls. The specification only asks for one strip without gaps, and says nothing about files, as it is about screens.
   So all documents are drawn as wide as the widest one, and are saved as one image each. Put below each other they
-  are the strip, with no row missing or twice. One that is higher than 16384 has to be cut there, which is
-  `MAX_SIDE`. For now it fails, and says so.
+  are the strip, with no row missing or twice.
 - The layout of the book and of each document, and images in the spine.
 - WOFF, WOFF2 and scrambled fonts. Unscrambling needs SHA-1 of the identifier of the book.
 
@@ -154,12 +153,10 @@ word earlier or later, as glyph widths differ by hundredths of a pixel.
 - Paragraphs, headings, lists, and images between text
 - `text-align` with `justify`, `text-indent`, `line-height`, bold and italic
 - Where a line may break, from `icu_segmenter`
-- Borders of all kinds and round corners, but not for images
+- Borders of all kinds and round corners, also for images
 - Tables as in CSS 2.1 and Chromium, with borders that become one, captions, and cells in more than one row or column.
-  A page ends between two rows. A header is only on the first page, and a row that is higher than a page is an error if
-  it has more than one cell.
-- `float` and `clear`, as in Chromium. A page never ends in the middle of a float, and one that is higher than a page
-  is an error.
+  A page ends between two rows, and a header is only on the first page.
+- `float` and `clear`, as in Chromium. A page never ends in the middle of a float.
 - `::first-letter`, with the marks around it as in Chromium, so also large letters with text around them
 - `::before` and `::after` with texts, `attr()`, counters and quotation marks, which `<q>` also gets
 - Pages: their size and margins, what stays together, `orphans` and `widows`, and breaks before a chapter
@@ -185,7 +182,9 @@ A book that says something else wins, except for the margins.
 
 - The margins are those of the caller, as readers add them. Those in `@page` are not used, as they are 0 in the books
   that have one and the text would touch the edge. Those of `body` come on top, but not the 8 px that browsers have.
-- `hyphens: auto` is drawn without hyphens, which CSS allows. All Japanese novels have it.
+- `hyphens: auto` hyphenates words in the languages listed in [later](#later), while Japanese and other CJK text
+  breaks between characters without hyphens. Other languages stay unhyphenated unless the crate is built with the
+  `extra-hyphenation` feature, which CSS allows. All Japanese novels have it.
 
 ### fonts
 
@@ -217,13 +216,14 @@ pages with that of the book.
 
 ## japanese
 
-Done, apart from what is told below. Japanese books draw vertical text, furigana, emphasis marks, upright numbers and
-line-end rules. Against Chromium, almost all characters land within a pixel; a few line ends fall elsewhere.
+Done. Japanese books draw vertical text, furigana, emphasis marks, upright numbers and line-end rules. Against
+Chromium, almost all characters land within a pixel; a few line ends fall elsewhere.
 
 - Vertical text with `writing-mode`, `text-orientation` and `text-combine-upright`
 - Furigana with `ruby`, and `text-emphasis`
 - Which characters may not start or end a line
 - Names of sides that go with the text, such as `margin-block-start`
+- `text-transform: full-width` and `full-size-kana`
 
 Vertical text is laid out as if its lines went from left to right, with the sides of each box turned, and only the
 drawing turns it back. So there is one layout for both. `vertical-lr` is laid out the same way, and then each page puts
@@ -244,13 +244,6 @@ placed box without a height has the same room for furigana as any other.
 Chromium does not know `-epub-text-underline-position`, but Japanese books use it to have their lines on the right
 side of the text, so it counts here.
 
-Not supported:
-
-- `sideways-*` in a line of other vertical text, or the other way around.
-- `text-transform: full-size-kana`. `full-width` is there, which Chromium does not know.
-- A paragraph with lines that go another way than those of the page. Something in a line can have them, as some books
-  put images in the middle of the page with that.
-
 ## mathml
 
 Done for presentation MathML, with the vendored [`formulary`](../crates/formulary) crate. The `<math>` subtree is
@@ -260,8 +253,8 @@ from a CSS font that has MATH, then an installed math font (STIX Two Math, Latin
 Math and others), then the bundled STIX Two Math (SIL OFL 1.1). A CSS `font-family` on a descendant selects its own
 face and is inherited through its MathML subtree. Characters missing from a selected face fall back to that face's CSS
 font stack, its formula MATH face and the system's fonts for that character; only when none has the glyph is it an
-error. Arabic token text and malformed XML are errors. Structurally invalid elements lay out as `mrow` with MathML
-Core's warnings, keeping their user-agent styling where it matters. Ink extents are signed, so over/underbars and
+error. Malformed XML is an error. Structurally invalid elements lay out as `mrow` with MathML Core's warnings, keeping
+their user-agent styling where it matters. Ink extents are signed, so over/underbars and
 accents use the real glyph edge, and radicals shrink their box to the MathML Core line target while the stretched glyph
 may hang below it.
 
@@ -289,8 +282,7 @@ may hang below it.
   a first line or letter to their ancestors. Visible annotations render as `mtext`; hidden ones are dropped.
   `USE_TYPO_METRICS` in a font's OS/2 table selects its typographic line-height.
 - Per MathML Core, line breaking inside a formula is ignored (`white-space: nowrap`): a long formula is one box, and
-  in a flowing book it is scaled down to fit. Not supported: Arabic-script token content, line breaks inside a
-  formula (`<br>` becomes a space in `mtext`), and the rest of CSS on elements inside the formula.
+  in a flowing book it is scaled down to fit; `<br>` becomes a space in `mtext`.
 
 ## forms
 
@@ -304,21 +296,18 @@ Static form controls are drawn with native-like defaults, the CSS box model and 
 - Text-like inputs (`text`, `search`, `email`, `url`, `tel`, `number`), `password`, checkboxes, radios, image inputs
   and hidden inputs draw their value, placeholder or check mark. `textarea` wraps text to its content width and uses
   `cols`/`rows` for its default size.
-- A `select` with `multiple` or `size` above 1, and `input` types that need a native picker (`file`, `date`, `month`,
-  `week`, `time`, `datetime-local`, `range`, `color`) are refused with an error. Scripts, events and form submission
-  never run. The native-looking chrome is an approximation; `form-basic` in the comparison suite tracks the remaining
+- The native-looking chrome is an approximation; `form-basic` in the comparison suite tracks the remaining
   differences.
 
 ## later
 
-What a book may have and we do not draw, sorted by how likely manga and novels are to need it. EPUB 3.4 says that a
-reader should support the CSS that browsers have, so nearly all of it counts. The most useful comes first in each
-group.
+What a book may have, sorted by how likely manga and novels are to need it. EPUB 3.4 says that a reader should
+support the CSS that browsers have, so nearly all of it counts. Each item is `done`, `partial` or `refused`: `done`
+means that it is drawn, though it can still differ from Chromium as [what it found](comparing.md#what-it-found) says;
+`partial` means that part of the value is drawn or silently left out; `refused` fails the page with an error, see
+[when something is not supported](#when-something-is-not-supported).
 
 ### 1. missed without a word
-
-Each item is either drawn, partial, or refused. `done` means that it is drawn, and
-[what it found](comparing.md#what-it-found) has what is still wrong with it:
 
 | # | item | status | notes |
 | --- | --- | --- | --- |
@@ -327,8 +316,9 @@ Each item is either drawn, partial, or refused. `done` means that it is drawn, a
 | 3 | closed `<details>` | done | Hides its content (including direct text nodes) and keeps only its first `<summary>`. |
 | 4 | Japanese spacing | done | `text-autospace` adds a 1/8em gap between wide CJK and ASCII letters/digits, `text-spacing-trim` trims brackets and stops (`normal`, `trim-start`, `trim-both`, `trim-all`, `space-all`), and `hanging-punctuation` lets end stops hang (`allow-end`, `force-end`, `last`). |
 | 5 | wrapping / shape / tabs / box-decoration-break | done | `shape-outside` (`circle`, `ellipse`, `inset`, `polygon`), `text-wrap` / `text-wrap-mode` / `text-wrap-style` (`balance` for 2–6 lines with no floats), `tab-size` stops, and `box-decoration-break: clone` across line and page breaks. |
-| 5 | logical corners | done | `border-start-start-radius` and the other logical corners follow the writing mode. |
-| 5 | underline gaps | done | Underlines skip descenders via `text-decoration-skip-ink` (`auto`, `none`, `all`). |
+| 6 | logical corners | done | `border-start-start-radius` and the other logical corners follow the writing mode. |
+| 7 | underline gaps | done | Underlines skip descenders via `text-decoration-skip-ink` (`auto`, `none`, `all`). |
+| 8 | `text-transform: full-width` and `full-size-kana` | done | `full-width` widens ASCII letters and digits; `full-size-kana` enlarges small kana. Chromium does not know `full-width`. |
 
 ### 2. likely in a book
 
@@ -336,15 +326,15 @@ Each item is either drawn, partial, or refused. `done` means that it is drawn, a
 | --- | --- | --- | --- |
 | 1 | selectors | done | `:nth-child()` (with `of`), `:nth-last-child()`, `:nth-of-type()`, `:nth-last-of-type()`, `:first-of-type`, `:last-of-type`, `:only-child`, `:only-of-type`, `:empty`, `:is()`, `:where()`, `:not()` with selector lists, `:has()`, `:lang()` and `:scope`. |
 | 2 | `@supports` | done | Declarations, `not` / `and` / `or`, and `selector()`. |
-| 2 | `@layer` | done | Cross-sheet ordering, anonymous/nested layers, and reversed `!important` layers. |
-| 2 | `@container` | done | `container-type`, `container-name`, `container` shorthand, named and anonymous queries, `min-`/`max-` and range syntax, `inline-size`/`block-size`/`width`/`height`/`orientation`, `not`/`and`/`or`, and nested `@container` (up to 3 layout passes). |
-| 3 | background images and shorthand | done | `url(...)` images, `background-clip` (including `text`), `background-origin`, `background-size: contain`/`cover`, and the `background` shorthand. |
-| 4 | `border-radius` with `overflow` / images | done | Clips `overflow` containers, `<img>` and `<svg>`. |
-| 5 | `text-shadow`, `box-shadow`, `text-stroke` | done | Outer and inset `box-shadow` and `text-shadow` (with `vello_cpu` Gaussian blur), `-webkit-text-stroke` and `-webkit-text-fill-color`. |
-| 6 | inline `position: relative` / `sticky`, `vertical-align: top` / `bottom` | done | For inline elements in a line. |
-| 7 | `::first-line`, `::marker`, images in `content` and list markers | done | `::first-line`, `::marker`, `list-style-image: url(...)`, and `content: url(...)`. |
-| 8 | block with another writing mode | done | Works for in-flow and out-of-flow (`absolute` / `fixed`) blocks. |
-| 9 | block inside styled inline | done | Splits the inline box around block children so outer edges stay only on the first/last parts. |
+| 3 | `@layer` | done | Cross-sheet ordering, anonymous/nested layers, and reversed `!important` layers. |
+| 4 | `@container` | done | `container-type`, `container-name`, `container` shorthand, named and anonymous queries, `min-`/`max-` and range syntax, `inline-size`/`block-size`/`width`/`height`/`orientation`, `not`/`and`/`or`, and nested `@container` (up to 3 layout passes). |
+| 5 | background images and shorthand | done | `url(...)` images, `background-clip` (including `text`), `background-origin`, `background-size: contain`/`cover`, and the `background` shorthand. |
+| 6 | `border-radius` with `overflow` / images | done | Clips `overflow` containers, `<img>` and `<svg>`. |
+| 7 | `text-shadow`, `box-shadow`, `text-stroke` | done | Outer and inset `box-shadow` and `text-shadow` (with `vello_cpu` Gaussian blur), `-webkit-text-stroke` and `-webkit-text-fill-color`. |
+| 8 | inline `position: relative` / `sticky`, `vertical-align: top` / `bottom` | done | For inline elements in a line. |
+| 9 | `::first-line`, `::marker`, images in `content` and list markers | done | `::first-line`, `::marker`, `list-style-image: url(...)`, and `content: url(...)`. |
+| 10 | block with another writing mode | done | Works for in-flow and out-of-flow (`absolute` / `fixed`) blocks. |
+| 11 | block inside styled inline | done | Splits the inline box around block children so outer edges stay only on the first/last parts. |
 
 ### 3. sometimes
 
@@ -353,41 +343,60 @@ Each item is either drawn, partial, or refused. `done` means that it is drawn, a
 | 1 | `outline`, `aspect-ratio` and `object-position` | done | `outline` shorthand and longhands draw outside the border box (solid, dashed, dotted, double, respecting `border-radius` and `outline-offset`). `aspect-ratio` applies to blocks, out-of-flow boxes, inline-blocks, and replaced elements. `object-position` positions `<img>`, `<svg>`, and `content: url(...)`. |
 | 2 | font features | done | `font-feature-settings`, `font-kerning`, `font-variant-ligatures`, `font-variant-numeric`, `font-variant-east-asian`, `font-variant-position`, `font-variation-settings`, `font-stretch`, `font-size-adjust`, and `petite-caps`, `all-petite-caps`, `unicase`, and `titling-caps` via `harfrust`. |
 | 3 | `initial-letter` and ruby properties | done | `initial-letter` floats and scales `::first-letter` (with raised cap offset when sink is smaller than size). `ruby-align`, `ruby-merge`, `ruby-overhang`, and `ruby-position: inter-character` are supported. |
-| 4 | columns | done | `columns` with its longer forms, `column-gap`, `column-rule`, `column-fill`, `column-span`, and `break-*` for columns, also with `-webkit-`, in all directions, and from one page to the next. Columns in columns, `column-span` on something that is not directly in the box, a new page in columns, and a `float` that is higher than a column are refused. |
+| 4 | columns | done | `columns` with its longer forms, `column-gap`, `column-rule`, `column-fill`, `column-span`, and `break-*` for columns, also with `-webkit-`, in all directions, and from one page to the next. Columns in columns, `column-span` on something that is not directly in the box, a new page in columns, more than 1000 columns, and a `float` that is higher than a column are refused. |
 | 5 | `scale`, `rotate` and `translate` properties | done | Applied before `transform` in CSS Transforms 2 order (`translate`, `rotate`, `scale`, `transform`), respecting `transform-origin`. |
 | 6 | other gradients, vertical gradients, and `border-image` | done | `radial-gradient`, `conic-gradient`, `repeating-*` gradients, and gradients behind vertical text are done, and go on from one page to the next. So is `border-image` with all of its parts, also with `-webkit-`, but not on an element in more than one line. `-webkit-linear-gradient` and the other old forms, and a hint between two colors are refused. |
 | 7 | `clip-path`, `mask`, `filter` and blend modes | done | `clip-path` shapes including `shape()`, same-document, external and transformed SVG `url(#id)` references; `mask` layers (gradients and images with position/size/repeat, origin/clip boxes, `mask-clip: no-clip`, alpha/luminance modes and add/subtract/intersect/exclude composites), `mask-box-image` and `-webkit-mask-box-image`, `isolation`, all 16 `mix-blend-mode` values, `background-blend-mode`, `-webkit-box-reflect` (sides, gap and mask), and the CSS `filter` functions (`blur`, `drop-shadow`, `opacity`, `brightness`, `contrast`, `grayscale`, `hue-rotate`, `invert`, `saturate`, `sepia`) plus SVG `filter: url()` references are done. They work for inline boxes and around blocks, floats and absolute boxes; masks on inline text apply to each line fragment and `-webkit-box-reflect` does not wrap inline text, as browsers do. SVG `<mask>` elements as `mask-image` sources are refused. |
 | 8 | SVG gaps | done | SVG `<filter>` primitives `feGaussianBlur`, `feDropShadow`, `feOffset`, `feFlood`, `feColorMatrix`, `feComponentTransfer`, `feComposite`, `feBlend`, `feMerge`, `feMorphology`, `feConvolveMatrix`, `feDisplacementMap`, `feImage`, `feTile`, `feTurbulence` and diffuse/specular lighting are drawn, including rotated and skewed transforms (very wide rotated blurs or morphology kernels are refused). Small capitals use the font's `smcp` or are made at 70%; per-script text takes a face for each run, including synthetic small capitals; `<switch>` takes the first child whose `requiredFeatures`, `requiredExtensions` (MathML) and `systemLanguage` (the page or book language) pass. `<foreignObject>` HTML is laid out by the page engine and emitted as SVG shapes and glyph outlines, with the page or SVG styles, images and backgrounds including conic gradients and tiles, borders and radius, text and decorations, shadows, transforms, opacity, blending, filters (including SVG `filter: url()`), masks and composites, reflections, lists, tables, flex, grid, nested SVG, MathML and references to outer SVG definitions; its words are reported. If something cannot be written as SVG shapes it is rasterized as PNG for that object. An `<iframe>` inside a `<foreignObject>` is refused. |
 | 9 | `text-overflow: ellipsis` | done | In each direction. A text of its own, such as `text-overflow: "-"`, is refused. |
-| 9 | `<fieldset>`, `<legend>` and `<dialog>` | done | The legend is on the border. A legend in a `<fieldset>` with `overflow` is refused. A closed dialog is not there. |
-| 10 | unusual table captions | refused | A caption of a table that is in a line, in `flex` or `grid`, or has `position: absolute`. |
+| 10 | `<fieldset>`, `<legend>` and `<dialog>` | done | The legend is on the border. A legend in a `<fieldset>` with `overflow` is refused. A closed dialog is not there. |
+| 11 | unusual table captions | refused | A caption of a table that is in a line, in `flex` or `grid`, or has `position: absolute`. |
+| 12 | MathML Arabic-script token content | refused | Arabic-script token content is refused with an error. |
+| 13 | line breaks inside a MathML formula | partial | Line breaking is ignored: a long formula is one box and scales down to fit in a flowing book; `<br>` becomes a space in `mtext`. |
+| 14 | CSS on elements inside a MathML formula | partial | Only the CSS listed under [mathml](#mathml) is carried into formula items; the rest is silently left out. |
+| 15 | rows higher than a page | refused | A table row with more than one cell, or a `flex` or `grid` row, that is higher than a page is an error; pages otherwise end between rows. |
+| 16 | floats higher than a page | refused | A page never ends in the middle of a float; one that is higher than a page, or than a column, is an error. |
+| 17 | `shape-outside` path, shape, URL and boxes | refused | `path()`, `shape()`, `url(...)`, `margin-box`, `border-box`, `padding-box` and `content-box` are refused; `circle()`, `ellipse()`, `inset()` and `polygon()` work. |
+| 18 | mixed writing modes | refused | `sideways-*` in a line of other vertical text and the other way around; `vertical-lr` text in a block of `vertical-rl`; another writing mode on a display that is not a block or line (such as `table-cell`); positioned or `sticky` boxes inside text that goes another way; a position in a box of `vertical-lr`; and a block with another writing mode that does not fit on a page. Blocks and inline boxes with another writing mode otherwise work. |
 
 ### 4. rare
 
-1. Colors made from another one with `from`, and `currentcolor` in `color-mix()`.
-2. `calc()` where only a number can be, such as in `z-index`, and its larger functions such as `round()` and `mod()`.
-3. String markers (`list-style-type: "<string>"`) and `arabic-indic`, `persian`, `hebrew`, `armenian`, `georgian`,
-   `cjk-ideographic`, and `disclosure-*` counters are done, and so is `<ol reversed>`. `counter-reset: reversed()`,
-   `@counter-style` and a gradient as the marker are refused.
-4. `word-break: auto-phrase`, and the fonts of the system by name, such as `font: caption`.
-5. `-webkit-box`, the older `flex`.
-6. `subgrid`, `masonry` and `last baseline`.
-7. `perspective`, a `matrix3d()` that has one, `zoom`, `clip` and `offset-path`. All other 3D transforms are done.
+| # | item | status | notes |
+| --- | --- | --- | --- |
+| 1 | colors made from another one with `from`, and `currentcolor` in `color-mix()` | refused | These forms of `color-mix()` are not drawn. |
+| 2 | `calc()` where only a number can be, and its larger functions | refused | Such as in `z-index`, and functions such as `abs()`, `hypot()`, `mod()`, `rem()`, `round()`, `sign()` and `tan2()`. |
+| 3 | string markers, extra counters and `<ol reversed>` | done | String `list-style-type: "<string>"`, `arabic-indic`, `persian`, `hebrew`, `armenian`, `georgian`, `cjk-ideographic` and `disclosure-*` counters, and `<ol reversed>`. |
+| 4 | `counter-reset: reversed()`, `@counter-style` and gradient markers | refused | `counter-reset: reversed()` and a gradient marker are refused with an error. The `@counter-style` rule itself is ignored, while a custom `list-style-type` that uses it is refused. |
+| 5 | `word-break: auto-phrase`, and system fonts by name | refused | `word-break: auto-phrase` and a system font by name, such as `font: caption`, `icon`, `menu` or `status-bar`, are refused. |
+| 6 | `-webkit-box` | refused | The older `flex`. |
+| 7 | `subgrid`, `masonry`, `last baseline`, `anchor-center` and absolute grid items | refused | `subgrid`, `masonry`, `last baseline` and `anchor-center` alignment are not supported in `flex` and `grid`, and neither is an absolute position in an area of a `grid`. |
+| 8 | 3D transforms that need a perspective, `zoom`, `clip` and `offset-path` | refused | `perspective`, `matrix3d()` with a perspective component, a three-value `transform-origin`, `zoom`, `clip` and `offset-path`. All other 3D transforms are done. |
+| 9 | `@scope` | refused | The at-rule is refused with an error. |
+| 10 | `backdrop-filter` | refused | Only `none` is accepted. |
+| 11 | `empty-cells: hide` | refused | `show` is the only accepted value. |
+| 12 | `revert-layer` | refused | The CSS-wide keyword is refused with an error; `inherit`, `initial`, `unset` and `revert` work. |
+| 13 | color and bitmap glyphs | refused | Colored or bitmap font glyphs, such as emoji fonts, are refused with an error. |
+| 14 | malformed table structures | refused | A table part that is not in a table, text next to cells, and something next to cells or columns are refused with an error. |
+| 15 | an inside list marker with no line | refused | An inside marker on a list item without a line is refused with an error. |
+| 16 | flex or grid boxes more than 40 deep | refused | At most 40 of these boxes can be in each other, as each takes a lot of the stack. |
 
 ### 5. large, for other kinds of books
 
-1. Text from right to left, such as Arabic and Hebrew. **Done** (`unicode-bidi` already in `Cargo.lock` + `harfrust`
-   RTL shaping; supports `direction`, `unicode-bidi`, `dir` attribute, `<bdi>`, `<bdo>`, logical properties,
-   `text-align`/`text-indent`, wrapped inline start/end borders, `::first-line` backgrounds, outside/inside list
-   markers, RTL `table` columns, and RTL `flex`/`grid` via `taffy`).
-2. `<object>` and `<embed>`. Static form controls are drawn, see [forms](#forms), but list-box selects, native picker
-   inputs and form interaction are refused. `<iframe>` local documents and `srcdoc` are drawn at their CSS box size with
-   the browser's default border and transparent canvas, at the page's resolution; an `#id` fragment scrolls them, and
-   nesting is limited to four. Scripts and events never run.
+| # | item | status | notes |
+| --- | --- | --- | --- |
+| 1 | text from right to left | done | Arabic and Hebrew via `unicode-bidi` and `harfrust` RTL shaping; supports `direction`, `unicode-bidi`, `dir` attribute, `<bdi>`, `<bdo>`, logical properties, `text-align`/`text-indent`, wrapped inline start/end borders, `::first-line` backgrounds, outside/inside list markers, RTL `table` columns, and RTL `flex`/`grid` via `taffy`. |
+| 2 | `<object>` and `<embed>` | refused | These elements are not drawn. |
+| 3 | static form controls | done | Draws `progress`/`meter`, buttons, closed `select`s, common `input`s and `textarea`; see [forms](#forms). |
+| 4 | `select` with `multiple` or `size` above 1 | refused | List-box selects are refused with an error. |
+| 5 | `input` types that need a native picker | refused | `file`, `date`, `month`, `week`, `time`, `datetime-local`, `range` and `color` are refused with an error. |
+| 6 | `<iframe>` | done | Local documents and `srcdoc` are drawn at their CSS box size with the browser's default border and transparent canvas, at the page's resolution; an `#id` fragment scrolls them, and nesting is limited to four. |
+| 7 | rolls higher than `MAX_SIDE` | refused | A roll higher than 16384 CSS pixels cannot be cut into pages and fails with an error (`MAX_SIDE`). |
 
 ### 6. never
 
-Scripts with `<canvas>`, video, sound and animations. Books that have scripts are drawn without them.
+| # | item | status | notes |
+| --- | --- | --- | --- |
+| 1 | scripts, `<canvas>`, video, sound, animations, events and form submission | refused | Books that have scripts are drawn without them, scripts, events and form submission never run, and animations never run. |
 
 ## flex and grid
 
@@ -398,12 +407,7 @@ layout. Everything else is ours:
   each thing in the box is, and our own layout answers. Text, tables, floats and Japanese stay ours.
 - Only its features `std`, `calc`, `flexbox` and `grid` are used, which bring nothing that was not there before.
 - It never sees that a text is vertical, as our layout already has everything on its side by then.
-- On pages, things next to each other are a row like that of a table. A page can end between rows and not in one, and
-  a row that is higher than a page is an error.
-- At most 40 of these boxes can be in each other, as each one takes a lot of the stack.
-
-`subgrid`, `masonry`, `last baseline`, and an absolute position in an area of a grid are not supported, and neither is
-`-webkit-box`, which is an older `flex` with other rules.
+- On pages, things next to each other are a row like that of a table. A page can end between rows and not in one.
 
 ## sticky
 

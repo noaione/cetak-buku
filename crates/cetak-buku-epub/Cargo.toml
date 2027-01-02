@@ -18,5 +18,6 @@ zip.workspace = true
 
 [dev-dependencies]
 cetak-buku.workspace = true
-image.workspace = true
+gambaran.workspace = true
+png.workspace = true
 tempfile.workspace = true

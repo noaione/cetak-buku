@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/cetak-buku", "crates/cetak-buku-epub", "crates/formulary"]
+members = ["crates/cetak-buku", "crates/cetak-buku-epub", "crates/cetak-buku-python", "crates/formulary"]
 
 [workspace.package]
 version = "0.0.1"
@@ -77,9 +77,17 @@ roxmltree = { version = "0.21.3", default-features = false }
 ## Error handling
 thiserror = "2"
 
-## Tests and examples
-# MIT or Apache-2.0
-image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+## Python bindings
+# MIT or Apache-2.0. Python bindings for `cetak-buku-python`
+pyo3 = { version = "0.30.1", features = ["abi3-py312", "abi3t-py315"] }
+
+## Tests, examples, and Python bindings
+# MPL-2.0. Decodes, converts, and resizes EPUB 3.4 raster image formats (AVIF via pure-Rust rav1d, GIF, JPEG, JPEG XL, PNG, WebP)
+gambaran = { git = "https://github.com/noaione/gambaran-python.git", default-features = false, features = ["avif-rav1d", "gif", "jpeg", "jxl", "png", "webp"] }
+# MIT or Apache-2.0. Encodes PNG files (`gambaran` only decodes); matches `lukisan-python`'s pinned commit with `zlib-rs`
+png = { git = "https://github.com/image-rs/image-png.git", rev = "6f79aaacd121e63c31290917a93052df807c29ac", default-features = false, features = [
+    "zlib-rs",
+] }
 # MIT or Apache-2.0
 tempfile = "3.27.0"
 

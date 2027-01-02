@@ -1,0 +1,59 @@
+name: rust tests
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: rust-tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo:
+    name: cargo fmt, clippy and test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-26.04, macos-26, windows-2025]
+
+    steps:
+      - name: check out source
+        uses: actions/checkout@v7
+
+      - name: set up rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      # The other systems come with fonts for Japanese. `nasm` is for `rav1d`'s x86_64 AV1 assembly.
+      - name: install fonts and nasm
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk nasm
+
+      - name: install nasm
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if ! command -v nasm > /dev/null; then
+            choco install nasm --no-progress -y
+            echo 'C:\Program Files\NASM' >> "$GITHUB_PATH"
+          fi
+
+      - name: cache rust dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: check the formatting
+        run: cargo fmt --all -- --check
+
+      - name: run clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: run the tests
+        run: cargo test --locked -p cetak-buku -p cetak-buku-epub -p formulary --no-fail-fast

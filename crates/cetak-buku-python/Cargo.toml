@@ -1,0 +1,27 @@
+[package]
+name = "cetak-buku-python"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords.workspace = true
+description = "Python bindings to cetak-buku and cetak-buku-epub"
+
+[dependencies]
+# Python bridge
+pyo3.workspace = true
+
+# Image decoding, conversion, and resizing (MPL-2.0, serik.at toolkit)
+gambaran.workspace = true
+# Pure-Rust PNG encoder for `Page.save` (MIT or Apache-2.0; `gambaran` decodes only)
+png.workspace = true
+
+# Core libraries (kept separate from each other)
+cetak-buku = { path = "../cetak-buku" }
+cetak-buku-epub = { path = "../cetak-buku-epub" }
+
+[lib]
+name = "_cetak_buku"
+crate-type = ["cdylib"]

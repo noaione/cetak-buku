@@ -79,8 +79,12 @@ The first version.
 - **Words:** `Page::words` has each word and where it is.
 - **Errors:** what cannot be drawn says what and in which element, instead of a page that looks wrong.
 - **Your own image library:** `Images` and `Picture` are all that a project has to write. `examples/library` does it for
-  `image`.
+  `gambaran`.
 - **`cetak-buku-epub`:** `Book` reads the zip of an EPUB, with its language, the order of its pages and whether they are
   fixed, flow or are a roll. It puts scrambled fonts right, says which files are protected, and has the links inside a
   book, the encodings of its text and a small XML reader as modules.
 - **Examples:** `render` draws a whole book, and `draw` some pages of an unpacked one.
+- **Python bindings (`cetak-buku-python`):** `Book`, `Painter`, `Page`, `Word`, `Options`, `Paper`, `PageLayout`,
+  `size_of`, and typed exceptions built with `pyo3`/`maturin` (CPython 3.12+ stable ABI and 3.14t/3.15 free-threaded),
+  backed by `gambaran` for EPUB 3.4 raster images (AVIF, GIF, JPEG, JPEG XL, PNG, WebP) and pinned `png` for PNG output,
+  plus CI and private PyPI release workflows.

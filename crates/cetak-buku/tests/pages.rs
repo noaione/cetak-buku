@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cetak_buku::{File, Options, Page, PaintError, Painter, Paper, Scale};
-use image::{DynamicImage as Image, GenericImageView, ImageFormat};
-
-use library::Library;
+use library::{Library, Whole as Image};
 
 /// So that a test can go on with the image.
 trait Whole {
@@ -36,14 +34,18 @@ const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 4 2\"
 
 /// A gray PNG.
 fn png(pixels: Vec<u8>, (width, height): (u32, u32)) -> Vec<u8> {
-    let image = image::GrayImage::from_raw(width, height, pixels).unwrap();
-    let mut file = std::io::Cursor::new(Vec::new());
-    image.write_to(&mut file, ImageFormat::Png).unwrap();
-    file.into_inner()
+    let mut file = Vec::new();
+    let mut encoder = png::Encoder::new(&mut file, width, height);
+    encoder.set_color(png::ColorType::Grayscale);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&pixels).unwrap();
+    drop(writer);
+    file
 }
 
 fn rgb8(image: &Image) -> (Vec<u8>, (u32, u32)) {
-    (image.to_rgb8().into_raw(), image.dimensions())
+    (image.to_rgb8(), image.dimensions())
 }
 
 /// A gray image of 40x60 pixels that gets lighter to the right.
@@ -149,7 +151,7 @@ fn text_is_where_a_browser_has_it() {
 fn an_image_that_is_all_of_the_page_keeps_its_pixels() {
     let image = "<div style=\"position: absolute; overflow: hidden; width: 20px; height: 30px\">\
                  <img src=\"a.png\" style=\"position: absolute; height: 100%; z-index: -1\"/>";
-    let original = image::load_from_memory(&picture()).unwrap();
+    let original = library::open(&picture()).unwrap();
     let whole = |more: &str| {
         let body = format!("{image}{more}</div>");
         draw_as("width=20,height=30", "body { background: white }", &body).unwrap()
@@ -164,7 +166,7 @@ fn an_image_that_is_all_of_the_page_keeps_its_pixels() {
         let style = format!("position: absolute; background: {shade}; width: 5px; height: 5px");
         let page = whole(&format!("<div style=\"{style}\"/>")).image().unwrap();
         assert_eq!(page.dimensions(), (40, 60));
-        assert_eq!((page.color() == image::ColorType::L8), expected == WHITE);
+        assert_eq!(page.channels == 1, expected == WHITE);
         assert_eq!(color(&page, 9, 9), expected);
         assert_eq!(color(&page, 10, 9), [60; 3]);
         assert_eq!(color(&page, 39, 59), [234; 3]);

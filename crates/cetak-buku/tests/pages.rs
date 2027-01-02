@@ -651,7 +651,8 @@ fn an_svg_has_text() {
 
 #[test]
 fn an_svg_text_has_words() {
-    let body = "<svg viewBox=\"0 0 100 100\"><text x=\"10\" y=\"40\" font-size=\"20\">Hello 一</text>\
+    let body = "<svg viewBox=\"0 0 100 100\"><text x=\"10\" y=\"40\" font-size=\"20\">Hello</text>\
+                <text x=\"80\" y=\"40\" font-size=\"20\">一</text>\
                 <foreignObject x=\"10\" y=\"50\" width=\"60\" height=\"20\">\
                 <div xmlns=\"http://www.w3.org/1999/xhtml\" style=\"width:100%;height:100%;\
                 font:14px I\">Two words</div></foreignObject></svg>";

@@ -418,11 +418,6 @@ fn a_page_says_what_it_cannot_draw() {
             "a `border-image` in more than one line in <b>",
         ),
         (
-            "html { writing-mode: vertical-rl } p { writing-mode: vertical-lr }",
-            "<p>x</p>",
-            "`vertical-lr` text in a block of `vertical-rl` in <p>",
-        ),
-        (
             "div { columns: 2 }",
             "<div><div>x</div></div>",
             "columns in columns in <div>",
@@ -436,11 +431,6 @@ fn a_page_says_what_it_cannot_draw() {
             "p { z-index: calc(1 + 2) }",
             "<p/>",
             "`z-index: calc(1 + 2)`",
-        ),
-        (
-            "p { -webkit-writing-mode: vertical-rl; display: table-cell }",
-            "<p/>",
-            "text that goes another way and is not in a line in <p>",
         ),
         (
             "div { width: 99px; height: 99px; background-image: linear-gradient(red, blue); \
@@ -2205,13 +2195,11 @@ fn text_can_be_on_its_side() {
 }
 
 #[test]
-fn other_vertical_text_in_a_line_is_refused() {
-    let body = "<p>一<span style='writing-mode: sideways-rl'>二</span></p>";
-    let error = draw(&format!("{JAPANESE} {VERTICAL}"), body).err().unwrap();
-    assert!(
-        error.to_string().contains("in other vertical text"),
-        "{error}"
-    );
+fn other_vertical_text_in_a_line_is_drawn() {
+    let body = "<p>一<span style='writing-mode: sideways-rl'>二</span>三</p>";
+    let page = draw(&format!("{JAPANESE} {VERTICAL}"), body).unwrap();
+    let words: Vec<&str> = page.words.iter().map(|word| word.text.as_str()).collect();
+    assert_eq!(words, ["一", "二", "三"]);
 }
 
 #[test]

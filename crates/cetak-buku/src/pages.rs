@@ -718,6 +718,7 @@ pub fn mirror(fragment: &mut Fragment) {
             // An image, or the marker of a list.
             Piece::Atom(Fragment { rect, .. })
             | Piece::Turned(rect, _)
+            | Piece::Rotated(rect, _)
             | Piece::Edge(_, rect, _) => line.unwrap_or(other(*rect)),
             _ => line.unwrap_or(0.0),
         };
@@ -869,7 +870,7 @@ pub fn moved(mut piece: Piece, by: f64) -> Piece {
         | Piece::Triangle(_, rect, _) => {
             *rect = down(*rect);
         }
-        Piece::Turned(rect, _) => *rect = down(*rect),
+        Piece::Turned(rect, _) | Piece::Rotated(rect, _) => *rect = down(*rect),
         Piece::Svg(_, rect, clip) => (*rect, *clip) = (down(*rect), down(*clip)),
         Piece::Picture(picture) => {
             picture.rect = down(picture.rect);

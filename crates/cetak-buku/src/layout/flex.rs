@@ -897,6 +897,19 @@ impl<'a> Layout<'a> {
         nodes: &[usize],
         width: f64,
     ) -> Result<Content, PaintError> {
+        let saved = self.mode;
+        self.mode = self.style(container).writing_mode;
+        let found = self.lines_alone_in(container, nodes, width);
+        self.mode = saved;
+        found
+    }
+
+    fn lines_alone_in(
+        &mut self,
+        container: usize,
+        nodes: &[usize],
+        width: f64,
+    ) -> Result<Content, PaintError> {
         let floats = std::mem::take(&mut self.floats);
         let flow = std::mem::take(&mut self.flow);
         let before = Some((0.0, 0.0));

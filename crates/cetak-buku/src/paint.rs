@@ -1359,7 +1359,10 @@ fn text_order(fragment: &Fragment, order: &mut HashMap<usize, usize>) {
             Piece::Svg(drawing, ..) => {
                 order.insert(Rc::as_ptr(drawing) as usize, order.len());
             }
-            Piece::Block(child) | Piece::Atom(child) | Piece::Turned(_, child) => {
+            Piece::Block(child)
+            | Piece::Atom(child)
+            | Piece::Turned(_, child)
+            | Piece::Rotated(_, child) => {
                 text_order(child, order);
             }
             _ => {}
@@ -2480,6 +2483,21 @@ impl Collect<'_> {
                         true => onto_page(*rect, &child.style),
                         false => off_page(*rect, &fragment.style),
                     };
+                    let state = State {
+                        place: state.place * place,
+                        ..state.clone()
+                    };
+                    self.context(child, state, &mut group.front);
+                }
+                Piece::Rotated(rect, child) => {
+                    let place = Affine::new([
+                        -1.0,
+                        0.0,
+                        0.0,
+                        -1.0,
+                        2.0 * rect.x + rect.width,
+                        2.0 * rect.y + rect.height,
+                    ]);
                     let state = State {
                         place: state.place * place,
                         ..state.clone()

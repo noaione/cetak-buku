@@ -1993,6 +1993,16 @@ impl Style {
         }
     }
 
+    /// The style as it was before [`Self::flowing`] turned it for its writing mode.
+    pub fn physical(&self) -> Self {
+        match self.writing_mode {
+            WritingMode::Vertical | WritingMode::Sideways => self.turned().turned().turned(),
+            WritingMode::VerticalLeft => self.turned().mirrored(),
+            WritingMode::SidewaysLeft => self.turned(),
+            WritingMode::Horizontal => self.clone(),
+        }
+    }
+
     /// The same with the next line above the last one. Twice is the same as not at all.
     pub fn mirrored(&self) -> Self {
         let one = self.clone();
@@ -2226,24 +2236,6 @@ pub fn turn(document: &Document, all: &mut Styles) -> Result<bool, PaintError> {
             let style = Rc::make_mut(style);
             if matches!(style.display, Display::Inline | Display::InlineMath) {
                 style.display = Display::InlineBlock;
-            }
-            let allowed = matches!(
-                style.display,
-                Display::InlineBlock
-                    | Display::InlineMath
-                    | Display::Block
-                    | Display::BlockMath
-                    | Display::FlowRoot
-                    | Display::ListItem
-                    | Display::Table
-                    | Display::Flex
-                    | Display::Grid
-            );
-            if !allowed {
-                return Err(PaintError::Unsupported {
-                    what: "text that goes another way and is not in a line".into(),
-                    element: document.tag(at),
-                });
             }
         }
         if style.is_vertical() {

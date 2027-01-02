@@ -117,6 +117,8 @@ pub enum Piece {
     Math(Rc<math::Math>, Rect),
     /// A box whose lines go another way than those around it, in its place.
     Turned(Rect, Fragment),
+    /// What is in a box, turned around within it.
+    Rotated(Rect, Fragment),
     /// What is in front of a part of a list.
     Dot(Rc<Style>, ListStyle, Rect),
     /// A tick inside a checkbox.
@@ -555,7 +557,7 @@ pub struct Layout<'a> {
     pub bg_images: BgMap,
     svgs: HashMap<String, Rc<Document>>,
     maths: HashMap<(usize, u64), Rc<math::Math>>,
-    units: HashMap<usize, Rc<Units>>,
+    units: HashMap<(usize, u8), Rc<Units>>,
     stacks: HashMap<usize, Rc<Stack>>,
     /// The narrowest and widest that the inside of an element gets.
     widths: HashMap<usize, (f64, f64)>,
@@ -970,10 +972,6 @@ impl<'a> Layout<'a> {
             if self.is_float(child) {
                 line.push(child);
             } else if self.is_block(child) {
-                if style.is_mirrored() && !self.style(node).is_mirrored() && self.vertical {
-                    let what = "`vertical-lr` text in a block of `vertical-rl`";
-                    return Err(self.unsupported(child, what));
-                }
                 self.end_line(all, line, splits, line_splits);
                 all.push(Child::Block(child));
             } else if !style.is_out() && !self.is_atom(child) && self.has_block(child) {
@@ -1195,6 +1193,22 @@ impl<'a> Layout<'a> {
             pieces: content.pieces,
         };
         let free = self.settle(&mut fragment, &edges, free)?;
+        let parent_mirrored = match self.document.nodes[node].parent {
+            Some(parent) => self
+                .styles
+                .get(parent)
+                .and_then(Option::as_deref)
+                .is_some_and(|parent| parent.is_mirrored()),
+            // The page itself puts the lines of its root in order.
+            None => true,
+        };
+        if style.is_mirrored() && !parent_mirrored && self.vertical {
+            crate::pages::mirror(&mut fragment);
+        }
+        let parent_up = self.mode == WritingMode::SidewaysLeft;
+        if self.vertical && style.is_vertical() && parent_up != style.goes_up() {
+            rotate_inside(&mut fragment);
+        }
         Ok(Placed {
             fragment,
             top: Margin::of(margin_top).and(content.top),
@@ -1522,12 +1536,7 @@ impl<'a> Layout<'a> {
             self.vertical = around;
             self.mode = mode;
             self.view = view;
-            let (inside, more) = found?;
-            if let Some(first) = more.first() {
-                return Err(
-                    self.unsupported(first.node, "a position in text that goes another way")
-                );
-            }
+            let (inside, mut more) = found?;
             let (outer_x, outer_y) = if !around {
                 (
                     area.x + (area.width - (inside.rect.y - area.y) - inside.rect.height),
@@ -1566,6 +1575,17 @@ impl<'a> Layout<'a> {
                 },
                 None,
             );
+            for one in &mut more {
+                let (x, y) = (one.x, one.y);
+                if !around {
+                    one.x = area.x + area.width - (y - area.y);
+                    one.y = area.y + (x - area.x);
+                } else {
+                    one.x = area.x + (y - area.y);
+                    one.y = area.y + area.height - (x - area.x);
+                }
+                one.share = (one.share.1, one.share.0);
+            }
             return Ok((
                 Fragment {
                     node: None,
@@ -1574,7 +1594,7 @@ impl<'a> Layout<'a> {
                     look: Look::default(),
                     pieces: vec![Piece::Turned(local, inside)],
                 },
-                Vec::new(),
+                more,
             ));
         }
         let edges = Edges::of(&style, area.width);
@@ -1732,11 +1752,6 @@ impl<'a> Layout<'a> {
         if style.is_vertical() != self.vertical {
             return self.turned(node, width, height);
         }
-        // shortcut: it would need a turn too. No book does this, so do it if one is found.
-        let is_other = style.writing_mode != self.mode;
-        if is_other && (self.vertical && !self.stands() || style.is_sideways()) {
-            return Err(self.unsupported(node, "`sideways` text in other vertical text"));
-        }
         let style = self.sized(node, (width, height), (0.0, 0.0))?;
         let edges = Edges::of(&style, width);
         let replaced = match self.is_replaced(node) {
@@ -1827,19 +1842,42 @@ impl<'a> Layout<'a> {
         }
         let whole = top + tall + edges.high() + bottom;
         let baseline = content.baseline.filter(|_| !style.clips());
+        let parent_stands = matches!(self.mode, WritingMode::Vertical | WritingMode::VerticalLeft);
+        let child_stands = matches!(
+            style.writing_mode,
+            WritingMode::Vertical | WritingMode::VerticalLeft
+        );
         let baseline = baseline.map(|line| match style.is_mirrored() {
             true => line.y + fragment.rect.height - 2.0 * line.middle,
+            false if parent_stands && !child_stands => line.middle,
             false => line.y,
         });
         // Without a text, it is in the middle of a vertical line, and else on the baseline.
-        let middle = self.stands().then(|| whole - top - (whole / 2.0).floor());
+        let middle = matches!(
+            style.writing_mode,
+            WritingMode::Vertical | WritingMode::VerticalLeft
+        )
+        .then(|| whole - top - (whole / 2.0).floor());
         let baseline = baseline.or(middle);
         let free = self.settle(&mut fragment, edges, inner)?;
-        if style.is_mirrored() {
-            if let Some(free) = free.first() {
-                return Err(self.unsupported(free.node, "a position in a box of `vertical-lr`"));
-            }
+        let free = if style.is_mirrored() {
+            let whole = fragment.rect.height;
+            let free: Vec<Free> = free
+                .into_iter()
+                .map(|one| Free {
+                    y: whole - one.y,
+                    share: (one.share.0, 1.0 - one.share.1),
+                    ..one
+                })
+                .collect();
             crate::pages::mirror(&mut fragment);
+            free
+        } else {
+            free
+        };
+        let parent_up = self.mode == WritingMode::SidewaysLeft;
+        if self.vertical && style.is_vertical() && parent_up != style.goes_up() {
+            rotate_inside(&mut fragment);
         }
         Ok(Placed {
             fragment,
@@ -1876,9 +1914,6 @@ impl<'a> Layout<'a> {
         self.mode = mode;
         self.view = view;
         let found = found?;
-        if let Some(free) = found.free.first() {
-            return Err(self.unsupported(free.node, "a position in text that goes another way"));
-        }
         let inside = found.fragment;
         let rect = Rect {
             x: 0.0,
@@ -1900,21 +1935,19 @@ impl<'a> Layout<'a> {
             width: rect.width,
             height: inside.rect.width,
         };
-        if self.book.flows
-            && (inside_box.height > self.view.1 + TINY || inside_box.width > self.view.0 + TINY)
-        {
-            return Err(self.unsupported(
-                node,
-                "a block with another writing mode that does not fit on a page",
-            ));
-        }
+        let inner_rect = Rect {
+            x: 0.0,
+            ..inside.rect
+        };
         let inside = Fragment {
-            rect: Rect {
-                x: 0.0,
-                ..inside.rect
-            },
+            rect: inner_rect,
             ..inside
         };
+        let free: Vec<_> = found
+            .free
+            .into_iter()
+            .map(|one| unturned_free(one, inside_box, inner_rect, &inside.style, &style))
+            .collect();
         Ok(Placed {
             fragment: Fragment {
                 node: None,
@@ -1929,7 +1962,7 @@ impl<'a> Layout<'a> {
             first: None,
             baseline: None,
             notes: Notes::default(),
-            free: Vec::new(),
+            free,
         })
     }
 
@@ -1952,10 +1985,6 @@ impl<'a> Layout<'a> {
         self.mode = mode;
         self.view = view;
         let found = found?;
-        if let Some(free) = found.free.first() {
-            return Err(self.unsupported(free.node, "a position in text that goes another way"));
-        }
-
         let inside = found.fragment;
         let rect = Rect {
             x: 0.0,
@@ -1971,6 +2000,11 @@ impl<'a> Layout<'a> {
             },
             None,
         );
+        let free: Vec<_> = found
+            .free
+            .into_iter()
+            .map(|one| unturned_free(one, rect, inside.rect, &inside.style, &style))
+            .collect();
         Ok(Placed {
             fragment: Fragment {
                 node: None,
@@ -1988,7 +2022,7 @@ impl<'a> Layout<'a> {
                 middle: rect.height / 2.0,
             }),
             notes: Notes::default(),
-            free: Vec::new(),
+            free,
         })
     }
 
@@ -2300,6 +2334,22 @@ impl<'a> Layout<'a> {
     /// and last box in it go outside of it. `near` is the room of the notes before it, which is less than
     /// 0, and the margin.
     fn content(
+        &mut self,
+        node: usize,
+        width: f64,
+        height: Option<f64>,
+        edges: &Edges,
+        collapse: (bool, bool),
+        near: (f64, Margin),
+    ) -> Result<Content, PaintError> {
+        let saved = self.mode;
+        self.mode = self.style(node).writing_mode;
+        let found = self.content_in(node, width, height, edges, collapse, near);
+        self.mode = saved;
+        found
+    }
+
+    fn content_in(
         &mut self,
         node: usize,
         width: f64,
@@ -2685,9 +2735,17 @@ impl<'a> Layout<'a> {
         splits: &[Split],
     ) -> Result<Rc<Units>, PaintError> {
         let first = nodes.first().copied().unwrap_or(container);
+        let mode = match self.mode {
+            WritingMode::Horizontal => 0,
+            WritingMode::Vertical => 1,
+            WritingMode::VerticalLeft => 2,
+            WritingMode::Sideways => 3,
+            WritingMode::SidewaysLeft => 4,
+        };
+        let key = (first, mode);
         if splits.is_empty()
             && self.fl_overrides.is_none()
-            && let Some(units) = self.units.get(&first)
+            && let Some(units) = self.units.get(&key)
         {
             return Ok(Rc::clone(units));
         }
@@ -2758,7 +2816,7 @@ impl<'a> Layout<'a> {
             para_rtl,
         });
         if splits.is_empty() && self.fl_overrides.is_none() {
-            self.units.insert(first, Rc::clone(&units));
+            self.units.insert(key, Rc::clone(&units));
         }
         Ok(units)
     }
@@ -6602,6 +6660,14 @@ impl<'a> Layout<'a> {
 
     /// The narrowest and widest that the inside of a box gets.
     fn inside_widths(&mut self, node: usize) -> Result<(f64, f64), PaintError> {
+        let saved = self.mode;
+        self.mode = self.style(node).writing_mode;
+        let found = self.inside_widths_in(node);
+        self.mode = saved;
+        found
+    }
+
+    fn inside_widths_in(&mut self, node: usize) -> Result<(f64, f64), PaintError> {
         if let Some(&widths) = self.widths.get(&node) {
             return Ok(widths);
         }
@@ -6658,6 +6724,14 @@ impl<'a> Layout<'a> {
     }
 
     fn outside_widths(&mut self, node: usize) -> Result<(f64, f64), PaintError> {
+        let saved = self.mode;
+        self.mode = self.style(node).writing_mode;
+        let found = self.outside_widths_in(node);
+        self.mode = saved;
+        found
+    }
+
+    fn outside_widths_in(&mut self, node: usize) -> Result<(f64, f64), PaintError> {
         let style = self.style(node);
         if style.is_vertical() != self.vertical {
             let width = self.turned(node, f64::INFINITY, None)?.fragment.rect.width;
@@ -7806,6 +7880,7 @@ fn shift_piece(mut piece: Piece, dx: f64, dy: f64) -> Piece {
     };
     match &mut piece {
         Piece::Block(fragment) | Piece::Atom(fragment) => fragment.rect = shift(fragment.rect),
+        Piece::Rotated(rect, _) => *rect = shift(*rect),
         Piece::Inline(_, rect, _, _)
         | Piece::Edge(_, rect, _)
         | Piece::Dot(_, _, rect)
@@ -8207,6 +8282,58 @@ pub fn counted(number: i64, kind: ListStyle) -> String {
         ListStyle::DisclosureOpen => "\u{25BE}".to_owned(),
         _ => number.to_string(),
     }
+}
+
+/// Where a turning box puts its contents on the page.
+fn turned_place(dest: Rect, child: &Style, parent: &Style) -> Affine {
+    let on_side = || Affine::new([0.0, 1.0, -1.0, 0.0, dest.x + dest.width, dest.y]);
+    let upright = || Affine::new([0.0, -1.0, 1.0, 0.0, dest.x, dest.y + dest.height]);
+    if child.is_vertical() {
+        match child.goes_up() {
+            true => upright(),
+            false => on_side(),
+        }
+    } else {
+        match parent.goes_up() {
+            true => on_side(),
+            false => upright(),
+        }
+    }
+}
+
+/// Maps a freely placed box out of a turned box into the one around it.
+fn unturned_free(free: Free, dest: Rect, inner: Rect, child: &Style, parent: &Style) -> Free {
+    let place = turned_place(dest, child, parent) * Affine::translate((inner.x, inner.y));
+    let at = place * Point::new(free.x, free.y);
+    Free {
+        x: at.x,
+        y: at.y,
+        share: (free.share.1, free.share.0),
+        ..free
+    }
+}
+
+/// Turns what is inside a box around within it, keeping its box and borders where they are.
+fn rotate_inside(fragment: &mut Fragment) {
+    if fragment.pieces.is_empty() {
+        return;
+    }
+    let rect = Rect {
+        x: 0.0,
+        y: 0.0,
+        width: fragment.rect.width,
+        height: fragment.rect.height,
+    };
+    let mut style = (*Style::plain(fragment.style.writing_mode, Some(Display::Block))).clone();
+    style.visibility = fragment.style.visibility;
+    let inner = Fragment {
+        node: None,
+        style: Rc::new(style),
+        rect,
+        look: Look::default(),
+        pieces: std::mem::take(&mut fragment.pieces),
+    };
+    fragment.pieces.push(Piece::Rotated(rect, inner));
 }
 
 fn additive_counter(mut number: i64, table: &[(i64, char)]) -> String {

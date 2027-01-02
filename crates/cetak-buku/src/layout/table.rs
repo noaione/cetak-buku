@@ -690,7 +690,26 @@ impl Layout<'_> {
         (across.value, down.value)
     }
 
-    fn table_of(&self, node: usize) -> Rc<Table> {
+    /// Lays out a cell whose writing mode is across the one of the table.
+    fn with_turned_cell<T>(
+        &mut self,
+        node: usize,
+        f: impl FnOnce(&mut Self) -> Result<T, PaintError>,
+    ) -> Result<T, PaintError> {
+        let around = self.vertical;
+        let view = self.view;
+        let mode = self.mode;
+        self.vertical = !around;
+        self.mode = self.style(node).writing_mode;
+        self.view = (view.1, view.0);
+        let found = f(self);
+        self.vertical = around;
+        self.mode = mode;
+        self.view = view;
+        found
+    }
+
+    pub(super) fn table_of(&self, node: usize) -> Rc<Table> {
         Rc::clone(&self.tables[&node])
     }
 
@@ -802,6 +821,37 @@ impl Layout<'_> {
     /// How wide a cell can be, from the outside of its border.
     fn track(&mut self, node: usize, is_fixed: bool) -> Result<Track, PaintError> {
         let style = self.style(node);
+        if style.is_vertical() != self.vertical {
+            let physical = style.physical();
+            let edges = Edges::of(&physical, 0.0);
+            let own = |side: crate::style::Auto| {
+                let side = side.filter(|side| !side.has_part());
+                side.map(|side| edges.inside(&physical, side.value) + edges.wide())
+            };
+            let own_height = self.own_height(&physical, &edges, None);
+            let block = self.with_turned_cell(node, |this| {
+                let widths = this.inside_widths(node)?;
+                let available = own_height.unwrap_or(widths.1);
+                let content = this.alone(node, available, None, &Edges::default())?;
+                Ok(content.height)
+            })?;
+            let (least, most) = match is_fixed {
+                true => (0.0, 0.0),
+                false => (block + edges.wide(), block + edges.wide()),
+            };
+            let least = least.max(own(physical.min_width).unwrap_or(0.0));
+            let most = most.min(own(physical.max_width).unwrap_or(f64::INFINITY));
+            let width = own(physical.width);
+            return Ok(Track {
+                least,
+                most: width.unwrap_or(most).max(least),
+                part: physical.width.and_then(|width| match width.unit {
+                    Unit::Percent => Some(width.value),
+                    _ => None,
+                }),
+                fixed: width.is_some(),
+            });
+        }
         let edges = Edges::of(&style, 0.0);
         let own = |side: crate::style::Auto| {
             let side = side.filter(|side| !side.has_part());
@@ -876,6 +926,76 @@ impl Layout<'_> {
 
     fn fill(&mut self, cell: &Cell, width: f64) -> Result<Filled, PaintError> {
         let style = self.style(cell.node);
+        if style.is_vertical() != self.vertical {
+            let physical = style.physical();
+            let edges = Edges::of(&physical, 0.0);
+            let inside = (width - edges.wide()).max(0.0);
+            let own_height = self.own_height(&physical, &edges, None);
+            let node = cell.node;
+            let align = style.vertical_align;
+            let writing = style.writing_mode;
+            let mirrored = style.is_mirrored();
+            let (content, tall) = self.with_turned_cell(node, |this| {
+                let widths = this.inside_widths(node)?;
+                let available = own_height.unwrap_or(widths.1);
+                let mut content = this.alone(node, available, None, &Edges::default())?;
+                let block = content.height;
+                let physical_height = own_height.unwrap_or(widths.1).max(0.0);
+                let rest = (inside - block).max(0.0);
+                let shift = match align {
+                    VerticalAlign::Middle => rest / 2.0,
+                    VerticalAlign::Bottom => rest,
+                    _ => 0.0,
+                };
+                let free: Vec<Free> = content
+                    .free
+                    .into_iter()
+                    .map(|one| Free {
+                        node: one.node,
+                        x: edges.left() + inside - one.y,
+                        y: edges.top() + one.x,
+                        share: (one.share.1, one.share.0),
+                    })
+                    .collect();
+                let mut inner = Fragment {
+                    node: None,
+                    style: Style::plain(writing, Some(Display::Block)),
+                    rect: Rect {
+                        x: 0.0,
+                        y: shift,
+                        width: available,
+                        height: block,
+                    },
+                    look: Look::default(),
+                    pieces: content.pieces,
+                };
+                if mirrored {
+                    crate::pages::mirror(&mut inner);
+                }
+                let mut out = Content {
+                    height: physical_height,
+                    free,
+                    empty: false,
+                    ..Content::default()
+                };
+                out.pieces.push(Piece::Turned(
+                    Rect {
+                        x: edges.left(),
+                        y: edges.top(),
+                        width: inside,
+                        height: physical_height,
+                    },
+                    inner,
+                ));
+                Ok((out, physical_height))
+            })?;
+            return Ok(Filled {
+                height: tall + edges.high(),
+                baseline: None,
+                content,
+                edges,
+            });
+        }
         let edges = Edges::of(&style, 0.0);
         let own = self.own_height(&style, &edges, None);
         let inside = (width - edges.wide()).max(0.0);
@@ -1102,16 +1222,28 @@ impl Layout<'_> {
         baseline: Option<f64>,
     ) -> Result<(Fragment, Vec<Free>), PaintError> {
         let style = self.style(node);
+        let turned = style.is_vertical() != self.vertical;
+        let outer = if turned {
+            let mut physical = (*style).physical();
+            physical.writing_mode = self.mode;
+            Rc::new(physical)
+        } else {
+            Rc::clone(&style)
+        };
         let Filled { content, edges, .. } = filled;
         let rest = rect.height - content.height - edges.high();
-        let by = match (style.vertical_align, filled.baseline) {
-            (VerticalAlign::Middle, _) => rest / 2.0,
-            (VerticalAlign::Bottom, _) => rest,
-            (VerticalAlign::Top, _) => 0.0,
-            (_, own) => baseline.unwrap_or(0.0) - own.or(baseline).unwrap_or(0.0),
+        let by = if turned {
+            0.0
+        } else {
+            match (style.vertical_align, filled.baseline) {
+                (VerticalAlign::Middle, _) => rest / 2.0,
+                (VerticalAlign::Bottom, _) => rest,
+                (VerticalAlign::Top, _) => 0.0,
+                (_, own) => baseline.unwrap_or(0.0) - own.or(baseline).unwrap_or(0.0),
+            }
         };
-        if style.position == Position::Relative {
-            let (x, y) = moved(&style, rect.width, None);
+        if outer.position == Position::Relative {
+            let (x, y) = moved(&outer, rect.width, None);
             rect.x += x;
             rect.y += y;
         }
@@ -1124,7 +1256,7 @@ impl Layout<'_> {
         let free = free.collect();
         let mut fragment = Fragment {
             node: Some(node),
-            style,
+            style: outer,
             rect,
             look: Look::default(),
             pieces,

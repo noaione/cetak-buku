@@ -80,10 +80,7 @@ impl Layout<'_> {
         for piece in &mut fragment.pieces {
             let child = match piece {
                 Piece::Block(child) | Piece::Atom(child) => child,
-                Piece::Turned(_, inside) => {
-                    self.has_none(inside)?;
-                    continue;
-                }
+                Piece::Turned(_, _) => continue,
                 _ => continue,
             };
             let place = |child: &Fragment| Rect {
@@ -122,20 +119,5 @@ impl Layout<'_> {
             self.stick_in(child, (at.x, at.y), inner)?;
         }
         Ok(())
-    }
-
-    /// Text that goes another way has other sides, so nothing in it can move here.
-    fn has_none(&self, fragment: &Fragment) -> Result<(), PaintError> {
-        if let Some(node) = fragment.node
-            && fragment.style.position == Position::Sticky
-        {
-            return Err(self.unsupported(node, "`sticky` in text that goes another way"));
-        }
-        fragment.pieces.iter().try_for_each(|piece| match piece {
-            Piece::Block(child) | Piece::Atom(child) | Piece::Turned(_, child) => {
-                self.has_none(child)
-            }
-            _ => Ok(()),
-        })
     }
 }

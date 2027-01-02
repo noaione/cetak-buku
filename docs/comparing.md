@@ -141,11 +141,11 @@ off), and the rest differ mostly where Chromium deviates from MathML Core, or ha
 
 ## what it found
 
-Updated on 2027-01-02, after looking for what was ignored or drawn wrong without a message, and with columns. Of 446
-pages, **362** match Chrome Headless Shell, **0** hang, **0** crash, and **1** is refused (`wm-table`). Of the 40 `extreme` pages, 36 are drawn, and
-`tile-tiny`, `border-image-thin`, `columns-in-columns` and `columns-low-empty` are refused. No page and no word of the
-readable sample books changed (every third document of them; one duplicated copy stays undrawn with the same refusal
-before and after), and the W3C book results are unchanged.
+Updated on 2027-01-02, after looking for what was ignored or drawn wrong without a message, and with the later-list
+items. Of 462 pages, **375** match Chrome Headless Shell, **0** hang, **0** crash and **0** are refused. Of the 40
+`extreme` pages, 36 are drawn, and `tile-tiny`, `border-image-thin`, `columns-in-columns` and `columns-low-empty` are
+refused. No page and no word of the readable sample books changed (every third document of them; one duplicated copy
+stays undrawn with the same refusal before and after), and the W3C book results are unchanged.
 
 ### fixed
 
@@ -165,7 +165,8 @@ before and after), and the W3C book results are unchanged.
     (`ol-3d`), and the size of the triangles of `<summary>` and lists (`ls-open`, `details` 934 → 524 px).
   - An SVG behind a box or next to a list that has its own `width` and `height` was drawn into a corner of its place
     (`bg-svgsize`).
-  - `vertical-lr` text in a block of `vertical-rl` had its lines the wrong way around, and is refused now.
+  - `vertical-lr` text in a block of `vertical-rl` had its lines the wrong way around; mixed writing modes now draw
+    in lines, table cells, positioned and sticky boxes, and tall turned blocks are cut across pages (`wm-*`).
   - With `box-decoration-break: clone`, the borders and paddings where a page ends and the next one starts had no room,
     so text was over them (`breaks/clone`, `breaks/vertical-clone`). If they leave no room for a line, it is an error.
   - An `<hr>`, and each border with `inset`, `outset`, `groove` or `ridge` without a color, had the color of the text
@@ -186,6 +187,12 @@ before and after), and the W3C book results are unchanged.
     `fx-url*`, `in-reflect-lines`, `reflect-inline-block`).
   - Local `<iframe>` documents and `srcdoc` at their CSS size with the browser border and resolution, transparent
     frames and anchor scrolling (`iframe-*`).
+  - `shape-outside` paths, `shape()`, URL alpha masks and all four reference boxes, captions in inline, flex, grid
+    and absolute tables, and cutting rows and floats that are higher than a page or column
+    (`shape-path`, `shape-shape`, `shape-box`, `shape-url`, `caption-*`).
+  - MathML explicit line breaks with the font line-height and CSS effects on formula elements, including backgrounds,
+    borders, radius, shadows, outline, transforms, opacity, clipping, masks, filters, blending, text shadows and text
+    decorations (`mathml-br`, `mathml-effects`).
 - **Hangs and crashes:** `tab-in-code`, `tabs-past`, `tab-1000`, `nth-of`, `nesting-lists`, and `shadow-inset`
   (`vello_common` blur/pad clamp). `vertical-tall` and `vertical-wide` now refuse with an error instead of silently
   cutting text off.
@@ -263,5 +270,5 @@ before and after), and the W3C book results are unchanged.
 | The marker of `list-style: inside` with `disclosure-*` is a letter of the font, which is smaller. | |
 | `box-shadow` clipping across cut edges on page breaks (`shadow`, `vertical-novel`). | `shadow`, `vertical-novel` |
 | `rtl-first-line` background height differs by 1–2 device px (< 0.7 CSS px) on Geeza Pro (`x` bounds match identically), `rtl-list` outside bullet is ~0.96 CSS px off, `rtl-underline` has 12 px diff, and `rtl-harakat` / `rtl-ol-out` report `+4.0` / `+1.0` vertical box offsets at 0 diff px. | `rtl-first-line`, `rtl-list`, `rtl-underline`, `rtl-harakat`, `rtl-ol-out` |
-| `<details>` default `"Details"` label (intentionally omitted per `closed_details_hides_its_content`), `balance` (751 px; UA-defined), `shape-inset` (490 px), and `wm-table` (vertical `display: table-cell` still refused per `a_page_says_what_it_cannot_draw`). | `details`, `balance`, `shape-inset`, `wm-table` |
+| `<details>` default `"Details"` label (intentionally omitted per `closed_details_hides_its_content`), `balance` (751 px; UA-defined), `shape-inset` (490 px), and the remaining mixed-writing-mode offsets (`wm-line-side` 870 px / 7 words, `wm-lr-rl` 247 px / 9 words, `wm-side-line` 141 px / 10 words, `wm-cell` 69 px). | `details`, `balance`, `shape-inset`, `wm-line-side`, `wm-lr-rl`, `wm-side-line`, `wm-cell` |
 

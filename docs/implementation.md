@@ -262,13 +262,18 @@ may hang below it.
   are block boxes, centered on the page and filling the line width. `display: math` and `display: inline math` are
   inline. CSS on the math element uses the ordinary box model (size, margins, padding, borders, backgrounds, radius,
   transforms, effects, flex, grid, floats, `::first-line` and so on). Inside the formula, CSS `color`,
-  `background-color`, `font-family`, `font-size`, `visibility`, `direction`, `text-transform`, `math-style`,
-  `math-shift`, `math-depth`, `padding`, `border` (solid, dashed and dotted edges), `margin`, `width`,
-  `height` (including percentages on out-of-flow boxes), `position: relative` and `position: absolute` with
-  `left`/`right`/`top`/`bottom`/`inset`, `clip-path: inset()`, `background-clip` as the border box, and `box-sizing`
-  are carried into the math layout; `color`, `background-color` and `font-size` also override the corresponding
-  presentation attributes. CSS physical and font-relative length units (`cm`, `mm`, `in`, `pc`, `q`, `rem`, `ch`,
-  `cap`, `ic`, `lh`, `rlh`) are accepted in MathML lengths.
+  `background-color`, `font-family`, `font-size`, `font-weight`, `font-style`, `font-stretch`, `visibility`,
+  `direction`, `text-transform`, `math-style`, `math-shift`, `math-depth`, `padding`, `border`, `margin`,
+  `width`, `height` (including percentages on out-of-flow boxes), `position: relative` and `position: absolute` with
+  `left`/`right`/`top`/`bottom`/`inset`, and `box-sizing` are carried into the math layout; `color`,
+  `background-color` and `font-size` also override the corresponding presentation attributes. CSS background images
+  and gradients, `border-radius`, `box-shadow`, `outline`, `opacity`, `transform`, `translate`, `rotate`, `scale`,
+  `transform-origin`, `clip-path`, `mask`, CSS `filter` functions and SVG `filter: url()` references, isolation and
+  `mix-blend-mode`, `text-shadow` and `text-decoration` on elements inside a formula are painted in groups around
+  their glyphs, rules, backgrounds and borders, in the order and clipping of the page's effects. A root `<math>`
+  element's box effects are painted with the ordinary box around the formula and its text effects still apply to its
+  glyphs. CSS physical and font-relative length units (`cm`, `mm`, `in`, `pc`, `q`, `rem`, `ch`, `cap`, `ic`, `lh`,
+  `rlh`) are accepted in MathML lengths.
 - The display list (glyph ids, rules, backgrounds) is painted with our outlines and `vello_cpu`, so formulas stay
   sharp at any DPI and share the page's scale. Its token text goes into `Page::words`.
 - Supported: token elements (`mi`, `mn`, `mo`, `mtext`, `ms`), `mrow`, `mfrac` (including `linethickness` and
@@ -281,8 +286,10 @@ may hang below it.
   HTML `::first-line`/`::first-letter` work on HTML elements inside `mtext`; display-math elements do not contribute
   a first line or letter to their ancestors. Visible annotations render as `mtext`; hidden ones are dropped.
   `USE_TYPO_METRICS` in a font's OS/2 table selects its typographic line-height.
-- Per MathML Core, line breaking inside a formula is ignored (`white-space: nowrap`): a long formula is one box, and
-  in a flowing book it is scaled down to fit; `<br>` becomes a space in `mtext`.
+- Per MathML Core, automatic line breaking inside a formula is ignored (`white-space: nowrap`): a long formula is one
+  box, and in a flowing book it is scaled down to fit. An explicit `<br>` breaks the line inside phrasing content one
+  line-height apart (`line-height: normal` uses the font's ascent, descent and gap), and breaks with nothing between
+  them do not add an empty line, as in Chromium.
 
 ## forms
 
@@ -343,21 +350,21 @@ means that it is drawn, though it can still differ from Chromium as [what it fou
 | 1 | `outline`, `aspect-ratio` and `object-position` | done | `outline` shorthand and longhands draw outside the border box (solid, dashed, dotted, double, respecting `border-radius` and `outline-offset`). `aspect-ratio` applies to blocks, out-of-flow boxes, inline-blocks, and replaced elements. `object-position` positions `<img>`, `<svg>`, and `content: url(...)`. |
 | 2 | font features | done | `font-feature-settings`, `font-kerning`, `font-variant-ligatures`, `font-variant-numeric`, `font-variant-east-asian`, `font-variant-position`, `font-variation-settings`, `font-stretch`, `font-size-adjust`, and `petite-caps`, `all-petite-caps`, `unicase`, and `titling-caps` via `harfrust`. |
 | 3 | `initial-letter` and ruby properties | done | `initial-letter` floats and scales `::first-letter` (with raised cap offset when sink is smaller than size). `ruby-align`, `ruby-merge`, `ruby-overhang`, and `ruby-position: inter-character` are supported. |
-| 4 | columns | done | `columns` with its longer forms, `column-gap`, `column-rule`, `column-fill`, `column-span`, and `break-*` for columns, also with `-webkit-`, in all directions, and from one page to the next. Columns in columns, `column-span` on something that is not directly in the box, a new page in columns, more than 1000 columns, and a `float` that is higher than a column are refused. |
+| 4 | columns | done | `columns` with its longer forms, `column-gap`, `column-rule`, `column-fill`, `column-span`, and `break-*` for columns, also with `-webkit-`, in all directions, and from one page to the next. A `float` higher than a column is cut and continued in the next column. Columns in columns, `column-span` on something that is not directly in the box, a new page in columns, and more than 1000 columns are refused. |
 | 5 | `scale`, `rotate` and `translate` properties | done | Applied before `transform` in CSS Transforms 2 order (`translate`, `rotate`, `scale`, `transform`), respecting `transform-origin`. |
 | 6 | other gradients, vertical gradients, and `border-image` | done | `radial-gradient`, `conic-gradient`, `repeating-*` gradients, and gradients behind vertical text are done, and go on from one page to the next. So is `border-image` with all of its parts, also with `-webkit-`, but not on an element in more than one line. `-webkit-linear-gradient` and the other old forms, and a hint between two colors are refused. |
 | 7 | `clip-path`, `mask`, `filter` and blend modes | done | `clip-path` shapes including `shape()`, same-document, external and transformed SVG `url(#id)` references; `mask` layers (gradients and images with position/size/repeat, origin/clip boxes, `mask-clip: no-clip`, alpha/luminance modes and add/subtract/intersect/exclude composites), `mask-box-image` and `-webkit-mask-box-image`, `isolation`, all 16 `mix-blend-mode` values, `background-blend-mode`, `-webkit-box-reflect` (sides, gap and mask), and the CSS `filter` functions (`blur`, `drop-shadow`, `opacity`, `brightness`, `contrast`, `grayscale`, `hue-rotate`, `invert`, `saturate`, `sepia`) plus SVG `filter: url()` references are done. They work for inline boxes and around blocks, floats and absolute boxes; masks on inline text apply to each line fragment and `-webkit-box-reflect` does not wrap inline text, as browsers do. SVG `<mask>` elements as `mask-image` sources are refused. |
 | 8 | SVG gaps | done | SVG `<filter>` primitives `feGaussianBlur`, `feDropShadow`, `feOffset`, `feFlood`, `feColorMatrix`, `feComponentTransfer`, `feComposite`, `feBlend`, `feMerge`, `feMorphology`, `feConvolveMatrix`, `feDisplacementMap`, `feImage`, `feTile`, `feTurbulence` and diffuse/specular lighting are drawn, including rotated and skewed transforms (very wide rotated blurs or morphology kernels are refused). Small capitals use the font's `smcp` or are made at 70%; per-script text takes a face for each run, including synthetic small capitals; `<switch>` takes the first child whose `requiredFeatures`, `requiredExtensions` (MathML) and `systemLanguage` (the page or book language) pass. `<foreignObject>` HTML is laid out by the page engine and emitted as SVG shapes and glyph outlines, with the page or SVG styles, images and backgrounds including conic gradients and tiles, borders and radius, text and decorations, shadows, transforms, opacity, blending, filters (including SVG `filter: url()`), masks and composites, reflections, lists, tables, flex, grid, nested SVG, MathML and references to outer SVG definitions; its words are reported. If something cannot be written as SVG shapes it is rasterized as PNG for that object. An `<iframe>` inside a `<foreignObject>` is refused. |
 | 9 | `text-overflow: ellipsis` | done | In each direction. A text of its own, such as `text-overflow: "-"`, is refused. |
 | 10 | `<fieldset>`, `<legend>` and `<dialog>` | done | The legend is on the border. A legend in a `<fieldset>` with `overflow` is refused. A closed dialog is not there. |
-| 11 | unusual table captions | refused | A caption of a table that is in a line, in `flex` or `grid`, or has `position: absolute`. |
+| 11 | unusual table captions | done | Captions of tables in a line, in `flex` or `grid`, or with `position: absolute` are laid out above or below the table. |
 | 12 | MathML Arabic-script token content | refused | Arabic-script token content is refused with an error. |
-| 13 | line breaks inside a MathML formula | partial | Line breaking is ignored: a long formula is one box and scales down to fit in a flowing book; `<br>` becomes a space in `mtext`. |
-| 14 | CSS on elements inside a MathML formula | partial | Only the CSS listed under [mathml](#mathml) is carried into formula items; the rest is silently left out. |
-| 15 | rows higher than a page | refused | A table row with more than one cell, or a `flex` or `grid` row, that is higher than a page is an error; pages otherwise end between rows. |
-| 16 | floats higher than a page | refused | A page never ends in the middle of a float; one that is higher than a page, or than a column, is an error. |
-| 17 | `shape-outside` path, shape, URL and boxes | refused | `path()`, `shape()`, `url(...)`, `margin-box`, `border-box`, `padding-box` and `content-box` are refused; `circle()`, `ellipse()`, `inset()` and `polygon()` work. |
-| 18 | mixed writing modes | refused | `sideways-*` in a line of other vertical text and the other way around; `vertical-lr` text in a block of `vertical-rl`; another writing mode on a display that is not a block or line (such as `table-cell`); positioned or `sticky` boxes inside text that goes another way; a position in a box of `vertical-lr`; and a block with another writing mode that does not fit on a page. Blocks and inline boxes with another writing mode otherwise work. |
+| 13 | line breaks inside a MathML formula | done | Automatic wrapping is ignored per MathML Core (`white-space: nowrap`) and a long formula scales down to fit in a flowing book; explicit `<br>` breaks phrasing content into line boxes one line-height apart, with consecutive breaks collapsing. |
+| 14 | CSS on elements inside a MathML formula | done | The CSS and effects listed under [mathml](#mathml) are drawn on inner formula elements, including backgrounds and gradients, borders and radius, shadows, outline, transforms, opacity, clipping, masks, filters, blending, text-shadow and text-decoration. |
+| 15 | rows higher than a page | done | A table row with more than one cell, or a `flex` or `grid` row, that fits on a page stays whole; one higher than a page is cut across pages. |
+| 16 | floats higher than a page | done | A float that fits a page or column stays whole; one higher than a page or column is cut across pages or columns. |
+| 17 | `shape-outside` path, shape, URL and boxes | done | `path()`, `shape()`, `url(...)` alpha masks with intrinsic image size, and `margin-box`, `border-box`, `padding-box` and `content-box` work along with `circle()`, `ellipse()`, `inset()` and `polygon()`. |
+| 18 | mixed writing modes | done | Mixed vertical, horizontal and sideways modes work in blocks, lines, table cells, positioned and sticky boxes, and `vertical-lr` inside `vertical-rl`; a block with another writing mode is cut across pages when it is higher than one. |
 
 ### 4. rare
 

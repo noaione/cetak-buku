@@ -19,6 +19,12 @@ The first version.
 - **Forms:** static `progress`/`meter`, buttons, closed `select`s, common `input`s (text-like, `password`, checkbox,
   radio, submit/reset/button, image and hidden) and `textarea`, with native-like state colors and CSS box styling.
   List-box selects, native picker inputs, scripts and form submission are refused.
+- **`shape-outside`:** `path()`, `shape()`, `url(...)` alpha masks with intrinsic image size, and `margin-box`,
+  `border-box`, `padding-box` and `content-box` reference boxes, along with basic shapes.
+- **Pagination and mixed writing modes:** captions in inline, flex, grid and absolutely positioned tables; table,
+  flex and grid rows and floats higher than a page or column are cut across pages or columns; blocks, table cells,
+  positioned and sticky boxes work in mixed writing modes, and a tall block with another writing mode is cut across
+  pages.
 - **Effects:** CSS masks with gradients/images, alpha or luminance modes, mask composites, `mask-clip: no-clip`,
   `mask-box-image`/`-webkit-mask-box-image`; `background-blend-mode`; `-webkit-box-reflect`; the full set of CSS color
   filters (brightness, contrast, grayscale, hue-rotate, invert, saturate and sepia) and SVG `filter: url()` references;
@@ -39,11 +45,13 @@ The first version.
   backgrounds, legacy `mfenced` and `ms`, and MathML Core error recovery. It uses a vendored `formulary` and the same
   fonts as the page, including CSS fonts without a MATH table, per-element `font-family` faces and per-glyph fallback;
   CSS `color`, `background-color`, `font-family`, `font-size`, box padding/border/margin/size, dashed and dotted
-  borders, `position: relative`/`absolute` out-of-flow boxes, `clip-path: inset()`, visibility, direction, text
-  transform, MathML style/shift/depth properties and physical/font-relative length units inside math are carried over.
-  HTML phrasing content and pseudo-elements work in `mtext`, annotations render when visible, `USE_TYPO_METRICS` is
-  honoured, and SVG `foreignObject`/`switch` and local `iframe`s are drawn where possible. Missing glyphs with no
-  fallback and Arabic token text are refused with an error.
+  borders, `position: relative`/`absolute` out-of-flow boxes, visibility, direction, text transform, MathML
+  style/shift/depth properties and physical/font-relative length units inside math are carried over. CSS effects on
+  elements inside a formula - gradients and images, `border-radius`, `box-shadow`, `outline`, `opacity`, transforms,
+  `clip-path`, masks, filters, blending, isolation, `text-shadow` and `text-decoration` - are drawn in formula groups,
+  and explicit `<br>` line breaks use the font's line height. HTML phrasing content and pseudo-elements work in
+  `mtext`, annotations render when visible, `USE_TYPO_METRICS` is honoured, and SVG `foreignObject`/`switch` and local
+  `iframe`s are drawn where possible. Missing glyphs with no fallback and Arabic token text are refused with an error.
 - **Other languages:** Arabic and Hebrew from right to left, and hyphens for 11 languages; the `extra-hyphenation` crate feature enables the rest of `hypher`'s languages.
 - **Fonts:** TrueType, OpenType, WOFF and WOFF2 of the book, and those of the system for each language.
   `Painter::taken` says which ones were used.

@@ -143,6 +143,8 @@ struct Cuts {
     clones: Vec<(usize, Room)>,
     /// Where each float starts and ends. They are next to other things, so they are not in the order.
     floats: Vec<(f64, f64)>,
+    /// The lines and boxes that are not floats, for cutting columns through a float.
+    solid: Vec<(f64, f64)>,
 }
 
 impl Cuts {
@@ -192,6 +194,7 @@ impl Cuts {
         let room = self.room();
         if self.is_column {
             self.things.push((top, bottom));
+            self.solid.push((top, bottom));
         }
         if room != Room::default() && room.start + bottom - top + room.end > self.height - 1.0 {
             let what = "the borders on each page of `box-decoration-break` leave no room on a page";
@@ -390,7 +393,8 @@ fn empty(fragment: &Fragment, around: f64) -> Option<(f64, f64)> {
 
 /// Whether a box is not an image, a drawing or something else that only makes sense as one.
 fn can_be_cut(fragment: &Fragment) -> bool {
-    let is_part = |piece: &Piece| matches!(piece, Piece::Block(_) | Piece::Line(..));
+    let is_part =
+        |piece: &Piece| matches!(piece, Piece::Block(_) | Piece::Line(..) | Piece::Turned(..));
     fragment.is_float() || fragment.pieces.iter().any(is_part)
 }
 
@@ -483,6 +487,35 @@ impl Cuts {
         let full = from + height - walk.above;
         let limit = full + TINY;
         let rest = &self.all[walk.at..];
+        if self.is_column
+            && self.end > limit
+            && self
+                .floats
+                .iter()
+                .any(|&(top, bottom)| top < limit - TINY && bottom > limit + TINY)
+            && !self
+                .solid
+                .iter()
+                .any(|&(top, bottom)| top < limit - TINY && bottom > limit + TINY)
+        {
+            // A column can end in the middle of a float that is higher than one, even when
+            // there is no cut between the lines before it.
+            while walk.at < self.all.len() && self.all[walk.at].start <= limit + TINY {
+                walk.at += 1;
+            }
+            let part = Part {
+                from,
+                to: full,
+                next: full,
+                room: Room::default(),
+                how: How::Free,
+                is_column: true,
+            };
+            let lack = self.end - full;
+            walk.from = full;
+            walk.above = 0.0;
+            return (part, lack);
+        }
         let fits = |cut: &&Cut| cut.end + cut.room.end <= limit;
         let fitting = rest.iter().take_while(fits).count();
         let mut found = rest[..fitting]
@@ -542,14 +575,6 @@ impl Cuts {
         (walk.from, walk.above) = (next, room.start);
         (part, lack)
     }
-
-    /// Whether a float does not fit in the part where it starts, as it is only there.
-    fn cuts_float(&self, parts: &[Part], height: impl Fn(usize) -> f64) -> bool {
-        self.floats.iter().any(|&(top, bottom)| {
-            let at = parts.iter().rposition(|part| part.from <= top + TINY);
-            at.is_some_and(|at| parts[at].down(bottom) > height(at) + TINY)
-        })
-    }
 }
 
 /// How often the height of columns is changed to find the best one.
@@ -580,10 +605,6 @@ impl Strip {
             part.to
         };
         part.down(end) + part.room.end
-    }
-
-    pub fn cuts_float(&self, parts: &[Part], height: impl Fn(usize) -> f64) -> bool {
-        self.cuts.cuts_float(parts, height)
     }
 
     /// What is in a column.
@@ -736,6 +757,69 @@ pub fn mirror(fragment: &mut Fragment) {
     fragment.style = Rc::new(fragment.style.mirrored());
 }
 
+/// Keeps only what of a turned box is between `lo` and `hi` along its own inline axis, which is
+/// the direction the page cuts it in. Glyphs stay where they are, as the page itself cuts them off.
+fn clip_turned_fragment(fragment: &mut Fragment, lo: f64, hi: f64) {
+    let mut kept = Vec::new();
+    for mut piece in std::mem::take(&mut fragment.pieces) {
+        match &mut piece {
+            Piece::Text(text) => {
+                text.words.retain(|word| {
+                    let center = word.x + word.width / 2.0;
+                    center >= lo && center < hi
+                });
+                let ranges: Vec<(f64, f64)> = text
+                    .words
+                    .iter()
+                    .map(|word| (word.x, word.x + word.width))
+                    .collect();
+                text.glyphs.retain(|&(_, x, _)| {
+                    ranges
+                        .iter()
+                        .any(|&(from, to)| x >= from - TINY && x <= to + TINY)
+                });
+                if !text.words.is_empty() || !text.glyphs.is_empty() {
+                    kept.push(piece);
+                }
+            }
+            Piece::Block(child) | Piece::Atom(child) => {
+                let spans = child.rect.x + child.rect.width > lo - TINY && child.rect.x < hi + TINY;
+                clip_turned_fragment(child, lo - child.rect.x, hi - child.rect.x);
+                if spans || !child.pieces.is_empty() {
+                    kept.push(piece);
+                }
+            }
+            Piece::Inline(_, rect, _, _)
+            | Piece::Edge(_, rect, _)
+            | Piece::Dot(_, _, rect)
+            | Piece::Check(rect, _)
+            | Piece::Triangle(_, rect, _)
+            | Piece::Turned(rect, _)
+            | Piece::Rotated(rect, _) => {
+                if rect.x + rect.width > lo - TINY && rect.x < hi + TINY {
+                    kept.push(piece);
+                }
+            }
+            Piece::Picture(picture) => {
+                if picture.rect.x + picture.rect.width > lo - TINY && picture.rect.x < hi + TINY {
+                    kept.push(piece);
+                }
+            }
+            Piece::Svg(_, rect, _) | Piece::Math(_, rect) => {
+                if rect.x + rect.width > lo - TINY && rect.x < hi + TINY {
+                    kept.push(piece);
+                }
+            }
+            Piece::Line(above, below, _) => {
+                let center = (*above + *below) / 2.0;
+                let _ = center;
+                kept.push(piece);
+            }
+        }
+    }
+    fragment.pieces = kept;
+}
+
 /// The part of a box that is on a page. The room of `part` is what this box and those in it have for borders.
 fn cut(fragment: &Fragment, y: f64, part: Part, around: f64) -> Option<Fragment> {
     let top = y + fragment.rect.y;
@@ -808,6 +892,19 @@ fn cut(fragment: &Fragment, y: f64, part: Part, around: f64) -> Option<Fragment>
                     };
                     pieces.push(Piece::Edge(Rc::clone(style), rect, *sides));
                 }
+            }
+            Piece::Turned(rect, child) => {
+                // The box is turned, so the page cuts it along the inline direction of what is in it.
+                let local = start - top;
+                let local_end = end - top;
+                if local_end <= rect.y + TINY || local >= rect.y + rect.height - TINY {
+                    continue;
+                }
+                let mut child = child.clone();
+                let lo = local - rect.y - child.rect.x;
+                let hi = local_end - rect.y - child.rect.x;
+                clip_turned_fragment(&mut child, lo, hi);
+                pieces.push(moved(Piece::Turned(*rect, child), by));
             }
             // What is before all lines is the marker of a list, on the page where that starts.
             _ => {

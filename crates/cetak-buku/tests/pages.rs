@@ -5519,3 +5519,34 @@ fn mathml_takes_css_effects() {
     );
 }
 
+#[test]
+fn a_tall_turned_block_goes_on_over_pages() {
+    let css = "p { margin: 0 } div { writing-mode: vertical-rl; width: 120px; height: 240px }";
+    let words: Vec<String> = (0..40).map(|at| format!("w{at}")).collect();
+    let body = format!("<p>start</p><div>{}</div><p>end</p>", words.join(" "));
+    let pages = flow(css, &body).unwrap();
+    assert!(pages.len() >= 3, "{} pages", pages.len());
+    let all = text(&pages).join(" ");
+    let mut found: Vec<&str> = all.split_whitespace().collect();
+    let mut want: Vec<&str> = std::iter::once("start")
+        .chain(words.iter().map(String::as_str))
+        .chain(std::iter::once("end"))
+        .collect();
+    found.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(found, want);
+}
+
+#[test]
+fn a_tall_float_in_columns_is_cut() {
+    let css = "div { columns: 2; column-gap: 20px; width: 160px; height: 40px; \
+               column-fill: auto } i { float: left; width: 20px; height: 80px; background: red } \
+               p { margin: 0 }";
+    let body = "<div><i></i><p>a b c d e f g h i j k l m n o p</p></div>";
+    let pages = flow(css, body).unwrap();
+    assert_eq!(text(&pages).join(" "), "a b c d e f g h i j k l m n o p");
+    let image = pages[0].image().unwrap();
+    assert_eq!(color(&image, 30, 30), RED, "first column float");
+    assert_eq!(color(&image, 120, 30), RED, "second column float");
+    assert_ne!(color(&image, 30, 70), RED, "float is cut at column height");
+}

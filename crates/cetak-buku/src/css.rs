@@ -26,10 +26,10 @@ use crate::style::{
     ListStyle, MaskComposite, MaskMode, MathDepth, MathShift, MathStyle, Matrix, ObjectFit,
     Overflow, OverflowWrap, Place, Position, Property, Quotes, RadialSize, Radius, ReflectSide,
     Repeat, RubyAlign, RubyMerge, RubyOverhang, RubyPosition, Say, Set, Shadow, Shape, ShapeBase,
-    ShapeCommand, ShapeControl, SkipInk, TabSize, TableLayout, TextAlign, TextAutospace,
-    TextCombine, TextDirection, TextOrientation, TextSpacingTrim, TextTransform, TextWrapMode,
-    TextWrapStyle, Thickness, Toward, Transform, UnicodeBidi, Unit, VerticalAlign, Visibility,
-    WhiteSpace, WordBreak, WritingMode, matrix, px,
+    ShapeBox, ShapeCommand, ShapeControl, ShapeOutside, SkipInk, TabSize, TableLayout, TextAlign,
+    TextAutospace, TextCombine, TextDirection, TextOrientation, TextSpacingTrim, TextTransform,
+    TextWrapMode, TextWrapStyle, Thickness, Toward, Transform, UnicodeBidi, Unit, VerticalAlign,
+    Visibility, WhiteSpace, WordBreak, WritingMode, matrix, px,
 };
 
 pub type Parsed<T> = Result<T, ParseError<()>>;
@@ -1288,7 +1288,7 @@ fn later(name: &str, text: &str) -> Option<Action> {
         "font" => has(&["caption", "icon", "menu", "status-bar"]),
         "font-variant" | "font-variant-caps" => words.next().is_some(),
         "transform-origin" => words.count() == 3,
-        "clip-path" | "shape-outside" => {
+        "clip-path" => {
             let forms = ["path(", "shape(", "url("];
             forms.iter().any(|one| lower.contains(one))
                 || has(&["margin-box", "border-box", "padding-box", "content-box"])
@@ -2135,7 +2135,7 @@ fn longhand(name: &str, input: &mut Parser, base: &str) -> Parsed<Set> {
             Position::parse(word.strip_prefix("-webkit-").unwrap_or(word))
         })?),
         "float" => Set::Float(word(input, Float::parse)?),
-        "shape-outside" => Set::ShapeOutside(shape_outside(input)?),
+        "shape-outside" => Set::ShapeOutside(shape_outside(input, base)?),
         "clear" => Set::Clear(word(input, Clear::parse)?),
         "top" => Set::Top(auto(input)?),
         "right" => Set::Right(auto(input)?),
@@ -4285,18 +4285,42 @@ fn parse_shape(input: &mut Parser) -> Parsed<BasicShape> {
     })
 }
 
-fn shape_outside(input: &mut Parser) -> Parsed<BasicShape> {
+fn shape_box(input: &mut Parser) -> Parsed<ShapeBox> {
+    word(input, |word| match word {
+        "margin-box" => Some(ShapeBox::Margin),
+        "border-box" => Some(ShapeBox::Border),
+        "padding-box" => Some(ShapeBox::Padding),
+        "content-box" => Some(ShapeBox::Content),
+        _ => None,
+    })
+}
+
+fn shape_outside(input: &mut Parser, base: &str) -> Parsed<ShapeOutside> {
     if is_none(input) {
-        return Ok(BasicShape::None);
+        return Ok(ShapeOutside::default());
     }
-    match basic_shape(input)? {
-        // Text only knows how to go around the others.
-        BasicShape::Path(..)
-        | BasicShape::PathIn(..)
-        | BasicShape::Reference { .. }
-        | BasicShape::Shape { .. } => Err(input.new_error_for_next_token()),
-        shape => Ok(shape),
+    if let Ok(reference) = input.try_parse(shape_box) {
+        if input.is_exhausted() {
+            return Ok(ShapeOutside {
+                shape: BasicShape::Inset([px(0.0); 4], Box::new([[px(0.0); 2]; 4])),
+                reference,
+            });
+        }
+        let shape = basic_shape(input)?;
+        return Ok(ShapeOutside { shape, reference });
     }
+    if let Ok(url) = input.try_parse(|input| input.expect_url()) {
+        return Ok(ShapeOutside {
+            shape: BasicShape::Reference {
+                link: Rc::from(url.as_ref()),
+                base: Rc::from(base),
+            },
+            reference: ShapeBox::Margin,
+        });
+    }
+    let shape = basic_shape(input)?;
+    let reference = input.try_parse(shape_box).unwrap_or(ShapeBox::Margin);
+    Ok(ShapeOutside { shape, reference })
 }
 
 fn bg_box(input: &mut Parser) -> Parsed<BgBox> {

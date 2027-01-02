@@ -19,6 +19,7 @@ use icu_properties::props::{GeneralCategory, VerticalOrientation};
 use icu_segmenter::LineSegmenter;
 use icu_segmenter::options::{LineBreakOptions, LineBreakStrictness, LineBreakWordOption};
 use unicode_bidi::{BidiInfo, Level};
+use vello_cpu::kurbo::{Affine, BezPath, PathEl, Point};
 
 use crate::css::FontFace;
 use crate::doc::{Document, Kind};
@@ -30,10 +31,10 @@ use crate::pixels::{Drawn, Images, Loaded};
 use crate::style::{
     Auto, BasicShape, BgImage, BoxDecorationBreak, BoxSizing, Caps, Case, Clear, Color, Display,
     Float, Hyphens, Length, LineBreak, LineHeight, LineStyle, ListPlace, ListStyle, ObjectFit,
-    OverflowWrap, Position, RubyAlign, RubyOverhang, RubyPosition, Say, SkipInk, Style, Styles,
-    TabSize, TextAlign, TextAutospace, TextCombine, TextOrientation, TextSpacingTrim, TextWrapMode,
-    TextWrapStyle, UnicodeBidi, Unit as LengthUnit, VerticalAlign, WhiteSpace, WordBreak,
-    WritingMode, px,
+    OverflowWrap, Position, RubyAlign, RubyOverhang, RubyPosition, Say, ShapeBox, ShapeOutside,
+    SkipInk, Style, Styles, TabSize, TextAlign, TextAutospace, TextCombine, TextOrientation,
+    TextSpacingTrim, TextWrapMode, TextWrapStyle, UnicodeBidi, Unit as LengthUnit, VerticalAlign,
+    WhiteSpace, WordBreak, WritingMode, px,
 };
 use crate::svg::{self, Svg};
 use crate::{Files, PaintError, open};
@@ -253,10 +254,31 @@ struct Content {
 
 /// Where a float is with its margins, from the box that keeps it in.
 #[derive(Clone)]
+struct ImageShape {
+    /// The size of the image in CSS pixels.
+    width: f64,
+    height: f64,
+    /// The alpha values of the image, from the left to the right and then down.
+    alpha: Vec<u8>,
+    alpha_size: (u32, u32),
+}
+
+enum FloatShape {
+    Basic {
+        shape: BasicShape,
+        /// The reference box, in page coordinates.
+        reference: Rect,
+    },
+    Image {
+        image: Rc<ImageShape>,
+        reference: Rect,
+    },
+}
+
 struct Floated {
     is_left: bool,
     rect: Rect,
-    shape: Option<BasicShape>,
+    shape: Option<FloatShape>,
 }
 
 /// How far a box is laid out.
@@ -2117,7 +2139,7 @@ impl<'a> Layout<'a> {
         mut y: f64,
         (x, width): (f64, f64),
         out: &mut Content,
-    ) {
+    ) -> Result<(), PaintError> {
         placed.fragment = self.wrap_inline_effects(node, placed.fragment);
         let style = self.style(node);
         let is_left = style.float == Float::Left;
@@ -2138,8 +2160,25 @@ impl<'a> Layout<'a> {
             height: high,
         };
         let shape = match &style.shape_outside {
-            BasicShape::None => None,
-            other => Some(other.clone()),
+            ShapeOutside {
+                shape: BasicShape::None,
+                ..
+            } => None,
+            ShapeOutside {
+                shape: BasicShape::Reference { link, base },
+                reference,
+            } => {
+                let image = self.shape_image(node, link, base)?;
+                let reference = shape_box_rect(&style, rect, width, *reference);
+                Some(FloatShape::Image { image, reference })
+            }
+            ShapeOutside { shape, reference } => {
+                let reference = shape_box_rect(&style, rect, width, *reference);
+                Some(FloatShape::Basic {
+                    shape: shape.clone(),
+                    reference,
+                })
+            }
         };
         self.floats.push(Floated {
             is_left,
@@ -2158,6 +2197,57 @@ impl<'a> Layout<'a> {
             ..free
         }));
         out.floats.push(Piece::Block(fragment));
+        Ok(())
+    }
+
+    /// The alpha shape of an image for `shape-outside: url(...)`.
+    fn shape_image(
+        &mut self,
+        node: usize,
+        link: &str,
+        base: &str,
+    ) -> Result<Rc<ImageShape>, PaintError> {
+        let (width, height, pixels) = match self.image_from(node, base, link)? {
+            Source::Pixels(at) => {
+                let (path, picture) = &self.images[at];
+                let pixels = picture.pixels().map_err(|error| PaintError::Image {
+                    path: path.clone(),
+                    error,
+                })?;
+                let (width, height) = (f64::from(pixels.size.0), f64::from(pixels.size.1));
+                (width, height, pixels)
+            }
+            Source::Svg(found) => {
+                let (sw, sh) = svg::size_of(&found);
+                let natural = (sw.max(1.0), sh.max(1.0));
+                let scale = (1024.0 / natural.0.max(natural.1)).clamp(0.01, 1.0);
+                let size = (
+                    (natural.0 * scale).round().clamp(1.0, 1024.0) as u32,
+                    (natural.1 * scale).round().clamp(1.0, 1024.0) as u32,
+                );
+                let drawing = Svg::of_file(&found, link, natural, self.svg_book(node))?;
+                let pixels = drawing.to_image(
+                    self.book.images,
+                    (f64::from(size.0) / natural.0, f64::from(size.1) / natural.1),
+                    size,
+                )?;
+                (natural.0, natural.1, pixels)
+            }
+        };
+        let alpha_size = pixels.size;
+        let alpha = pixels
+            .data
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|pixel| pixel[3])
+            .collect();
+        Ok(Rc::new(ImageShape {
+            width,
+            height,
+            alpha,
+            alpha_size,
+        }))
     }
 
     /// How much of a line something that is laid out by [`Self::atom`] needs.
@@ -3950,7 +4040,7 @@ impl<'a> Layout<'a> {
                     flow_y + y,
                     (flow_x + float_indent, (width - float_indent).max(0.0)),
                     &mut out,
-                );
+                )?;
             }
         }
         // MathML elements do not contribute a first formatted line to
@@ -4053,7 +4143,7 @@ impl<'a> Layout<'a> {
                             if used == 0.0
                                 || later.is_empty() && used + wide_f <= room.1 - indent + TINY
                             {
-                                self.float(node, atom, flow_y + y, (flow_x, width), &mut out);
+                                self.float(node, atom, flow_y + y, (flow_x, width), &mut out)?;
                             } else {
                                 later.push((node, atom));
                             }
@@ -4096,7 +4186,7 @@ impl<'a> Layout<'a> {
                 y += self.row(&line, &mut atoms, &mut open, &mut row_state, &mut out)?;
                 self.fl_overrides = None;
                 for (node, atom) in later {
-                    self.float(node, atom, flow_y + y, (flow_x, width), &mut out);
+                    self.float(node, atom, flow_y + y, (flow_x, width), &mut out)?;
                 }
                 if let Some(Unit::Break(sides)) = units.all[..end].last() {
                     y = y.max(self.floats_end(*sides) - flow_y);
@@ -4211,7 +4301,7 @@ impl<'a> Layout<'a> {
                             if used == 0.0
                                 || later.is_empty() && used + wide_f <= room.1 - indent + TINY
                             {
-                                self.float(node, atom, flow_y + y, (flow_x, width), &mut out);
+                                self.float(node, atom, flow_y + y, (flow_x, width), &mut out)?;
                             } else {
                                 later.push((node, atom));
                             }
@@ -4250,7 +4340,7 @@ impl<'a> Layout<'a> {
                 y += self.row(&line, &mut atoms, &mut open, &mut row_state, &mut out)?;
                 self.fl_overrides = None;
                 for (node, atom) in later {
-                    self.float(node, atom, flow_y + y, (flow_x, width), &mut out);
+                    self.float(node, atom, flow_y + y, (flow_x, width), &mut out)?;
                 }
                 if let Some(Unit::Break(sides)) = fl_units.all[..fl_end].last() {
                     y = y.max(self.floats_end(*sides) - flow_y);
@@ -4352,7 +4442,7 @@ impl<'a> Layout<'a> {
                         let wide = self.atom_width(node, &atom, width);
                         if used == 0.0 || later.is_empty() && used + wide <= room.1 - indent + TINY
                         {
-                            self.float(node, atom, flow_y + y, (flow_x, width), &mut out);
+                            self.float(node, atom, flow_y + y, (flow_x, width), &mut out)?;
                         } else {
                             later.push((node, atom));
                         }
@@ -4395,7 +4485,7 @@ impl<'a> Layout<'a> {
             };
             y += self.row(&line, &mut atoms, &mut open, &mut row_state, &mut out)?;
             for (node, atom) in later {
-                self.float(node, atom, flow_y + y, (flow_x, width), &mut out);
+                self.float(node, atom, flow_y + y, (flow_x, width), &mut out)?;
             }
             if let Some(Unit::Break(sides)) = units.all[..end].last() {
                 y = y.max(self.floats_end(*sides) - flow_y);
@@ -7368,8 +7458,93 @@ fn resolve(size: Auto, whole: Option<f64>) -> Option<f64> {
 }
 
 /// How far `position: relative` moves a box.
+/// The box of a float that `shape-outside` is measured from.
+fn shape_box_rect(style: &Style, rect: Rect, width: f64, reference: ShapeBox) -> Rect {
+    let inset = |rect: Rect, [top, right, bottom, left]: [f64; 4]| Rect {
+        x: rect.x + left,
+        y: rect.y + top,
+        width: (rect.width - left - right).max(0.0),
+        height: (rect.height - top - bottom).max(0.0),
+    };
+    let margins = style
+        .margin()
+        .map(|margin| margin.map_or(0.0, |one| one.of(width)));
+    let edges = Edges::of(style, width);
+    let border = inset(rect, [margins[0], margins[1], margins[2], margins[3]]);
+    let padding = inset(
+        border,
+        [
+            edges.border[0],
+            edges.border[1],
+            edges.border[2],
+            edges.border[3],
+        ],
+    );
+    match reference {
+        ShapeBox::Margin => rect,
+        ShapeBox::Border => border,
+        ShapeBox::Padding => padding,
+        ShapeBox::Content => inset(
+            padding,
+            [
+                edges.padding[0],
+                edges.padding[1],
+                edges.padding[2],
+                edges.padding[3],
+            ],
+        ),
+    }
+}
+
 /// Horizontal span `(x_min, x_max)` of a float's `shape-outside` within `[y0, y1]`.
-fn shape_span(shape: &BasicShape, rect: Rect, y0: f64, y1: f64) -> Option<(f64, f64)> {
+fn shape_span(shape: &FloatShape, rect: Rect, y0: f64, y1: f64) -> Option<(f64, f64)> {
+    match shape {
+        FloatShape::Basic { shape, reference } => basic_shape_span(shape, *reference, y0, y1),
+        FloatShape::Image { image, reference } => image_span(image, *reference, y0, y1),
+    }
+    .filter(|_| {
+        // A shape that is outside the float's margin box cannot be seen by it.
+        let _ = rect;
+        true
+    })
+}
+
+/// The horizontal span of the opaque part of an image shape within `[y0, y1]`.
+fn image_span(image: &ImageShape, reference: Rect, y0: f64, y1: f64) -> Option<(f64, f64)> {
+    let width = image.width.min(reference.width);
+    let height = image.height.min(reference.height);
+    let (top, bottom) = (reference.y, reference.y + height);
+    if bottom <= y0 || top >= y1 || width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let (pw, ph) = image.alpha_size;
+    if pw == 0 || ph == 0 {
+        return None;
+    }
+    let row = |y: f64| ((y - reference.y) / image.height * f64::from(ph)).floor();
+    let from = row(y0.max(top)).clamp(0.0, f64::from(ph)) as usize;
+    let to = row(y1.min(bottom) - 1e-6).clamp(0.0, f64::from(ph - 1)) as usize;
+    let (mut x_min, mut x_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut has = false;
+    for py in from..=to.min(ph as usize - 1) {
+        for px in 0..pw as usize {
+            if image.alpha[py * pw as usize + px] == 0 {
+                continue;
+            }
+            let x = px as f64 / f64::from(pw) * image.width;
+            if x >= width {
+                continue;
+            }
+            has = true;
+            x_min = x_min.min(x);
+            x_max = x_max.max((x + image.width / f64::from(pw)).min(width));
+        }
+    }
+    has.then_some((reference.x + x_min, reference.x + x_max))
+}
+
+fn basic_shape_span(shape: &BasicShape, reference: Rect, y0: f64, y1: f64) -> Option<(f64, f64)> {
+    let rect = reference;
     let min_dy = |cy: f64| {
         if cy < y0 {
             y0 - cy
@@ -7381,11 +7556,23 @@ fn shape_span(shape: &BasicShape, rect: Rect, y0: f64, y1: f64) -> Option<(f64, 
     };
     let ref_len = ((rect.width * rect.width + rect.height * rect.height) / 2.0).sqrt();
     match shape {
-        BasicShape::None
-        | BasicShape::Path(..)
-        | BasicShape::PathIn(..)
-        | BasicShape::Reference { .. }
-        | BasicShape::Shape { .. } => Some((rect.x, rect.x + rect.width)),
+        BasicShape::None | BasicShape::Reference { .. } => Some((rect.x, rect.x + rect.width)),
+        BasicShape::Path(..) | BasicShape::PathIn(..) | BasicShape::Shape { .. } => {
+            let path = match shape {
+                BasicShape::Path(_, path) => Affine::translate((rect.x, rect.y)) * path.clone(),
+                BasicShape::PathIn(_, path) => {
+                    Affine::new([rect.width, 0.0, 0.0, rect.height, rect.x, rect.y]) * path.clone()
+                }
+                BasicShape::Shape { from, commands, .. } => {
+                    let mut path =
+                        crate::paint::shape_path(from, commands, rect.width, rect.height);
+                    path.apply_affine(Affine::translate((rect.x, rect.y)));
+                    path
+                }
+                _ => unreachable!(),
+            };
+            path_span(&path, y0, y1)
+        }
         BasicShape::Circle { radius, center } => {
             let cx = rect.x + center[0].of(rect.width);
             let cy = rect.y + center[1].of(rect.height);
@@ -7436,33 +7623,91 @@ fn shape_span(shape: &BasicShape, rect: Rect, y0: f64, y1: f64) -> Option<(f64, 
                 .iter()
                 .map(|[px, py]| (rect.x + px.of(rect.width), rect.y + py.of(rect.height)))
                 .collect();
-            let mut ys = vec![y0, y1];
-            for &(_, py) in &pts {
-                if py > y0 && py < y1 {
-                    ys.push(py);
-                }
-            }
-            let (mut x_min, mut x_max) = (f64::INFINITY, f64::NEG_INFINITY);
-            for y in ys {
-                for i in 0..pts.len() {
-                    let (x1, py1) = pts[i];
-                    let (x2, py2) = pts[(i + 1) % pts.len()];
-                    if (py1 <= y && py2 >= y) || (py2 <= y && py1 >= y) {
-                        if (py2 - py1).abs() < 1e-9 {
-                            x_min = x_min.min(x1.min(x2));
-                            x_max = x_max.max(x1.max(x2));
-                        } else {
-                            let t = (y - py1) / (py2 - py1);
-                            let ix = x1 + (x2 - x1) * t;
-                            x_min = x_min.min(ix);
-                            x_max = x_max.max(ix);
-                        }
-                    }
-                }
-            }
-            (x_min <= x_max).then_some((x_min, x_max))
+            polygon_span(&pts, y0, y1)
         }
     }
+}
+
+fn polygon_span(pts: &[(f64, f64)], y0: f64, y1: f64) -> Option<(f64, f64)> {
+    if pts.len() < 2 {
+        return None;
+    }
+    let (mut x_min, mut x_max) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut has = false;
+    let mut add = |x: f64, y: f64| {
+        if y >= y0 - TINY && y <= y1 + TINY {
+            x_min = x_min.min(x);
+            x_max = x_max.max(x);
+            has = true;
+        }
+    };
+    for &(x, y) in pts {
+        add(x, y);
+    }
+    for y in [y0, y1] {
+        for i in 0..pts.len() {
+            let (x1, py1) = pts[i];
+            let (x2, py2) = pts[(i + 1) % pts.len()];
+            if (py1 <= y && py2 >= y) || (py2 <= y && py1 >= y) {
+                if (py2 - py1).abs() < 1e-9 {
+                    add(x1.min(x2), y);
+                    add(x1.max(x2), y);
+                } else {
+                    let t = (y - py1) / (py2 - py1);
+                    add(x1 + (x2 - x1) * t, y);
+                }
+            }
+        }
+    }
+    has.then_some((x_min, x_max))
+}
+
+/// The horizontal span of a path's filled area within `[y0, y1]`.
+fn path_span(path: &BezPath, y0: f64, y1: f64) -> Option<(f64, f64)> {
+    let mut contours: Vec<Vec<(f64, f64)>> = Vec::new();
+    let mut current: Option<Vec<(f64, f64)>> = None;
+    let mut start = (0.0, 0.0);
+    vello_cpu::kurbo::flatten(path.iter(), 0.25, |el| match el {
+        PathEl::MoveTo(p) => {
+            if let Some(one) = current.take() {
+                contours.push(one);
+            }
+            start = (p.x, p.y);
+            current = Some(vec![start]);
+        }
+        PathEl::LineTo(p) => {
+            if let Some(one) = current.as_mut() {
+                one.push((p.x, p.y));
+            } else {
+                current = Some(vec![start, (p.x, p.y)]);
+            }
+        }
+        PathEl::ClosePath => {
+            if let Some(mut one) = current.take() {
+                if one.len() > 1 && one.last() != Some(&start) {
+                    one.push(start);
+                }
+                contours.push(one);
+            }
+        }
+        _ => {}
+    });
+    if let Some(one) = current.take() {
+        contours.push(one);
+    }
+    let mut out: Option<(f64, f64)> = None;
+    for contour in contours {
+        if contour.len() < 2 {
+            continue;
+        }
+        if let Some((one, other)) = polygon_span(&contour, y0, y1) {
+            out = Some(match out {
+                None => (one, other),
+                Some((a, b)) => (a.min(one), b.max(other)),
+            });
+        }
+    }
+    out
 }
 
 /// Returns the `hypher` language matching a BCP-47 tag, if enabled.

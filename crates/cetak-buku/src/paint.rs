@@ -2572,7 +2572,7 @@ fn enter(fragment: &Fragment, state: State) -> State {
     State { place, ..state }
 }
 
-fn shape_path(
+pub(crate) fn shape_path(
     from: &[crate::style::Length; 2],
     commands: &[ShapeCommand],
     width: f64,

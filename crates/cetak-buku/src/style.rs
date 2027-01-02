@@ -635,6 +635,38 @@ pub enum BasicShape {
     },
 }
 
+/// Which box of a float that `shape-outside` is measured from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShapeBox {
+    #[default]
+    Margin,
+    Border,
+    Padding,
+    Content,
+}
+
+/// What `shape-outside` is: the shape, and the box that it is measured from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShapeOutside {
+    pub shape: BasicShape,
+    pub reference: ShapeBox,
+}
+
+impl Default for ShapeOutside {
+    fn default() -> Self {
+        Self {
+            shape: BasicShape::None,
+            reference: ShapeBox::Margin,
+        }
+    }
+}
+
+impl Compute for ShapeOutside {
+    fn compute(&mut self, units: &Units) {
+        self.shape.compute(units);
+    }
+}
+
 /// Where a relative control point is measured from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShapeBase {
@@ -1553,7 +1585,7 @@ properties! {
     "counter-set" CounterTo counter_set: Counters = Rc::default(), false;
     "position" Position position: Position = Position::Static, false;
     "float" Float float: Float = Float::None, false;
-    "shape-outside" ShapeOutside shape_outside: BasicShape = BasicShape::None, false;
+    "shape-outside" ShapeOutside shape_outside: ShapeOutside = ShapeOutside::default(), false;
     "clear" Clear clear: Clear = Clear::None, false;
     "top" Top top: Auto = None, false;
     "right" Right right: Auto = None, false;

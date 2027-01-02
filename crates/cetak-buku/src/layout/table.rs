@@ -938,7 +938,7 @@ impl Layout<'_> {
             let (content, tall) = self.with_turned_cell(node, |this| {
                 let widths = this.inside_widths(node)?;
                 let available = own_height.unwrap_or(widths.1);
-                let mut content = this.alone(node, available, None, &Edges::default())?;
+                let content = this.alone(node, available, None, &Edges::default())?;
                 let block = content.height;
                 let physical_height = own_height.unwrap_or(widths.1).max(0.0);
                 let rest = (inside - block).max(0.0);

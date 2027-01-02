@@ -1830,14 +1830,6 @@ impl Style {
         self.writing_mode != WritingMode::Horizontal
     }
 
-    /// Whether the letters of vertical text are those of horizontal text.
-    pub fn is_sideways(&self) -> bool {
-        matches!(
-            self.writing_mode,
-            WritingMode::Sideways | WritingMode::SidewaysLeft
-        )
-    }
-
     /// Whether vertical text goes from the bottom to the top.
     pub fn goes_up(&self) -> bool {
         self.writing_mode == WritingMode::SidewaysLeft

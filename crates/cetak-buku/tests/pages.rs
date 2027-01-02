@@ -1329,11 +1329,9 @@ fn rows_stay_whole_on_pages() {
     let lines = (0..14).map(|at| format!("l{at}<br/>")).collect::<String>();
     let body = format!("<table><tr><td>{lines}</td></tr></table>");
     assert_eq!(count(&body), ["l0", "l10"]);
+    // A row higher than a page is cut across pages, also when it has more than one cell.
     let body = format!("<table><tr><td>{lines}</td><td/></tr></table>");
-    let error = flow(css, &body).err().map(|error| error.to_string());
-    assert!(
-        error.is_some_and(|error| error.contains("a row of a table, `flex` or `grid` is higher"))
-    );
+    assert_eq!(count(&body), ["l0", "l10"]);
 
     // The line between two rows is on both pages, and that at the end only on the last one.
     let css = "table { border-collapse: collapse } td { border: 2px solid red; padding: 0 }";
@@ -2008,8 +2006,26 @@ fn a_float_is_on_one_page() {
         let float = page.unwrap().words.iter().find(|word| word.text == "f");
         assert!(float.unwrap().y <= 25.0 + 60.0 + 2.0, "{before}");
     }
-    let error = flow("i { float: left; height: 120px }", "<i/><p>x</p>").err();
-    assert!(error.is_some_and(|error| error.to_string().contains("does not fit on a page")));
+    // One that is higher than a page goes on to the next page.
+    let pages = flow(
+        "i { float: left; height: 120px; background: red }",
+        "<i/><p>x</p>",
+    )
+    .unwrap();
+    assert!(pages.len() >= 2, "{}", pages.len());
+    let tall: String = (0..14).map(|at| format!("t{at}<br/>")).collect();
+    let pages = flow(
+        "i { float: left; width: 50px; height: auto }",
+        &format!("<i>{tall}</i><p>x</p>"),
+    )
+    .unwrap();
+    let words: Vec<String> = text(&pages)
+        .into_iter()
+        .flat_map(|page| page.split(' ').map(str::to_owned).collect::<Vec<_>>())
+        .collect();
+    let count = |prefix: &str| words.iter().filter(|word| word.starts_with(prefix)).count();
+    assert!(count("t") >= 14, "{words:?}");
+    assert_eq!(count("x"), 1, "{words:?}");
 }
 
 /// How the tests for Japanese start: letters of 10x10, and room for a note of 5 next to each line.
@@ -2827,11 +2843,24 @@ fn pages_end_between_rows_of_flex() {
     // Two next to each other are 40 high, so two rows are on a page.
     let css = "div { display: flex; flex-wrap: wrap } p { width: 50%; height: 40px }";
     assert_eq!(start(css, &boxes), ["b0", "b4", "b8", "b12"]);
+    // A row with more than one item that is higher than a page goes on to the next one.
     let two = format!("<div><p>{}</p><p>x</p></div>", lines(14));
-    let error = flow("div { display: flex }", &two)
-        .err()
-        .map(|error| error.to_string());
-    assert!(error.is_some_and(|error| error.contains("`flex` or `grid` is higher")));
+    let pages = flow("div { display: flex }", &two).unwrap();
+    assert!(pages.len() >= 2, "{}", pages.len());
+    let words: Vec<String> = text(&pages)
+        .into_iter()
+        .flat_map(|page| page.split(' ').map(str::to_owned).collect::<Vec<_>>())
+        .collect();
+    assert_eq!(
+        words.iter().filter(|word| word.starts_with('l')).count(),
+        14,
+        "{words:?}"
+    );
+    assert_eq!(
+        words.iter().filter(|word| *word == "x").count(),
+        1,
+        "{words:?}"
+    );
 }
 
 #[test]

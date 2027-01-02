@@ -249,9 +249,7 @@ impl Layout<'_> {
                     "something in columns is higher than a page".into(),
                 ));
             }
-            if strip.cuts_float(&parts, |_| high) {
-                return Err(self.unsupported(node, "a `float` that does not fit in a column"));
-            }
+
             let used = parts
                 .iter()
                 .map(|part| strip.height(part))

@@ -237,17 +237,24 @@ impl Cuts {
                 self.things.push((top, bottom));
             }
             self.end = self.end.max(bottom);
-            return Ok(());
+            // A float that fits on a page stays whole; one higher than a page can be cut.
+            if !self.is_column && fragment.rect.height <= self.height + TINY {
+                return Ok(());
+            }
         }
         self.edge(style.break_before);
         self.opening = Some(self.opening.map_or(top, |opening| opening.min(top)));
         let margin = style.margin_top.map_or(0.0, |margin| margin.of(around));
         self.margin = self.margin.max(margin);
-        if !can_be_cut(fragment) {
-            if style.display == Display::Row && fragment.rect.height > self.height + TINY {
-                let what = "a row of a table, `flex` or `grid` is higher than a page";
-                return Err(PaintError::Size(what.into()));
-            }
+        let is_row = style.display == Display::Row && fragment.pieces.len() > 1;
+        let is_tall = fragment.rect.height > self.height + TINY;
+        let cuttable = !fragment.is_float()
+            && (!is_row || is_tall)
+            && fragment
+                .pieces
+                .iter()
+                .any(|piece| matches!(piece, Piece::Block(_) | Piece::Line(..)));
+        if !cuttable && !fragment.is_float() || is_row && !is_tall {
             match empty(fragment, around).filter(|_| self.is_column) {
                 Some((from, to)) if style.break_inside.of(true) != Break::Avoid => {
                     self.place(top, top + from, false)?;
@@ -384,9 +391,7 @@ fn empty(fragment: &Fragment, around: f64) -> Option<(f64, f64)> {
 /// Whether a box is not an image, a drawing or something else that only makes sense as one.
 fn can_be_cut(fragment: &Fragment) -> bool {
     let is_part = |piece: &Piece| matches!(piece, Piece::Block(_) | Piece::Line(..));
-    // The cells of a row are next to each other, and rows that share a cell are a row with more than one.
-    let is_row = fragment.style.display == Display::Row && fragment.pieces.len() > 1;
-    !is_row && fragment.pieces.iter().any(is_part)
+    fragment.is_float() || fragment.pieces.iter().any(is_part)
 }
 
 /// Where the column in `page` can be cut for pages of this height, or for columns.
@@ -401,6 +406,8 @@ fn cuts(page: &Fragment, height: f64, is_column: bool) -> Result<Cuts, PaintErro
             cuts.look(root, 0.0, page.rect.width)?;
         }
     }
+    cuts.all
+        .sort_by(|one, other| one.start.total_cmp(&other.start));
     for cut in &mut cuts.all {
         let is_in = |&(top, bottom): &(f64, f64)| top < cut.start - TINY && bottom > cut.end + TINY;
         if cuts.floats.iter().any(is_in) {
@@ -413,11 +420,7 @@ fn cuts(page: &Fragment, height: f64, is_column: bool) -> Result<Cuts, PaintErro
 /// The pages of the column in `page`, which has pages of this height.
 pub fn parts(page: &Fragment, height: f64) -> Result<Vec<Part>, PaintError> {
     let cuts = cuts(page, height, false)?;
-    let parts = split(&cuts, height);
-    match cuts.cuts_float(&parts, |_| height) {
-        true => Err(PaintError::Size("a `float` does not fit on a page".into())),
-        false => Ok(parts),
-    }
+    Ok(split(&cuts, height))
 }
 
 fn split(cuts: &Cuts, height: f64) -> Vec<Part> {
@@ -738,7 +741,7 @@ fn cut(fragment: &Fragment, y: f64, part: Part, around: f64) -> Option<Fragment>
     let bottom = top + fragment.rect.height;
     let is_first = part.from <= 0.0;
     let starts = |top: f64| (is_first || top >= part.from - TINY) && top < part.next - TINY;
-    let is_apart = fragment.style.is_out() || fragment.is_float();
+    let is_apart = fragment.style.is_out();
     let is_open = part.is_column && empty(fragment, around).is_some();
     if is_apart || !can_be_cut(fragment) && !is_open {
         return starts(top).then(|| fragment.clone());
